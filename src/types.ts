@@ -119,7 +119,7 @@ export interface AppSettings {
   defaultPageSize: PaperSizeKey;
   defaultFont: string;
   scannerAutoCrop: boolean;
-  scannerDefaultFilter: 'docPro' | 'color' | 'magic' | 'grayscale' | 'bw';
+  scannerDefaultFilter: 'docPro' | 'cleanNotes' | 'color' | 'magic' | 'grayscale' | 'bw';
   exportQuality: 'standard' | 'high' | 'maximum';
   localOnlyMode: boolean;
 }
@@ -209,6 +209,10 @@ export interface AddedTextBox {
   letterSpacing: number;
   zIndex?: number;
   layerPlacement?: 'front' | 'behind';
+  visible?: boolean;
+  locked?: boolean;
+  groupId?: string;
+  layerName?: string;
 }
 
 export interface AddedImageOverlay {
@@ -232,6 +236,10 @@ export interface AddedImageOverlay {
   lockAspect?: boolean;
   zIndex?: number;
   layerPlacement?: 'front' | 'behind';
+  visible?: boolean;
+  locked?: boolean;
+  groupId?: string;
+  layerName?: string;
 }
 
 export interface AnnotationOverlay {
@@ -281,6 +289,10 @@ export interface AnnotationOverlay {
   signerName?: string;
   zIndex?: number;
   layerPlacement?: 'front' | 'behind';
+  visible?: boolean;
+  locked?: boolean;
+  groupId?: string;
+  layerName?: string;
 }
 
 export type ActiveWorkspace =

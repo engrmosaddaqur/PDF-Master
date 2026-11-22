@@ -14,6 +14,10 @@ interface UsePdfPinchZoomOptions {
   dragPan?: boolean | 'mouse' | 'all';
   /** Allow double-tap / double-click on viewer canvas to toggle 1x <-> 2x zoom centered at cursor */
   doubleTapZoom?: boolean;
+  /** Optional baseline scale used when double-tap zooms back out */
+  defaultScale?: number;
+  /** Live callback firing at 60fps during pinch / trackpad wheel zoom before commit */
+  onZoomGestureChange?: (active: boolean, previewScale: number) => void;
 }
 
 interface VisualZoomSession {
@@ -22,7 +26,7 @@ interface VisualZoomSession {
   targetScale: number;
   localX: number;
   localY: number;
-  oldScrollWidth: number;
+  oldContentWidth: number;
   endViewX: number;
   endViewY: number;
 }
@@ -78,9 +82,11 @@ export function usePdfPinchZoom({
   scale,
   setScale,
   minScale = 0.35,
-  maxScale = 3.5,
+  maxScale = 4.0,
   dragPan = false,
   doubleTapZoom = false,
+  defaultScale,
+  onZoomGestureChange,
 }: UsePdfPinchZoomOptions) {
   const scaleRef = useRef(scale);
   scaleRef.current = scale;
@@ -91,12 +97,19 @@ export function usePdfPinchZoom({
   const doubleTapRef = useRef(doubleTapZoom);
   doubleTapRef.current = doubleTapZoom;
 
+  const defaultScaleRef = useRef(defaultScale);
+  defaultScaleRef.current = defaultScale;
+
+  const onZoomGestureRef = useRef(onZoomGestureChange);
+  onZoomGestureRef.current = onZoomGestureChange;
+
   const pinchRef = useRef<PinchState | null>(null);
   const pendingAnchorRef = useRef<PendingZoomAnchor | null>(null);
   const virtualScrollRef = useRef<{ left: number; top: number }>({ left: 0, top: 0 });
   const spaceHeldRef = useRef(false);
   const momentumRafRef = useRef<number | null>(null);
   const wheelSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const savedScrollerTouchRef = useRef<string | null>(null);
 
   const visualZoomRef = useRef<VisualZoomSession>({
     active: false,
@@ -104,7 +117,7 @@ export function usePdfPinchZoom({
     targetScale: scale,
     localX: 0,
     localY: 0,
-    oldScrollWidth: 0,
+    oldContentWidth: 0,
     endViewX: 0,
     endViewY: 0,
   });
@@ -185,13 +198,14 @@ export function usePdfPinchZoom({
     pendingAnchorRef.current = null;
 
     const ratio = scale / Math.max(0.01, anchor.prevScale);
-    const newCenter = scroller.scrollWidth / 2;
+    const newWidth = contentEl ? contentEl.offsetWidth : scroller.scrollWidth;
+    const newCenter = newWidth / 2;
     const maxLeft = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
     const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-    const targetLeft = Math.max(
-      0,
-      Math.min(maxLeft, newCenter + anchor.dxFromCenter * ratio - anchor.viewX)
-    );
+    const targetLeft =
+      maxLeft <= 0
+        ? 0
+        : Math.max(0, Math.min(maxLeft, newCenter + anchor.dxFromCenter * ratio - anchor.viewX));
     const targetTop = Math.max(0, Math.min(maxTop, anchor.docY * ratio - anchor.viewY));
 
     virtualScrollRef.current = { left: targetLeft, top: targetTop };
@@ -269,7 +283,7 @@ export function usePdfPinchZoom({
         if (nextLeft === 0 || nextLeft === maxLeft) curVx = 0;
         if (nextTop === 0 || nextTop === maxTop) curVy = 0;
 
-        const decay = Math.pow(0.93, dt / 16);
+        const decay = Math.pow(0.945, dt / 16);
         curVx *= decay;
         curVy *= decay;
 
@@ -289,14 +303,16 @@ export function usePdfPinchZoom({
     const recordAnchor = (clientX: number, clientY: number, prevScale: number) => {
       const scroller = scrollRef?.current;
       if (!scroller) return;
+      const contentEl = contentRef?.current;
       const rect = scroller.getBoundingClientRect();
       const viewX = clientX - rect.left;
       const viewY = clientY - rect.top;
       const docX = virtualScrollRef.current.left + viewX;
       const docY = virtualScrollRef.current.top + viewY;
+      const refWidth = contentEl ? contentEl.offsetWidth : scroller.scrollWidth;
       pendingAnchorRef.current = {
         prevScale,
-        dxFromCenter: docX - scroller.scrollWidth / 2,
+        dxFromCenter: docX - refWidth / 2,
         docY,
         viewX,
         viewY,
@@ -316,12 +332,13 @@ export function usePdfPinchZoom({
         targetScale: scaleRef.current,
         localX: scroller.scrollLeft + viewX,
         localY: scroller.scrollTop + viewY,
-        oldScrollWidth: scroller.scrollWidth,
+        oldContentWidth: contentEl.offsetWidth || scroller.scrollWidth,
         endViewX: viewX,
         endViewY: viewY,
       };
       contentEl.style.willChange = 'transform';
       contentEl.style.transformOrigin = '0 0';
+      onZoomGestureRef.current?.(true, scaleRef.current);
       return true;
     };
 
@@ -335,7 +352,7 @@ export function usePdfPinchZoom({
       const curViewX = clientX - rect.left;
       const curViewY = clientY - rect.top;
 
-      // Re-anchor local point smoothly when cursor moves across viewport between wheel ticks
+      // Re-anchor local point smoothly when fingers or cursor pan across viewport
       const ratio = nextScale / Math.max(0.01, vz.baseScale);
       const desiredScrolledX = scroller.scrollLeft + curViewX;
       const desiredScrolledY = scroller.scrollTop + curViewY;
@@ -346,6 +363,7 @@ export function usePdfPinchZoom({
       vz.endViewX = curViewX;
       vz.endViewY = curViewY;
       contentEl.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) scale(${ratio.toFixed(4)})`;
+      onZoomGestureRef.current?.(true, nextScale);
     };
 
     const commitVisualZoom = () => {
@@ -356,6 +374,7 @@ export function usePdfPinchZoom({
       const vz = visualZoomRef.current;
       if (!vz.active) return;
       vz.active = false;
+      onZoomGestureRef.current?.(false, vz.targetScale);
 
       const scroller = scrollRef?.current;
       const finalScale = vz.targetScale;
@@ -376,7 +395,7 @@ export function usePdfPinchZoom({
 
       pendingAnchorRef.current = {
         prevScale: vz.baseScale,
-        dxFromCenter: vz.localX - vz.oldScrollWidth / 2,
+        dxFromCenter: vz.localX - vz.oldContentWidth / 2,
         docY: vz.localY,
         viewX: vz.endViewX,
         viewY: vz.endViewY,
@@ -424,6 +443,9 @@ export function usePdfPinchZoom({
         lastTime: performance.now(),
       };
       if (scrollRef?.current) {
+        if (savedScrollerTouchRef.current === null) {
+          savedScrollerTouchRef.current = scrollRef.current.style.touchAction || '';
+        }
         scrollRef.current.style.touchAction = 'none';
       }
       beginVisualZoom(mid.x, mid.y);
@@ -439,7 +461,7 @@ export function usePdfPinchZoom({
         const rawDeltaY =
           e.deltaMode === 1 ? e.deltaY * 32 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY;
         const clampedDelta = Math.max(-180, Math.min(180, rawDeltaY));
-        const factor = Math.exp(-clampedDelta * 0.0026);
+        const factor = Math.exp(-clampedDelta * 0.0028);
 
         if (contentRef?.current && scrollRef?.current) {
           if (!visualZoomRef.current.active) {
@@ -454,7 +476,7 @@ export function usePdfPinchZoom({
               Math.hypot(
                 curViewX - visualZoomRef.current.endViewX,
                 curViewY - visualZoomRef.current.endViewY
-              ) > 18
+              ) > 16
             ) {
               const vz = visualZoomRef.current;
               const prevRatio = vz.targetScale / Math.max(0.01, vz.baseScale);
@@ -472,7 +494,7 @@ export function usePdfPinchZoom({
           if (wheelSettleTimerRef.current) clearTimeout(wheelSettleTimerRef.current);
           wheelSettleTimerRef.current = setTimeout(() => {
             commitVisualZoom();
-          }, 95);
+          }, 185);
         } else {
           syncVirtualFromDom();
           const prev = scaleRef.current;
@@ -507,11 +529,15 @@ export function usePdfPinchZoom({
     const triggerDoubleTapAt = (clientX: number, clientY: number) => {
       syncVirtualFromDom();
       const prev = scaleRef.current;
-      const mobileBase =
-        typeof window !== 'undefined' && window.innerWidth < 640
+      const fallbackBase =
+        defaultScaleRef.current ??
+        (typeof window !== 'undefined' && window.innerWidth < 640
           ? Math.max(0.55, Math.min(1.0, (window.innerWidth - 32) / 595))
-          : 1.05;
-      const next = prev > 1.4 ? clampScale(mobileBase) : clampScale(Math.max(1.85, prev * 1.75));
+          : 1.05);
+      const next =
+        prev > fallbackBase * 1.35
+          ? clampScale(fallbackBase)
+          : clampScale(Math.max(fallbackBase * 1.95, prev * 1.75));
       if (Math.abs(next - prev) >= 0.02) {
         recordAnchor(clientX, clientY, prev);
         setScale(next);
@@ -520,10 +546,12 @@ export function usePdfPinchZoom({
 
     const onTouchStart = (e: TouchEvent) => {
       cancelMomentum();
-      if (e.touches.length === 2) {
+      if (e.touches.length >= 2) {
         if (e.cancelable) e.preventDefault();
         e.stopPropagation();
-        startPinch(e.touches);
+        if (e.touches.length === 2) {
+          startPinch(e.touches);
+        }
         return;
       }
 
@@ -665,8 +693,9 @@ export function usePdfPinchZoom({
         }
         pinchRef.current = null;
         panSessionRef.current.active = false;
-        if (scrollRef?.current) {
-          scrollRef.current.style.touchAction = 'pan-x pan-y';
+        if (scrollRef?.current && savedScrollerTouchRef.current !== null) {
+          scrollRef.current.style.touchAction = savedScrollerTouchRef.current;
+          savedScrollerTouchRef.current = null;
         }
         if (wasCustomPanning && performance.now() - lastTime < 90) {
           startMomentum(vx, vy);

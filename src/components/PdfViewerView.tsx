@@ -205,10 +205,25 @@ const LazyPageCanvas: React.FC<{
 
       if (!canvas) return;
       let active = true;
+      // Double-buffer onto an offscreen canvas when re-rendering at a new zoom scale
+      // so the existing crisp page stays visible with zero white-flash flicker.
+      const useOffscreen = canvas.width > 0 && canvas.height > 0;
+      const targetCanvas = useOffscreen ? document.createElement('canvas') : canvas;
       setRendering(true);
-      renderPageToCanvas(pdfBytes, pageNumber, canvas, renderScale, rotation)
+      renderPageToCanvas(pdfBytes, pageNumber, targetCanvas, renderScale, rotation)
         .then((res) => {
-          if (active && res.unscaledWidth > 0 && res.unscaledHeight > 0) {
+          if (!active) return;
+          if (useOffscreen && canvasRef.current) {
+            const visible = canvasRef.current;
+            if (visible.width !== targetCanvas.width) visible.width = targetCanvas.width;
+            if (visible.height !== targetCanvas.height) visible.height = targetCanvas.height;
+            const vctx = visible.getContext('2d');
+            if (vctx) {
+              vctx.clearRect(0, 0, visible.width, visible.height);
+              vctx.drawImage(targetCanvas, 0, 0);
+            }
+          }
+          if (res.unscaledWidth > 0 && res.unscaledHeight > 0) {
             setDims((prev) =>
               Math.abs(prev.width - res.unscaledWidth) < 0.5 &&
               Math.abs(prev.height - res.unscaledHeight) < 0.5
@@ -220,10 +235,15 @@ const LazyPageCanvas: React.FC<{
         })
         .catch(() => {})
         .finally(() => {
+          if (useOffscreen) {
+            targetCanvas.width = 0;
+            targetCanvas.height = 0;
+          }
           if (active) setRendering(false);
         });
       return () => {
         active = false;
+        cancelCanvasRender(targetCanvas);
       };
     }, [shouldRender, pdfBytes, pageNumber, renderScale, rotation]);
 
@@ -478,9 +498,14 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
   latestPageRef.current = currentPage;
   const didInitialJumpRef = useRef(false);
 
+  const [zoomHud, setZoomHud] = useState<{ active: boolean; pct: number }>({
+    active: false,
+    pct: Math.round(scale * 100),
+  });
+
   // Single debounced renderScale at parent level instead of N per-page timers
   useEffect(() => {
-    const id = setTimeout(() => setRenderScale(scale), 100);
+    const id = setTimeout(() => setRenderScale(scale), 110);
     return () => clearTimeout(id);
   }, [scale]);
 
@@ -491,9 +516,12 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     scale,
     setScale,
     minScale: 0.35,
-    maxScale: 3.5,
+    maxScale: 4.0,
     dragPan: textSelectEnabled || formFillMode ? false : 'mouse',
     doubleTapZoom: !textSelectEnabled && !formFillMode,
+    onZoomGestureChange: (active, previewScale) => {
+      setZoomHud({ active, pct: Math.round(previewScale * 100) });
+    },
   });
 
   const registerPageRef = useCallback((pNum: number, el: HTMLDivElement | null) => {
@@ -1251,7 +1279,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
             <ZoomOut className="w-4 h-4" />
           </button>
           <button
-            onClick={() => setScale((s) => Math.min(3.5, Number((s + 0.15).toFixed(2))))}
+            onClick={() => setScale((s) => Math.min(4.0, Number((s + 0.15).toFixed(2))))}
             aria-label="Zoom in"
             className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 shrink-0"
           >
@@ -1420,6 +1448,13 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
         >
           <Minimize2 className="w-5 h-5" />
         </button>
+      )}
+
+      {/* Live Gesture Zoom HUD */}
+      {zoomHud.active && (
+        <div className="pointer-events-none fixed top-20 left-1/2 -translate-x-1/2 z-50 px-3 py-1 rounded-xl bg-slate-900/85 text-white text-xs font-mono-nums font-bold shadow-lg backdrop-blur">
+          {zoomHud.pct}%
+        </div>
       )}
 
       {/* PDF Canvas Viewport */}

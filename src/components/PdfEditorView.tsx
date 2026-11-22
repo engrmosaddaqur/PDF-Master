@@ -29,6 +29,7 @@ import {
   EyeOff,
   FlipHorizontal2,
   FlipVertical2,
+  FolderKanban,
   Hand,
   Highlighter,
   ImagePlus,
@@ -57,6 +58,7 @@ import {
   Type as TypeIcon,
   Underline,
   Undo2,
+  Ungroup,
   Unlock,
   ZoomIn,
   ZoomOut,
@@ -78,6 +80,7 @@ import { cloneEditorState } from '../services/storageService';
 import {
   OFFICIAL_FONT_OPTIONS,
   applyPdfEditsToBytes,
+  cancelCanvasRender,
   cloneBuffer,
   computeSha256Hex,
   computeStickyArrowGeometry,
@@ -90,7 +93,13 @@ import {
 import { detectOcrLineRuns } from '../services/ocrService';
 import { saveBufferToDeviceStorage } from '../services/deviceFileActions';
 import { SignatureModal } from './SignatureModal';
+import {
+  EditorLayerPanel,
+  type SelectedElementRef,
+  type UnifiedOverlayItem,
+} from './EditorLayerPanel';
 import { usePdfPinchZoom } from '../hooks/usePdfPinchZoom';
+import { createEmptyEditorState, useEditorHistory } from '../hooks/useEditorHistory';
 
 interface PdfEditorViewProps {
   doc: DocumentRecord;
@@ -119,13 +128,6 @@ type EditorTool =
   | 'signature'
   | 'stamp';
 
-type EditorStateSnapshot = PdfEditorState;
-
-type SelectedElementRef = {
-  kind: 'image' | 'textBox' | 'annotation';
-  id: string;
-};
-
 type LayerAction =
   | 'forward'
   | 'backward'
@@ -134,12 +136,63 @@ type LayerAction =
   | 'behindContent'
   | 'frontContent';
 
-type UnifiedOverlayItem =
-  | { kind: 'textBox'; id: string; z: number; order: number; behind: boolean; item: AddedTextBox }
-  | { kind: 'image'; id: string; z: number; order: number; behind: boolean; item: AddedImageOverlay }
-  | { kind: 'annotation'; id: string; z: number; order: number; behind: boolean; item: AnnotationOverlay };
+function expandSelectionByGroups(
+  snap: PdfEditorState,
+  pg: number,
+  baseRefs: SelectedElementRef[],
+  opts?: { unlockedOnly?: boolean; visibleOnly?: boolean }
+): SelectedElementRef[] {
+  const unlockedOnly = opts?.unlockedOnly ?? true;
+  const visibleOnly = opts?.visibleOnly ?? true;
+  const groupIds = new Set<string>();
+  const outMap = new Map<string, SelectedElementRef>();
 
-const MAX_UNDO_HISTORY = 50;
+  const canInclude = (item: { pageNumber: number; locked?: boolean; visible?: boolean }) => {
+    if (item.pageNumber !== pg) return false;
+    if (visibleOnly && item.visible === false) return false;
+    if (unlockedOnly && item.locked) return false;
+    return true;
+  };
+
+  for (const r of baseRefs) {
+    if (r.kind === 'image') {
+      const im = snap.addedImages.find((x) => x.id === r.id);
+      if (!im || !canInclude(im)) continue;
+      outMap.set(`image:${im.id}`, r);
+      if (im.groupId) groupIds.add(im.groupId);
+    } else if (r.kind === 'textBox') {
+      const tb = snap.addedTexts.find((x) => x.id === r.id);
+      if (!tb || !canInclude(tb)) continue;
+      outMap.set(`textBox:${tb.id}`, r);
+      if (tb.groupId) groupIds.add(tb.groupId);
+    } else {
+      const an = snap.annotations.find((x) => x.id === r.id);
+      if (!an || !canInclude(an)) continue;
+      outMap.set(`annotation:${an.id}`, r);
+      if (an.groupId) groupIds.add(an.groupId);
+    }
+  }
+
+  if (groupIds.size > 0) {
+    for (const tb of snap.addedTexts) {
+      if (tb.groupId && groupIds.has(tb.groupId) && canInclude(tb)) {
+        outMap.set(`textBox:${tb.id}`, { kind: 'textBox', id: tb.id });
+      }
+    }
+    for (const im of snap.addedImages) {
+      if (im.groupId && groupIds.has(im.groupId) && canInclude(im)) {
+        outMap.set(`image:${im.id}`, { kind: 'image', id: im.id });
+      }
+    }
+    for (const an of snap.annotations) {
+      if (an.groupId && groupIds.has(an.groupId) && canInclude(an)) {
+        outMap.set(`annotation:${an.id}`, { kind: 'annotation', id: an.id });
+      }
+    }
+  }
+
+  return Array.from(outMap.values());
+}
 
 function getElementBounds(
   kind: SelectedElementRef['kind'],
@@ -687,22 +740,29 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
   }
 
   // Restore persisted edits once per mounted session so previously added items stay live & re-editable
-  const initialSessionRef = useRef<EditorStateSnapshot>(
-    cloneEditorState(doc.editorState) || {
-      replacements: [],
-      addedTexts: [],
-      addedImages: [],
-      annotations: [],
-    }
+  const initialSessionRef = useRef<PdfEditorState>(
+    cloneEditorState(doc.editorState) || createEmptyEditorState()
   );
-  const [state, setState] = useState<EditorStateSnapshot>(() => initialSessionRef.current);
-  const [savedSnapshot, setSavedSnapshot] = useState<EditorStateSnapshot | null>(() =>
+  const history = useEditorHistory(initialSessionRef.current);
+  const {
+    state,
+    stateRef,
+    undoCount,
+    redoCount,
+    canUndo,
+    canRedo,
+    commit: commitState,
+    beginTransaction,
+    updateLive: updateStateLive,
+    commitTransaction,
+    cancelTransaction,
+    undo: undoHistory,
+    redo: redoHistory,
+  } = history;
+  const [savedSnapshot, setSavedSnapshot] = useState<PdfEditorState | null>(() =>
     doc.editorState ? initialSessionRef.current : null
   );
-  const stateRef = useRef(state);
-  stateRef.current = state;
-  const [undoStack, setUndoStack] = useState<EditorStateSnapshot[]>([]);
-  const [redoStack, setRedoStack] = useState<EditorStateSnapshot[]>([]);
+  const [showLayerPanel, setShowLayerPanel] = useState(false);
   const lastBoxPrefsRef = useRef<{ fontSize: number; fontFamily: PdfFontFamily }>({
     fontSize: 14,
     fontFamily: 'arial',
@@ -857,7 +917,6 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     id: string;
   } | null>(null);
 
-  const preGestureSnapshotRef = useRef<EditorStateSnapshot | null>(null);
   const pointerMovedRef = useRef(false);
   const lastGestureEndTsRef = useRef(0);
   const erasingActiveRef = useRef(false);
@@ -904,41 +963,6 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     setPageJumpInput(String(pageNumber));
   }, [pageNumber]);
 
-  const pushUndoSnapshot = useCallback((snap: EditorStateSnapshot) => {
-    const cloned = cloneEditorState(snap) || snap;
-    setUndoStack((u) => [...u.slice(-(MAX_UNDO_HISTORY - 1)), cloned]);
-    setRedoStack([]);
-  }, []);
-
-  const capturePreGestureSnapshot = useCallback(() => {
-    preGestureSnapshotRef.current = cloneEditorState(stateRef.current) || stateRef.current;
-  }, []);
-
-  const commitState = useCallback(
-    (updater: (prev: EditorStateSnapshot) => EditorStateSnapshot) => {
-      const current = stateRef.current;
-      const next = updater(current);
-      if (next === current) return;
-      const snapshotForHistory = cloneEditorState(current) || current;
-      setUndoStack((u) => [...u.slice(-(MAX_UNDO_HISTORY - 1)), snapshotForHistory]);
-      setRedoStack([]);
-      stateRef.current = next;
-      setState(next);
-    },
-    []
-  );
-
-  const updateStateLive = useCallback(
-    (updater: (prev: EditorStateSnapshot) => EditorStateSnapshot) => {
-      const current = stateRef.current;
-      const next = updater(current);
-      if (next === current) return;
-      stateRef.current = next;
-      setState(next);
-    },
-    []
-  );
-
   const closeActiveModals = useCallback(() => {
     setEditingRun(null);
     setAddingBoxPos(null);
@@ -952,11 +976,11 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     setShowToolGrid(false);
     setShowPageJump(false);
     textSubmitLockRef.current = false;
-    preGestureSnapshotRef.current = null;
   }, []);
 
   const openImagePicker = useCallback(() => {
     closeActiveModals();
+    setShowLayerPanel(false);
     setEyedropperActive(false);
     setDraggingItem(null);
     setResizingImage(null);
@@ -975,41 +999,38 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
   }, [closeActiveModals]);
 
   const handleUndo = useCallback(() => {
-    setUndoStack((u) => {
-      if (u.length === 0) return u;
-      const prevSnap = cloneEditorState(u[u.length - 1]) || u[u.length - 1];
-      const currentForRedo = cloneEditorState(stateRef.current) || stateRef.current;
-      setRedoStack((r) => [...r.slice(-(MAX_UNDO_HISTORY - 1)), currentForRedo]);
-      stateRef.current = prevSnap;
-      setState(prevSnap);
+    undoHistory((prevSnap) => {
       setSelectedElements((cur) => cur.filter((s) => doesSnapContainElement(prevSnap, s)));
-      return u.slice(0, -1);
     });
-  }, []);
+  }, [undoHistory]);
 
   const handleRedo = useCallback(() => {
-    setRedoStack((r) => {
-      if (r.length === 0) return r;
-      const nextSnap = cloneEditorState(r[r.length - 1]) || r[r.length - 1];
-      const currentForUndo = cloneEditorState(stateRef.current) || stateRef.current;
-      setUndoStack((u) => [...u.slice(-(MAX_UNDO_HISTORY - 1)), currentForUndo]);
-      stateRef.current = nextSnap;
-      setState(nextSnap);
+    redoHistory((nextSnap) => {
       setSelectedElements((cur) => cur.filter((s) => doesSnapContainElement(nextSnap, s)));
-      return r.slice(0, -1);
     });
-  }, []);
+  }, [redoHistory]);
 
   const selectAllOnCurrentPage = useCallback(() => {
     const snap = stateRef.current;
     const refs: SelectedElementRef[] = [
-      ...snap.addedTexts.filter((x) => x.pageNumber === pageNumber).map((x) => ({ kind: 'textBox' as const, id: x.id })),
-      ...snap.addedImages.filter((x) => x.pageNumber === pageNumber).map((x) => ({ kind: 'image' as const, id: x.id })),
-      ...snap.annotations.filter((x) => x.pageNumber === pageNumber).map((x) => ({ kind: 'annotation' as const, id: x.id })),
+      ...snap.addedTexts
+        .filter((x) => x.pageNumber === pageNumber && x.visible !== false && !x.locked)
+        .map((x) => ({ kind: 'textBox' as const, id: x.id })),
+      ...snap.addedImages
+        .filter((x) => x.pageNumber === pageNumber && x.visible !== false && !x.locked)
+        .map((x) => ({ kind: 'image' as const, id: x.id })),
+      ...snap.annotations
+        .filter((x) => x.pageNumber === pageNumber && x.visible !== false && !x.locked)
+        .map((x) => ({ kind: 'annotation' as const, id: x.id })),
     ];
     setSelectedElements(refs);
     if (refs.length > 0) setActiveTool('select');
-  }, [pageNumber]);
+  }, [pageNumber, stateRef]);
+
+  const [zoomHud, setZoomHud] = useState<{ active: boolean; pct: number }>({
+    active: false,
+    pct: Math.round(scale * 100),
+  });
 
   // CRITICAL: Only enable 1-finger/left-mouse drag-pan when Pan tool is selected.
   // Spacebar + Drag & Middle-mouse drag & 2-finger pinch still work in all tools!
@@ -1020,8 +1041,11 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     scale,
     setScale,
     minScale: 0.4,
-    maxScale: 3.0,
+    maxScale: 4.0,
     dragPan: activeTool === 'pan' ? 'all' : false,
+    onZoomGestureChange: (active, previewScale) => {
+      setZoomHud({ active, pct: Math.round(previewScale * 100) });
+    },
   });
 
   useEffect(() => {
@@ -1070,10 +1094,11 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         return;
       }
 
-      if (e.key === 'Escape' && (selectedElements.length > 0 || multiSelectMode)) {
+      if (e.key === 'Escape' && (selectedElements.length > 0 || multiSelectMode || showLayerPanel)) {
         e.preventDefault();
         setSelectedElements([]);
         setMultiSelectMode(false);
+        setShowLayerPanel(false);
         return;
       }
 
@@ -1192,6 +1217,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     editingStampId,
     selectedElements,
     multiSelectMode,
+    showLayerPanel,
     doc.pageCount,
     pageSize.width,
     pageSize.height,
@@ -1210,17 +1236,36 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
 
   useEffect(() => {
     let active = true;
+    const visibleCanvas = canvasRef.current;
+    if (!visibleCanvas) return;
+    const useOffscreen = visibleCanvas.width > 0 && visibleCanvas.height > 0;
+    const targetCanvas = useOffscreen ? document.createElement('canvas') : visibleCanvas;
     const loadPageCanvas = async () => {
-      if (canvasRef.current) {
-        const res = await renderPageToCanvas(basePdfRef.current.bytes, pageNumber, canvasRef.current, renderScale, 0, true);
-        if (active) {
-          setPageSize({ width: res.unscaledWidth, height: res.unscaledHeight });
+      const res = await renderPageToCanvas(basePdfRef.current.bytes, pageNumber, targetCanvas, renderScale, 0, true);
+      if (!active) return;
+      if (useOffscreen && canvasRef.current) {
+        const cur = canvasRef.current;
+        if (cur.width !== targetCanvas.width) cur.width = targetCanvas.width;
+        if (cur.height !== targetCanvas.height) cur.height = targetCanvas.height;
+        const vctx = cur.getContext('2d');
+        if (vctx) {
+          vctx.clearRect(0, 0, cur.width, cur.height);
+          vctx.drawImage(targetCanvas, 0, 0);
         }
       }
+      setPageSize({ width: res.unscaledWidth, height: res.unscaledHeight });
     };
-    loadPageCanvas().catch(() => {});
+    loadPageCanvas()
+      .catch(() => {})
+      .finally(() => {
+        if (useOffscreen) {
+          targetCanvas.width = 0;
+          targetCanvas.height = 0;
+        }
+      });
     return () => {
       active = false;
+      cancelCanvasRender(targetCanvas);
     };
   }, [doc.id, pageNumber, renderScale]);
 
@@ -1325,15 +1370,17 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
   };
 
   const eraseAtPoint = (pt: { x: number; y: number }) => {
-    setState((prev) => {
+    updateStateLive((prev) => {
       const nextAnns = prev.annotations.filter(
         (an) =>
           an.pageNumber !== pageNumber ||
+          an.visible === false ||
+          Boolean(an.locked) ||
           !doesEraserHitAnnotation(an, pt.x, pt.y, eraserRadius, eraserIncludeAll)
       );
       const nextTexts = eraserIncludeAll
         ? prev.addedTexts.filter((tb) => {
-            if (tb.pageNumber !== pageNumber) return true;
+            if (tb.pageNumber !== pageNumber || tb.visible === false || tb.locked) return true;
             const estH = Math.max(24, tb.fontSize * 1.6);
             return !(
               pt.x >= tb.x - eraserRadius &&
@@ -1345,7 +1392,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         : prev.addedTexts;
       const nextImgs = eraserIncludeAll
         ? prev.addedImages.filter((im) => {
-            if (im.pageNumber !== pageNumber) return true;
+            if (im.pageNumber !== pageNumber || im.visible === false || im.locked) return true;
             return !(
               pt.x >= im.x - eraserRadius &&
               pt.x <= im.x + im.width + eraserRadius &&
@@ -1361,14 +1408,12 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         nextImgs.length !== prev.addedImages.length
       ) {
         erasedAnythingRef.current = true;
-        const next = {
+        return {
           ...prev,
           annotations: nextAnns,
           addedTexts: nextTexts,
           addedImages: nextImgs,
         };
-        stateRef.current = next;
-        return next;
       }
       return prev;
     });
@@ -1518,7 +1563,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       e.preventDefault();
       e.stopPropagation();
       tryCapturePointer(e.currentTarget, e.pointerId);
-      capturePreGestureSnapshot();
+      beginTransaction('Erase');
       erasingActiveRef.current = true;
       erasedAnythingRef.current = false;
       const pt = toUnscaledCoords(e.clientX, e.clientY);
@@ -1544,11 +1589,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       return;
     }
 
-    if (
-      activeTool === 'select' &&
-      e.target === overlayRef.current &&
-      (e.pointerType === 'mouse' || multiSelectMode)
-    ) {
+    if (activeTool === 'select' && e.target === overlayRef.current) {
       e.preventDefault();
       e.stopPropagation();
       const pt = toUnscaledCoords(e.clientX, e.clientY);
@@ -1583,7 +1624,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     if (draggingStickyTip) {
       pointerMovedRef.current = true;
       const pt = toUnscaledCoords(e.clientX, e.clientY);
-      setState((prev) => ({
+      updateStateLive((prev) => ({
         ...prev,
         annotations: prev.annotations.map((an) =>
           an.id === draggingStickyTip.id
@@ -1603,7 +1644,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       pointerMovedRef.current = true;
       const dx = (e.clientX - resizingTextBox.startClientX) / scale;
       const newW = Math.round(Math.max(70, Math.min(pageSize.width - 20, resizingTextBox.origW + dx)));
-      setState((prev) => ({
+      updateStateLive((prev) => ({
         ...prev,
         addedTexts: prev.addedTexts.map((tb) =>
           tb.id === resizingTextBox.id ? { ...tb, width: newW } : tb
@@ -1674,7 +1715,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         }
       }
 
-      setState((prev) => ({
+      updateStateLive((prev) => ({
         ...prev,
         addedImages: prev.addedImages.map((im) =>
           im.id === resizingImage.id
@@ -1697,7 +1738,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       const dy = (e.clientY - resizingAnnotation.startClientY) / scale;
       const { id, handle, origX, origY, origW, origH } = resizingAnnotation;
 
-      setState((prev) => ({
+      updateStateLive((prev) => ({
         ...prev,
         annotations: prev.annotations.map((an) => {
           if (an.id !== id) return an;
@@ -1833,7 +1874,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       const tbOrigMap = new Map(origsList.filter((o) => o.kind === 'textBox').map((o) => [o.id, o]));
       const annOrigMap = new Map(origsList.filter((o) => o.kind === 'annotation').map((o) => [o.id, o]));
 
-      setState((prev) => ({
+      updateStateLive((prev) => ({
         ...prev,
         addedImages:
           imgOrigMap.size > 0
@@ -1984,7 +2025,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     erasingActiveRef.current = false;
     erasedAnythingRef.current = false;
     setEraserCursor(null);
-    preGestureSnapshotRef.current = null;
+    cancelTransaction();
     dragStartRef.current = null;
     liveFreehandRef.current = [];
     liveBoxRef.current = null;
@@ -1998,37 +2039,29 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     setSnapGuides(null);
     if (draggingStickyTip) {
       lastGestureEndTsRef.current = performance.now();
-      if (pointerMovedRef.current && preGestureSnapshotRef.current) {
-        pushUndoSnapshot(preGestureSnapshotRef.current);
-      }
-      preGestureSnapshotRef.current = null;
+      if (pointerMovedRef.current) commitTransaction('Move sticky note arrow');
+      else cancelTransaction();
       setDraggingStickyTip(null);
       return;
     }
     if (resizingTextBox) {
       lastGestureEndTsRef.current = performance.now();
-      if (pointerMovedRef.current && preGestureSnapshotRef.current) {
-        pushUndoSnapshot(preGestureSnapshotRef.current);
-      }
-      preGestureSnapshotRef.current = null;
+      if (pointerMovedRef.current) commitTransaction('Resize text box');
+      else cancelTransaction();
       setResizingTextBox(null);
       return;
     }
     if (resizingImage) {
       lastGestureEndTsRef.current = performance.now();
-      if (pointerMovedRef.current && preGestureSnapshotRef.current) {
-        pushUndoSnapshot(preGestureSnapshotRef.current);
-      }
-      preGestureSnapshotRef.current = null;
+      if (pointerMovedRef.current) commitTransaction('Resize image');
+      else cancelTransaction();
       setResizingImage(null);
       return;
     }
     if (resizingAnnotation) {
       lastGestureEndTsRef.current = performance.now();
-      if (pointerMovedRef.current && preGestureSnapshotRef.current) {
-        pushUndoSnapshot(preGestureSnapshotRef.current);
-      }
-      preGestureSnapshotRef.current = null;
+      if (pointerMovedRef.current) commitTransaction('Resize annotation');
+      else cancelTransaction();
       setResizingAnnotation(null);
       return;
     }
@@ -2036,28 +2069,52 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       lastGestureEndTsRef.current = performance.now();
       const wasTap = !pointerMovedRef.current;
       const item = draggingItem;
-      if (!wasTap && preGestureSnapshotRef.current) {
-        pushUndoSnapshot(preGestureSnapshotRef.current);
-      }
-      preGestureSnapshotRef.current = null;
+      if (!wasTap) commitTransaction('Move element');
+      else cancelTransaction();
       setDraggingItem(null);
       if (wasTap) {
         if (item.toggleOffOnTap) {
+          const gid = (() => {
+            const s = stateRef.current;
+            if (item.kind === 'image') return s.addedImages.find((x) => x.id === item.id)?.groupId;
+            if (item.kind === 'textBox') return s.addedTexts.find((x) => x.id === item.id)?.groupId;
+            return s.annotations.find((x) => x.id === item.id)?.groupId;
+          })();
           setSelectedElements((prev) =>
-            prev.filter((s) => !(s.kind === item.kind && s.id === item.id))
+            prev.filter((s) => {
+              if (s.kind === item.kind && s.id === item.id) return false;
+              if (!gid) return true;
+              const snap = stateRef.current;
+              const siblingGid =
+                s.kind === 'image'
+                  ? snap.addedImages.find((x) => x.id === s.id)?.groupId
+                  : s.kind === 'textBox'
+                  ? snap.addedTexts.find((x) => x.id === s.id)?.groupId
+                  : snap.annotations.find((x) => x.id === s.id)?.groupId;
+              return siblingGid !== gid;
+            })
           );
           return;
         }
-        if (!multiSelectMode && selectedElements.length > 1) {
+        const clickedGroupSel = expandSelectionByGroups(
+          stateRef.current,
+          pageNumber,
+          [{ kind: item.kind, id: item.id }]
+        );
+        if (!multiSelectMode && selectedElements.length > 1 && clickedGroupSel.length <= 1) {
           setSelectedElement({ kind: item.kind, id: item.id });
           return;
         }
         if (!multiSelectMode) {
+          if (clickedGroupSel.length > 1) {
+            setSelectedElements(clickedGroupSel);
+            return;
+          }
           setSelectedElement({ kind: item.kind, id: item.id });
           // Tap once to select & reveal resize/editing controls; tap again (already selected) to open quick editor
           if (item.wasSelectedBeforeDown) {
             if (item.kind === 'image') {
-              capturePreGestureSnapshot();
+              beginTransaction('Adjust image');
               setShowImageAdjustModal(true);
             } else if (item.kind === 'textBox') {
               const tb = stateRef.current.addedTexts.find((x) => x.id === item.id);
@@ -2075,11 +2132,9 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     if (erasingActiveRef.current) {
       lastGestureEndTsRef.current = performance.now();
       erasingActiveRef.current = false;
-      if (erasedAnythingRef.current && preGestureSnapshotRef.current) {
-        pushUndoSnapshot(preGestureSnapshotRef.current);
-      }
+      if (erasedAnythingRef.current) commitTransaction('Erase');
+      else cancelTransaction();
       erasedAnythingRef.current = false;
-      preGestureSnapshotRef.current = null;
       return;
     }
 
@@ -2092,16 +2147,18 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       if (mBox && (mBox.w > 6 || mBox.h > 6)) {
         lastGestureEndTsRef.current = performance.now();
         const unified = buildUnifiedPageItems(stateRef.current, pageNumber);
-        const hits: SelectedElementRef[] = [];
+        const rawHits: SelectedElementRef[] = [];
         for (const u of unified) {
+          if (u.item.visible === false || u.item.locked) continue;
           const b = getElementBounds(u.kind, u.item);
           const overlaps =
             b.x <= mBox.x + mBox.w &&
             b.x + b.w >= mBox.x &&
             b.y <= mBox.y + mBox.h &&
             b.y + b.h >= mBox.y;
-          if (overlaps) hits.push({ kind: u.kind, id: u.id });
+          if (overlaps) rawHits.push({ kind: u.kind, id: u.id });
         }
+        const hits = expandSelectionByGroups(stateRef.current, pageNumber, rawHits);
         if (e?.shiftKey || multiSelectMode) {
           setSelectedElements((prev) => {
             const seen = new Set(prev.map((s) => `${s.kind}:${s.id}`));
@@ -2639,12 +2696,41 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     () => unifiedPageItems.filter((u) => !u.behind),
     [unifiedPageItems]
   );
+  const visibleBehindPageItems = useMemo(
+    () => behindPageItems.filter((u) => u.item.visible !== false),
+    [behindPageItems]
+  );
+  const visibleFrontPageItems = useMemo(
+    () => frontPageItems.filter((u) => u.item.visible !== false),
+    [frontPageItems]
+  );
   const hasMultiSelection = selectedElements.length > 1;
   const showContextualSubBar =
     Boolean(hasMultiSelection || selectedImg || selectedTextBox || selectedAnn) || activeTool !== 'pan';
   const multiSelectedTextCount = selectedElements.filter((s) => s.kind === 'textBox').length;
   const multiSelectedImgCount = selectedElements.filter((s) => s.kind === 'image').length;
   const multiSelectedAnnCount = selectedElements.filter((s) => s.kind === 'annotation').length;
+  const selectedGroupMetrics = useMemo(() => {
+    const groupIds = new Set<string>();
+    let anyUnGrouped = false;
+    let unlockedCount = 0;
+    for (const s of selectedElements) {
+      const item =
+        s.kind === 'textBox'
+          ? pageAddedTexts.find((x) => x.id === s.id)
+          : s.kind === 'image'
+          ? pageAddedImages.find((x) => x.id === s.id)
+          : pageAnnotations.find((x) => x.id === s.id);
+      if (!item) continue;
+      if (!item.locked) unlockedCount += 1;
+      if (item.groupId) groupIds.add(item.groupId);
+      else anyUnGrouped = true;
+    }
+    return {
+      canGroup: unlockedCount >= 2 && (groupIds.size !== 1 || anyUnGrouped),
+      anyGrouped: groupIds.size > 0,
+    };
+  }, [selectedElements, pageAddedTexts, pageAddedImages, pageAnnotations]);
   const allSelectedBehind = useMemo(() => {
     if (selectedElements.length === 0) return false;
     return selectedElements.every((s) => {
@@ -2663,19 +2749,33 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     opts?: { origPoints?: Array<{ x: number; y: number }>; origTipX?: number; origTipY?: number }
   ) => {
     if (lockExistingElements || eyedropperActive) return;
+    const snapCheck = stateRef.current;
+    const clickedItem =
+      kind === 'image'
+        ? snapCheck.addedImages.find((x) => x.id === id)
+        : kind === 'textBox'
+        ? snapCheck.addedTexts.find((x) => x.id === id)
+        : snapCheck.annotations.find((x) => x.id === id);
+    if (!clickedItem || clickedItem.visible === false || clickedItem.locked) return;
+
     e.stopPropagation();
     pointerMovedRef.current = false;
-    capturePreGestureSnapshot();
+    beginTransaction('Move element');
     const toggleRequested = e.shiftKey || e.ctrlKey || e.metaKey || multiSelectMode;
     const wasSelected = isElementSelected(kind, id);
+    const groupExpanded = expandSelectionByGroups(snapCheck, pageNumber, [{ kind, id }]);
     let activeSel: SelectedElementRef[];
     if (wasSelected) {
       activeSel = selectedElements;
     } else if (toggleRequested) {
-      activeSel = [...selectedElements, { kind, id }];
+      const seen = new Set(selectedElements.map((s) => `${s.kind}:${s.id}`));
+      activeSel = [...selectedElements];
+      for (const g of groupExpanded) {
+        if (!seen.has(`${g.kind}:${g.id}`)) activeSel.push(g);
+      }
       setSelectedElements(activeSel);
     } else {
-      activeSel = [{ kind, id }];
+      activeSel = groupExpanded.length > 0 ? groupExpanded : [{ kind, id }];
       setSelectedElements(activeSel);
     }
     const curSnap = stateRef.current;
@@ -2719,6 +2819,16 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
   const duplicateSelectedElement = () => {
     if (selectedElements.length === 0) return;
     const newRefs: SelectedElementRef[] = [];
+    const groupRemap = new Map<string, string>();
+    const mapGroup = (oldGid?: string) => {
+      if (!oldGid) return undefined;
+      let nextG = groupRemap.get(oldGid);
+      if (!nextG) {
+        nextG = nextElementId('grp');
+        groupRemap.set(oldGid, nextG);
+      }
+      return nextG;
+    };
     commitState((prev) => {
       let nextZ = getNextTopZIndex(prev, pageNumber);
       const addedImgs: AddedImageOverlay[] = [];
@@ -2734,6 +2844,9 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
           addedImgs.push({
             ...src,
             id: newId,
+            groupId: mapGroup(src.groupId),
+            locked: false,
+            visible: true,
             x: Math.min(pageSize.width - 40, src.x + 18),
             y: Math.min(pageSize.height - 40, src.y + 18),
             zIndex: nextZ,
@@ -2747,6 +2860,9 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
           addedTbs.push({
             ...src,
             id: newId,
+            groupId: mapGroup(src.groupId),
+            locked: false,
+            visible: true,
             x: Math.min(pageSize.width - 40, src.x + 18),
             y: Math.min(pageSize.height - 40, src.y + 18),
             zIndex: nextZ,
@@ -2760,6 +2876,9 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
           addedAnns.push({
             ...src,
             id: newId,
+            groupId: mapGroup(src.groupId),
+            locked: false,
+            visible: true,
             x: Math.min(pageSize.width - 30, src.x + 18),
             y: Math.min(pageSize.height - 30, src.y + 18),
             points: src.points?.map((p) => ({ x: p.x + 18, y: p.y + 18 })),
@@ -2778,7 +2897,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         addedTexts: [...prev.addedTexts, ...addedTbs],
         annotations: [...prev.annotations, ...addedAnns],
       };
-    });
+    }, 'Duplicate selection');
     if (newRefs.length > 0) setSelectedElements(newRefs);
   };
 
@@ -2792,13 +2911,238 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       addedImages: prev.addedImages.filter((im) => !imgIds.has(im.id)),
       addedTexts: prev.addedTexts.filter((tb) => !tbIds.has(tb.id)),
       annotations: prev.annotations.filter((an) => !annIds.has(an.id)),
-    }));
+    }), 'Delete selection');
     setSelectedElements([]);
+  };
+
+  const groupSelectedElements = () => {
+    if (selectedElements.length < 2) return;
+    const unlockedIds = new Set<string>();
+    const curSnap = stateRef.current;
+    for (const s of selectedElements) {
+      const item =
+        s.kind === 'image'
+          ? curSnap.addedImages.find((x) => x.id === s.id)
+          : s.kind === 'textBox'
+          ? curSnap.addedTexts.find((x) => x.id === s.id)
+          : curSnap.annotations.find((x) => x.id === s.id);
+      if (item && !item.locked && item.visible !== false) {
+        unlockedIds.add(`${s.kind}:${s.id}`);
+      }
+    }
+    if (unlockedIds.size < 2) return;
+    const newGroupId = nextElementId('grp');
+    commitState((prev) => ({
+      ...prev,
+      addedTexts: prev.addedTexts.map((tb) =>
+        unlockedIds.has(`textBox:${tb.id}`) ? { ...tb, groupId: newGroupId } : tb
+      ),
+      addedImages: prev.addedImages.map((im) =>
+        unlockedIds.has(`image:${im.id}`) ? { ...im, groupId: newGroupId } : im
+      ),
+      annotations: prev.annotations.map((an) =>
+        unlockedIds.has(`annotation:${an.id}`) ? { ...an, groupId: newGroupId } : an
+      ),
+    }), 'Group elements');
+  };
+
+  const ungroupSelectedElements = () => {
+    if (selectedElements.length === 0) return;
+    const keys = new Set(selectedElements.map((s) => `${s.kind}:${s.id}`));
+    commitState((prev) => {
+      const targetGids = new Set<string>();
+      prev.addedTexts.forEach((tb) => {
+        if (keys.has(`textBox:${tb.id}`) && tb.groupId) targetGids.add(tb.groupId);
+      });
+      prev.addedImages.forEach((im) => {
+        if (keys.has(`image:${im.id}`) && im.groupId) targetGids.add(im.groupId);
+      });
+      prev.annotations.forEach((an) => {
+        if (keys.has(`annotation:${an.id}`) && an.groupId) targetGids.add(an.groupId);
+      });
+      if (targetGids.size === 0) return prev;
+      return {
+        ...prev,
+        addedTexts: prev.addedTexts.map((tb) =>
+          tb.groupId && targetGids.has(tb.groupId) ? { ...tb, groupId: undefined } : tb
+        ),
+        addedImages: prev.addedImages.map((im) =>
+          im.groupId && targetGids.has(im.groupId) ? { ...im, groupId: undefined } : im
+        ),
+        annotations: prev.annotations.map((an) =>
+          an.groupId && targetGids.has(an.groupId) ? { ...an, groupId: undefined } : an
+        ),
+      };
+    }, 'Ungroup elements');
+  };
+
+  const handleToggleLayerVisibility = (ref: SelectedElementRef) => {
+    let becameHidden = false;
+    commitState((prev) => {
+      if (ref.kind === 'textBox') {
+        return {
+          ...prev,
+          addedTexts: prev.addedTexts.map((tb) => {
+            if (tb.id !== ref.id) return tb;
+            const nextVis = tb.visible === false;
+            becameHidden = !nextVis;
+            return { ...tb, visible: nextVis };
+          }),
+        };
+      }
+      if (ref.kind === 'image') {
+        return {
+          ...prev,
+          addedImages: prev.addedImages.map((im) => {
+            if (im.id !== ref.id) return im;
+            const nextVis = im.visible === false;
+            becameHidden = !nextVis;
+            return { ...im, visible: nextVis };
+          }),
+        };
+      }
+      return {
+        ...prev,
+        annotations: prev.annotations.map((an) => {
+          if (an.id !== ref.id) return an;
+          const nextVis = an.visible === false;
+          becameHidden = !nextVis;
+          return { ...an, visible: nextVis };
+        }),
+      };
+    }, 'Toggle layer visibility');
+    if (becameHidden) {
+      setSelectedElements((cur) => cur.filter((s) => !(s.kind === ref.kind && s.id === ref.id)));
+    }
+  };
+
+  const handleToggleLayerLock = (ref: SelectedElementRef) => {
+    let becameLocked = false;
+    commitState((prev) => {
+      if (ref.kind === 'textBox') {
+        return {
+          ...prev,
+          addedTexts: prev.addedTexts.map((tb) => {
+            if (tb.id !== ref.id) return tb;
+            becameLocked = !tb.locked;
+            return { ...tb, locked: becameLocked };
+          }),
+        };
+      }
+      if (ref.kind === 'image') {
+        return {
+          ...prev,
+          addedImages: prev.addedImages.map((im) => {
+            if (im.id !== ref.id) return im;
+            becameLocked = !im.locked;
+            return { ...im, locked: becameLocked };
+          }),
+        };
+      }
+      return {
+        ...prev,
+        annotations: prev.annotations.map((an) => {
+          if (an.id !== ref.id) return an;
+          becameLocked = !an.locked;
+          return { ...an, locked: becameLocked };
+        }),
+      };
+    }, 'Toggle layer lock');
+    if (becameLocked) {
+      setSelectedElements((cur) => cur.filter((s) => !(s.kind === ref.kind && s.id === ref.id)));
+    }
+  };
+
+  const handleDeleteSingleLayer = (ref: SelectedElementRef) => {
+    commitState((prev) => ({
+      ...prev,
+      addedTexts: ref.kind === 'textBox' ? prev.addedTexts.filter((x) => x.id !== ref.id) : prev.addedTexts,
+      addedImages: ref.kind === 'image' ? prev.addedImages.filter((x) => x.id !== ref.id) : prev.addedImages,
+      annotations: ref.kind === 'annotation' ? prev.annotations.filter((x) => x.id !== ref.id) : prev.annotations,
+    }), 'Delete layer');
+    setSelectedElements((cur) => cur.filter((s) => !(s.kind === ref.kind && s.id === ref.id)));
+  };
+
+  const handleReorderLayers = (
+    frontBottomToTop: SelectedElementRef[],
+    behindBottomToTop: SelectedElementRef[]
+  ) => {
+    const zMap = new Map<string, number>();
+    const placementMap = new Map<string, 'front' | 'behind'>();
+    behindBottomToTop.forEach((ref, idx) => {
+      const k = `${ref.kind}:${ref.id}`;
+      zMap.set(k, 100 + idx * 10);
+      placementMap.set(k, 'behind');
+    });
+    const offset = behindBottomToTop.length;
+    frontBottomToTop.forEach((ref, idx) => {
+      const k = `${ref.kind}:${ref.id}`;
+      zMap.set(k, 100 + (offset + idx) * 10);
+      placementMap.set(k, 'front');
+    });
+
+    commitState((prev) => ({
+      ...prev,
+      addedTexts: prev.addedTexts.map((tb) => {
+        if (tb.pageNumber !== pageNumber) return tb;
+        const k = `textBox:${tb.id}`;
+        const nz = zMap.get(k);
+        const np = placementMap.get(k);
+        if (nz === undefined && !np) return tb;
+        return { ...tb, zIndex: nz ?? tb.zIndex, layerPlacement: np ?? tb.layerPlacement };
+      }),
+      addedImages: prev.addedImages.map((im) => {
+        if (im.pageNumber !== pageNumber) return im;
+        const k = `image:${im.id}`;
+        const nz = zMap.get(k);
+        const np = placementMap.get(k);
+        if (nz === undefined && !np) return im;
+        return { ...im, zIndex: nz ?? im.zIndex, layerPlacement: np ?? im.layerPlacement };
+      }),
+      annotations: prev.annotations.map((an) => {
+        if (an.pageNumber !== pageNumber) return an;
+        const k = `annotation:${an.id}`;
+        const nz = zMap.get(k);
+        const np = placementMap.get(k);
+        if (nz === undefined && !np) return an;
+        return { ...an, zIndex: nz ?? an.zIndex, layerPlacement: np ?? an.layerPlacement };
+      }),
+    }), 'Reorder layers');
+  };
+
+  const handleSelectLayerFromPanel = (ref: SelectedElementRef, additive: boolean) => {
+    const cur = stateRef.current;
+    const item =
+      ref.kind === 'image'
+        ? cur.addedImages.find((x) => x.id === ref.id)
+        : ref.kind === 'textBox'
+        ? cur.addedTexts.find((x) => x.id === ref.id)
+        : cur.annotations.find((x) => x.id === ref.id);
+    if (!item || item.visible === false || item.locked) {
+      if (item?.locked) flashStatus(t.editor.layerLockedBadge, 1500);
+      return;
+    }
+    const expanded = expandSelectionByGroups(cur, pageNumber, [ref]);
+    const targets = expanded.length > 0 ? expanded : [ref];
+    if (additive) {
+      setSelectedElements((prev) => {
+        const exists = prev.some((s) => s.kind === ref.kind && s.id === ref.id);
+        if (exists) {
+          const rm = new Set(targets.map((x) => `${x.kind}:${x.id}`));
+          return prev.filter((s) => !rm.has(`${s.kind}:${s.id}`));
+        }
+        const seen = new Set(prev.map((s) => `${s.kind}:${s.id}`));
+        return [...prev, ...targets.filter((x) => !seen.has(`${x.kind}:${x.id}`))];
+      });
+    } else {
+      setSelectedElements(targets);
+    }
+    setActiveTool('select');
   };
 
   const applyLayerAction = (action: LayerAction) => {
     if (selectedElements.length === 0) return;
-    commitState((prev) => applyLayerActionToState(prev, pageNumber, selectedElements, action));
+    commitState((prev) => applyLayerActionToState(prev, pageNumber, selectedElements, action), 'Change layer order');
     if (action === 'behindContent') {
       flashStatus(t.editor.behindPageContent, 1600);
     } else if (action === 'frontContent') {
@@ -2822,7 +3166,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
             }
           : an
       ),
-    }));
+    }), 'Batch change color');
   };
 
   const batchAdjustFontSize = (delta: number) => {
@@ -2853,7 +3197,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         }
         return an;
       }),
-    }));
+    }), 'Batch font size');
   };
 
   const batchToggleTextStyle = (prop: 'bold' | 'italic') => {
@@ -2868,7 +3212,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         ...prev,
         addedTexts: prev.addedTexts.map((tb) => (tbIds.has(tb.id) ? { ...tb, [prop]: nextVal } : tb)),
       };
-    });
+    }, 'Batch text style');
   };
 
   const batchCycleOpacity = () => {
@@ -2887,7 +3231,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         addedImages: prev.addedImages.map((im) => (imgIds.has(im.id) ? { ...im, opacity: nextOp } : im)),
         annotations: prev.annotations.map((an) => (annIds.has(an.id) ? { ...an, opacity: nextOp } : an)),
       };
-    });
+    }, 'Batch opacity');
   };
 
   const renderLayerControls = (isBehind: boolean) => (
@@ -3012,29 +3356,29 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         <div className="flex items-center gap-1 shrink-0">
           <button
             onClick={handleUndo}
-            disabled={undoStack.length === 0}
-            aria-label={`${t.editor.undo} (${undoStack.length})`}
-            title={`${t.editor.undo}${undoStack.length > 0 ? ` (${undoStack.length})` : ''}`}
+            disabled={!canUndo}
+            aria-label={`${t.editor.undo} (${undoCount})`}
+            title={`${t.editor.undo}${undoCount > 0 ? ` (${undoCount})` : ''}`}
             className="min-h-[42px] px-2 flex items-center justify-center gap-0.5 rounded-xl disabled:opacity-30 hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             <Undo2 className="w-4 h-4" />
-            {undoStack.length > 0 && (
+            {undoCount > 0 && (
               <span className="text-[10px] font-mono-nums font-bold text-slate-500 dark:text-slate-400">
-                {undoStack.length}
+                {undoCount}
               </span>
             )}
           </button>
           <button
             onClick={handleRedo}
-            disabled={redoStack.length === 0}
-            aria-label={`${t.editor.redo} (${redoStack.length})`}
-            title={`${t.editor.redo}${redoStack.length > 0 ? ` (${redoStack.length})` : ''}`}
+            disabled={!canRedo}
+            aria-label={`${t.editor.redo} (${redoCount})`}
+            title={`${t.editor.redo}${redoCount > 0 ? ` (${redoCount})` : ''}`}
             className="min-h-[42px] px-2 flex items-center justify-center gap-0.5 rounded-xl disabled:opacity-30 hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             <Redo2 className="w-4 h-4" />
-            {redoStack.length > 0 && (
+            {redoCount > 0 && (
               <span className="text-[10px] font-mono-nums font-bold text-slate-500 dark:text-slate-400">
-                {redoStack.length}
+                {redoCount}
               </span>
             )}
           </button>
@@ -3099,7 +3443,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
           </span>
           <button
             type="button"
-            onClick={() => setScale((s) => Math.min(3.0, Number((s + 0.15).toFixed(2))))}
+            onClick={() => setScale((s) => Math.min(4.0, Number((s + 0.15).toFixed(2))))}
             aria-label="Zoom in PDF"
             className="h-7 w-7 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center"
           >
@@ -3110,6 +3454,11 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
 
       {/* Main Editable Page Canvas Area */}
       <div className="relative flex-1 flex flex-col overflow-hidden">
+        {zoomHud.active && (
+          <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-50 px-3 py-1 rounded-xl bg-slate-900/85 text-white text-xs font-mono-nums font-bold shadow-lg backdrop-blur">
+            {zoomHud.pct}%
+          </div>
+        )}
         <div
           ref={canvasScrollRef}
           style={{
@@ -3129,7 +3478,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
               style={{ width: pageSize.width * scale, height: pageSize.height * scale }}
             >
               {/* Elements positioned BEHIND original PDF page content */}
-              {behindPageItems.length > 0 && (
+              {visibleBehindPageItems.length > 0 && (
                 <div className="absolute inset-0 rounded-md overflow-hidden pointer-events-none z-[1]">
                   {(() => {
                     const nodes: React.ReactNode[] = [];
@@ -3331,7 +3680,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                       );
                     };
 
-                    behindPageItems.forEach((entry, idx) => {
+                    visibleBehindPageItems.forEach((entry, idx) => {
                       const cssZ = 10 + idx * 2;
                       if (entry.kind === 'annotation') {
                         const ann = entry.item;
@@ -3508,7 +3857,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
               <div className="absolute inset-0 rounded-md overflow-hidden pointer-events-none z-[5]">
                 <canvas
                   ref={canvasRef}
-                  className={`block w-full h-full ${behindPageItems.length > 0 ? 'mix-blend-multiply' : ''}`}
+                  className={`block w-full h-full ${visibleBehindPageItems.length > 0 ? 'mix-blend-multiply' : ''}`}
                 />
               </div>
 
@@ -3526,10 +3875,10 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                 style={{
                   touchAction:
                     activeTool === 'pan' ||
+                    activeTool === 'select' ||
                     isDragStrokeTool ||
                     activeTool === 'eraser' ||
                     eyedropperActive ||
-                    (activeTool === 'select' && multiSelectMode) ||
                     (activeTool === 'editText' && editBoxDrawMode)
                       ? 'none'
                       : 'pan-x pan-y',
@@ -3622,13 +3971,14 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                 {/* Interactive hitboxes for BEHIND-PDF HTML items (text boxes, images, sticky, stamp, sig) */}
                 {!lockExistingElements &&
                   activeTool !== 'pan' &&
-                  behindPageItems
+                  visibleBehindPageItems
                     .filter(
                       (u) =>
-                        u.kind !== 'annotation' ||
-                        u.item.kind === 'sticky' ||
-                        u.item.kind === 'stamp' ||
-                        u.item.kind === 'signature'
+                        !u.item.locked &&
+                        (u.kind !== 'annotation' ||
+                          u.item.kind === 'sticky' ||
+                          u.item.kind === 'stamp' ||
+                          u.item.kind === 'signature')
                     )
                     .map((entry) => {
                       const isSel = isElementSelected(entry.kind, entry.id);
@@ -3651,7 +4001,10 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                             width: b.w * scale,
                             height: b.h * scale,
                             touchAction: 'none',
-                            pointerEvents: lockExistingElements || isPlacementTool || eyedropperActive ? 'none' : 'auto',
+                            pointerEvents:
+                              lockExistingElements || isPlacementTool || eyedropperActive || entry.item.locked
+                                ? 'none'
+                                : 'auto',
                             zIndex: isSel ? 25 : 4,
                           }}
                           title="Behind PDF content · Drag or tap to select"
@@ -3894,7 +4247,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                     );
                   };
 
-                  frontPageItems.forEach((entry, idx) => {
+                  visibleFrontPageItems.forEach((entry, idx) => {
                     const cssZ = 100 + idx * 4;
                     if (entry.kind === 'textBox') {
                       flushFrontSvg(`pre_${entry.id}`);
@@ -3930,7 +4283,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                             textAlign: tb.align,
                             letterSpacing: `${tb.letterSpacing * scale}px`,
                             touchAction: 'none',
-                            pointerEvents: lockExistingElements || eyedropperActive ? 'none' : 'auto',
+                            pointerEvents: lockExistingElements || eyedropperActive || tb.locked ? 'none' : 'auto',
                             zIndex: cssZ,
                           }}
                           title="Drag to move · Tap again to edit text"
@@ -3939,7 +4292,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                           }`}
                         >
                           {tb.text}
-                          {isSingleSel && !lockExistingElements && (
+                          {isSingleSel && !lockExistingElements && !tb.locked && (
                             <>
                               <button
                                 type="button"
@@ -3976,7 +4329,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                                 onPointerDown={(e) => {
                                   e.stopPropagation();
                                   pointerMovedRef.current = false;
-                                  capturePreGestureSnapshot();
+                                  beginTransaction('Resize text box');
                                   setSelectedElement({ kind: 'textBox', id: tb.id });
                                   tryCapturePointer(overlayRef.current, e.pointerId);
                                   setResizingTextBox({
@@ -4029,7 +4382,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                             width: im.width * scale,
                             height: im.height * scale,
                             touchAction: 'none',
-                            pointerEvents: lockExistingElements || eyedropperActive ? 'none' : 'auto',
+                            pointerEvents: lockExistingElements || eyedropperActive || im.locked ? 'none' : 'auto',
                             zIndex: cssZ,
                           }}
                           className={`group absolute cursor-move select-none ${
@@ -4061,7 +4414,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                             />
                           </div>
 
-                          {isSingleSel && !lockExistingElements && (
+                          {isSingleSel && !lockExistingElements && !im.locked && (
                             <>
                               <button
                                 type="button"
@@ -4069,7 +4422,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                                 onPointerDown={(e) => e.stopPropagation()}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  capturePreGestureSnapshot();
+                                  beginTransaction('Adjust image');
                                   setShowImageAdjustModal(true);
                                 }}
                                 aria-label="Adjust image"
@@ -4102,7 +4455,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                                   onPointerDown={(e) => {
                                     e.stopPropagation();
                                     pointerMovedRef.current = false;
-                                    capturePreGestureSnapshot();
+                                    beginTransaction('Resize image');
                                     setSelectedImageId(im.id);
                                     tryCapturePointer(overlayRef.current, e.pointerId);
                                     setResizingImage({
@@ -4182,7 +4535,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                                 borderColor: isSel ? '#2563EB' : noteAccent,
                                 fontSize: fontSize * scale,
                                 touchAction: 'none',
-                                pointerEvents: lockExistingElements || eyedropperActive ? 'none' : 'auto',
+                                pointerEvents: lockExistingElements || eyedropperActive || ann.locked ? 'none' : 'auto',
                                 zIndex: cssZ + 1,
                               }}
                               title="Drag to move · Tap again to edit note · Pull corners to resize"
@@ -4195,6 +4548,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                               </div>
                               {isSingleSel &&
                                 !lockExistingElements &&
+                                !ann.locked &&
                                 (['nw', 'ne', 'sw', 'se'] as const).map((corner) => {
                                   const posClass =
                                     corner === 'nw'
@@ -4211,7 +4565,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                                       onPointerDown={(e) => {
                                         e.stopPropagation();
                                         pointerMovedRef.current = false;
-                                        capturePreGestureSnapshot();
+                                        beginTransaction('Resize sticky note');
                                         tryCapturePointer(overlayRef.current, e.pointerId);
                                         setResizingAnnotation({
                                           id: ann.id,
@@ -4232,7 +4586,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                               {removeBtn}
                             </div>
 
-                            {isSingleSel && !lockExistingElements && geo.hasArrow && (
+                            {isSingleSel && !lockExistingElements && !ann.locked && geo.hasArrow && (
                               <div
                                 style={{
                                   touchAction: 'none',
@@ -4243,7 +4597,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                                 onPointerDown={(e) => {
                                   e.stopPropagation();
                                   pointerMovedRef.current = false;
-                                  capturePreGestureSnapshot();
+                                  beginTransaction('Move sticky note arrow');
                                   tryCapturePointer(overlayRef.current, e.pointerId);
                                   setDraggingStickyTip({ id: ann.id });
                                 }}
@@ -4288,7 +4642,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                               transform: ann.rotation ? `rotate(${ann.rotation}deg)` : undefined,
                               transformOrigin: 'center center',
                               touchAction: 'none',
-                              pointerEvents: lockExistingElements || eyedropperActive ? 'none' : 'auto',
+                              pointerEvents: lockExistingElements || eyedropperActive || ann.locked ? 'none' : 'auto',
                               zIndex: cssZ,
                             }}
                             className={`absolute px-2.5 rounded border-2 font-extrabold tracking-wide flex items-center justify-center cursor-move whitespace-nowrap ${
@@ -4311,7 +4665,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                               transform: ann.rotation ? `rotate(${ann.rotation}deg)` : undefined,
                               transformOrigin: 'center center',
                               touchAction: 'none',
-                              pointerEvents: lockExistingElements || eyedropperActive ? 'none' : 'auto',
+                              pointerEvents: lockExistingElements || eyedropperActive || ann.locked ? 'none' : 'auto',
                               zIndex: cssZ,
                             }}
                             className={`absolute cursor-move ${
@@ -4329,13 +4683,13 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                                 {ann.signerName} {ann.dateStr ? `· ${ann.dateStr}` : ''}
                               </p>
                             )}
-                            {isSingleSel && !lockExistingElements && (
+                            {isSingleSel && !lockExistingElements && !ann.locked && (
                               <div
                                 style={{ touchAction: 'none' }}
                                 onPointerDown={(e) => {
                                   e.stopPropagation();
                                   pointerMovedRef.current = false;
-                                  capturePreGestureSnapshot();
+                                  beginTransaction('Resize signature');
                                   tryCapturePointer(overlayRef.current, e.pointerId);
                                   setResizingAnnotation({
                                     id: ann.id,
@@ -4621,6 +4975,8 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                     .filter(
                       (u): u is UnifiedOverlayItem & { kind: 'annotation' } =>
                         u.kind === 'annotation' &&
+                        u.item.visible !== false &&
+                        !u.item.locked &&
                         u.item.kind !== 'sticky' &&
                         u.item.kind !== 'stamp' &&
                         u.item.kind !== 'signature'
@@ -4630,7 +4986,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                       const isSel = isElementSelected('annotation', ann.id);
                       const isSingleSel = selectedElement?.kind === 'annotation' && selectedElement.id === ann.id;
                       const isBehind = entry.behind;
-                      const frontIdx = frontPageItems.indexOf(entry);
+                      const frontIdx = visibleFrontPageItems.indexOf(entry);
                       const hitZ = isBehind
                         ? isSel
                           ? 25
@@ -4677,7 +5033,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                             height: bh * scale,
                             touchAction: 'none',
                             pointerEvents:
-                              lockExistingElements || isPlacementTool || eyedropperActive
+                              lockExistingElements || isPlacementTool || eyedropperActive || ann.locked
                                 ? 'none'
                                 : 'auto',
                             zIndex: hitZ,
@@ -4731,7 +5087,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                                   onPointerDown={(e) => {
                                     e.stopPropagation();
                                     pointerMovedRef.current = false;
-                                    capturePreGestureSnapshot();
+                                    beginTransaction('Resize annotation');
                                     tryCapturePointer(overlayRef.current, e.pointerId);
                                     setResizingAnnotation({
                                       id: ann.id,
@@ -4767,7 +5123,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                                 onPointerDown={(e) => {
                                   e.stopPropagation();
                                   pointerMovedRef.current = false;
-                                  capturePreGestureSnapshot();
+                                  beginTransaction('Resize annotation');
                                   tryCapturePointer(overlayRef.current, e.pointerId);
                                   setResizingAnnotation({
                                     id: ann.id,
@@ -4797,7 +5153,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                                 onPointerDown={(e) => {
                                   e.stopPropagation();
                                   pointerMovedRef.current = false;
-                                  capturePreGestureSnapshot();
+                                  beginTransaction('Resize annotation');
                                   tryCapturePointer(overlayRef.current, e.pointerId);
                                   setResizingAnnotation({
                                     id: ann.id,
@@ -4995,6 +5351,26 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                   </button>
                 )}
                 {renderLayerControls(allSelectedBehind)}
+                {selectedGroupMetrics.canGroup && (
+                  <button
+                    type="button"
+                    onClick={groupSelectedElements}
+                    className="px-2 py-1 rounded-lg bg-[#2563EB] text-white font-semibold flex items-center gap-1 whitespace-nowrap shrink-0"
+                  >
+                    <FolderKanban className="w-3.5 h-3.5" />
+                    {t.editor.groupElements}
+                  </button>
+                )}
+                {selectedGroupMetrics.anyGrouped && (
+                  <button
+                    type="button"
+                    onClick={ungroupSelectedElements}
+                    className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold flex items-center gap-1 whitespace-nowrap shrink-0"
+                  >
+                    <Ungroup className="w-3.5 h-3.5" />
+                    {t.editor.ungroupElements}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={selectAllOnCurrentPage}
@@ -5036,7 +5412,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    capturePreGestureSnapshot();
+                    beginTransaction('Adjust image');
                     setShowImageAdjustModal(true);
                   }}
                   className="px-2.5 py-1 rounded-lg bg-[#2563EB] text-white font-semibold flex items-center gap-1 whitespace-nowrap shrink-0"
@@ -5695,7 +6071,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
             ) : (activeTool === 'select' || activeTool === 'addImage') ? (
               <div className="flex items-center justify-between gap-2 w-full">
                 <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300 truncate">
-                  {t.editor.tapSelectedHint}
+                  {activeTool === 'select' ? t.editor.lassoHint : t.editor.tapSelectedHint}
                 </span>
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
@@ -5715,6 +6091,13 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                     className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold flex items-center gap-1 whitespace-nowrap"
                   >
                     <CheckCheck className="w-3.5 h-3.5" /> {t.editor.selectAllOnPage}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowLayerPanel(true)}
+                    className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold flex items-center gap-1 whitespace-nowrap"
+                  >
+                    <Layers className="w-3.5 h-3.5 text-[#2563EB]" /> {t.editor.layersBtn} ({unifiedPageItems.length})
                   </button>
                   <button
                     type="button"
@@ -6332,7 +6715,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
           </button>
         </div>
 
-        {/* Pinned All-Tools button + Scrollable Horizontal Tools */}
+        {/* Pinned All-Tools + Undo/Redo + Layers + Scrollable Horizontal Tools */}
         <div className="flex items-center gap-1.5 px-2.5 py-2">
           <button
             type="button"
@@ -6347,6 +6730,57 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
           >
             <LayoutGrid className="w-4 h-4" />
           </button>
+
+          <div className="flex items-center gap-1 shrink-0 border-r border-slate-200 dark:border-slate-700 pr-1.5">
+            <button
+              type="button"
+              onClick={handleUndo}
+              disabled={!canUndo}
+              title={`${t.editor.undo}${undoCount > 0 ? ` (${undoCount})` : ''}`}
+              aria-label={`${t.editor.undo} (${undoCount})`}
+              className="min-h-[42px] px-2 rounded-xl flex items-center justify-center gap-1 text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 disabled:opacity-35 transition-colors"
+            >
+              <Undo2 className="w-4 h-4" />
+              {undoCount > 0 && <span className="text-[10px] font-mono-nums font-bold">{undoCount}</span>}
+            </button>
+            <button
+              type="button"
+              onClick={handleRedo}
+              disabled={!canRedo}
+              title={`${t.editor.redo}${redoCount > 0 ? ` (${redoCount})` : ''}`}
+              aria-label={`${t.editor.redo} (${redoCount})`}
+              className="min-h-[42px] px-2 rounded-xl flex items-center justify-center gap-1 text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 disabled:opacity-35 transition-colors"
+            >
+              <Redo2 className="w-4 h-4" />
+              {redoCount > 0 && <span className="text-[10px] font-mono-nums font-bold">{redoCount}</span>}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowToolGrid(false);
+                setShowLayerPanel((v) => !v);
+              }}
+              title={t.editor.layersPanel}
+              aria-label={t.editor.layersPanel}
+              className={`min-h-[42px] px-2.5 rounded-xl flex items-center justify-center gap-1 text-xs font-semibold border transition-colors ${
+                showLayerPanel
+                  ? 'bg-[#2563EB] text-white border-[#2563EB] shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              <Layers className="w-4 h-4" />
+              <span className="hidden sm:inline">{t.editor.layersBtn}</span>
+              {unifiedPageItems.length > 0 && (
+                <span
+                  className={`text-[10px] font-mono-nums font-bold px-1 rounded ${
+                    showLayerPanel ? 'bg-white/20 text-white' : 'bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200'
+                  }`}
+                >
+                  {unifiedPageItems.length}
+                </span>
+              )}
+            </button>
+          </div>
 
           <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar flex-1">
             {toolsList.map((tool) => {
@@ -7504,13 +7938,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  const baseSnap = preGestureSnapshotRef.current;
-                  const curImg = stateRef.current.addedImages.find((im) => im.id === selectedImg.id);
-                  const baseImg = baseSnap?.addedImages.find((im) => im.id === selectedImg.id);
-                  if (baseSnap && curImg && baseImg && JSON.stringify(curImg) !== JSON.stringify(baseImg)) {
-                    pushUndoSnapshot(baseSnap);
-                  }
-                  preGestureSnapshotRef.current = null;
+                  commitTransaction('Adjust image');
                   setShowImageAdjustModal(false);
                 }}
                 className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-full"
@@ -8028,13 +8456,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  const baseSnap = preGestureSnapshotRef.current;
-                  const curImg = stateRef.current.addedImages.find((im) => im.id === selectedImg.id);
-                  const baseImg = baseSnap?.addedImages.find((im) => im.id === selectedImg.id);
-                  if (baseSnap && curImg && baseImg && JSON.stringify(curImg) !== JSON.stringify(baseImg)) {
-                    pushUndoSnapshot(baseSnap);
-                  }
-                  preGestureSnapshotRef.current = null;
+                  commitTransaction('Adjust image');
                   setShowImageAdjustModal(false);
                 }}
                 className="min-h-[42px] rounded-xl bg-[#2563EB] text-white font-semibold"
@@ -8045,6 +8467,26 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Interactive Layer & Z-Order Panel */}
+      <EditorLayerPanel
+        open={showLayerPanel}
+        language={language}
+        pageNumber={pageNumber}
+        frontItems={frontPageItems}
+        behindItems={behindPageItems}
+        selectedElements={selectedElements}
+        onClose={() => setShowLayerPanel(false)}
+        onSelectLayer={handleSelectLayerFromPanel}
+        onToggleVisibility={handleToggleLayerVisibility}
+        onToggleLock={handleToggleLayerLock}
+        onDeleteLayer={handleDeleteSingleLayer}
+        onReorderLayers={handleReorderLayers}
+        onGroupSelected={groupSelectedElements}
+        onUngroupSelected={ungroupSelectedElements}
+        onDuplicateSelected={duplicateSelectedElement}
+        onDeleteSelected={batchDeleteSelected}
+      />
 
       {/* Unsaved Changes Exit Guard Modal */}
       {showExitConfirm && (

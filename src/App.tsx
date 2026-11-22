@@ -142,6 +142,37 @@ export default function App() {
     };
   }, []);
 
+  // Global guard against accidental browser/whole-screen pinch-zoom across every view & tool
+  useEffect(() => {
+    const preventGesture = (e: Event) => {
+      if (e.cancelable) e.preventDefault();
+    };
+    const preventBrowserCtrlWheel = (e: WheelEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.cancelable) {
+        e.preventDefault();
+      }
+    };
+    const preventBrowserMultiTouch = (e: TouchEvent) => {
+      if (e.touches.length >= 2 && e.cancelable) {
+        e.preventDefault();
+      }
+    };
+
+    document.addEventListener('gesturestart', preventGesture, { passive: false });
+    document.addEventListener('gesturechange', preventGesture, { passive: false });
+    document.addEventListener('gestureend', preventGesture, { passive: false });
+    document.addEventListener('wheel', preventBrowserCtrlWheel, { passive: false });
+    document.addEventListener('touchmove', preventBrowserMultiTouch, { passive: false });
+
+    return () => {
+      document.removeEventListener('gesturestart', preventGesture);
+      document.removeEventListener('gesturechange', preventGesture);
+      document.removeEventListener('gestureend', preventGesture);
+      document.removeEventListener('wheel', preventBrowserCtrlWheel);
+      document.removeEventListener('touchmove', preventBrowserMultiTouch);
+    };
+  }, []);
+
   const updateSettings = (patch: Partial<AppSettings>) => {
     setSettings((prev) => {
       const next = { ...prev, ...patch };

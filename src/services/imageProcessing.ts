@@ -1,15 +1,19 @@
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { PDFDocument, StandardFonts, degrees, rgb } from 'pdf-lib';
 
 export interface Point2D {
   x: number; // normalized 0..1
   y: number; // normalized 0..1
 }
 
-export type ScanFilter = 'docPro' | 'color' | 'magic' | 'grayscale' | 'bw';
+export type ScanFilter = 'docPro' | 'cleanNotes' | 'color' | 'magic' | 'grayscale' | 'bw';
 
 export type EdgeSensitivity = 'standard' | 'high' | 'max';
 
 export type ScanResolutionTier = 'standard' | 'high' | 'ultra';
+
+export type SharpenLevel = 'off' | 'normal' | 'ultra';
+
+export type ScanPdfCompression = 'max' | 'balanced' | 'compact';
 
 export type ScanPaperSize = 'fit' | 'a4' | 'letter' | 'legal';
 
@@ -23,6 +27,9 @@ export interface ScanCompileOptions {
   orientation?: ScanOrientation;
   addPageNumbers?: boolean;
   title?: string;
+  watermarkText?: string;
+  watermarkOpacity?: number;
+  compression?: ScanPdfCompression;
 }
 
 export function getResolutionMaxDim(tier: ScanResolutionTier): number {
@@ -146,12 +153,12 @@ export function detectDocumentBoundsWithConfidence(
   sourceCanvas: HTMLCanvasElement,
   sensitivity: EdgeSensitivity = 'high'
 ): DocumentBoundsResult {
-  const w = 200;
-  const h = Math.max(110, Math.min(320, Math.round((sourceCanvas.height / Math.max(1, sourceCanvas.width)) * w)));
+  const w = 180;
+  const h = Math.max(100, Math.min(280, Math.round((sourceCanvas.height / Math.max(1, sourceCanvas.width)) * w)));
   const tmp = document.createElement('canvas');
   tmp.width = w;
   tmp.height = h;
-  const ctx = tmp.getContext('2d')!;
+  const ctx = tmp.getContext('2d', { willReadFrequently: true })!;
   ctx.drawImage(sourceCanvas, 0, 0, w, h);
   const { data } = ctx.getImageData(0, 0, w, h);
 
@@ -450,6 +457,7 @@ export function perspectiveWarpCanvas(
   options?: {
     maxDim?: number;
     allowUpscale?: boolean;
+    bicubic?: boolean;
   }
 ): HTMLCanvasElement {
   const sw = sourceCanvas.width;
@@ -471,8 +479,8 @@ export function perspectiveWarpCanvas(
     outW = Math.round(outW * scale);
     outH = Math.round(outH * scale);
   } else if (options?.allowUpscale && nativeMax >= 640 && nativeMax < maxDim) {
-    // Allow clean up-to-1.5x super-sampling toward requested target DPI without soft over-stretching
-    const upScale = Math.min(1.5, maxDim / nativeMax);
+    // Cap super-sampling to 1.25x so captures remain fast while improving print crispness
+    const upScale = Math.min(1.25, maxDim / nativeMax);
     outW = Math.round(outW * upScale);
     outH = Math.round(outH * upScale);
   }
@@ -492,18 +500,22 @@ export function perspectiveWarpCanvas(
   const h3 = H[3], h4 = H[4], h5 = H[5];
   const h6 = H[6], h7 = H[7], h8 = H[8];
 
-  const srcCtx = sourceCanvas.getContext('2d')!;
+  const srcCtx = sourceCanvas.getContext('2d', { willReadFrequently: true })!;
   const srcData = srcCtx.getImageData(0, 0, sw, sh).data;
 
   const outCanvas = document.createElement('canvas');
   outCanvas.width = outW;
   outCanvas.height = outH;
-  const outCtx = outCanvas.getContext('2d')!;
+  const outCtx = outCanvas.getContext('2d', { willReadFrequently: true })!;
   const outImg = outCtx.createImageData(outW, outH);
   const dst = outImg.data;
   const swM1 = sw - 1;
   const shM1 = sh - 1;
+  const swM2 = sw - 2;
+  const shM2 = sh - 2;
   const stride = sw * 4;
+  // Fast bilinear warp by default (~12x faster than 4x4 bicubic); bicubic available on explicit opt-in for small sources
+  const useBicubic = Boolean(options?.bicubic) && outW * outH <= 4_500_000;
 
   for (let y = 0; y < outH; y++) {
     const rowBaseSx = h1 * y + h2;
@@ -518,7 +530,56 @@ export function perspectiveWarpCanvas(
       const y0 = sy | 0;
       const outIdx = (y * outW + x) * 4;
 
-      if (sx >= 0 && x0 < swM1 && sy >= 0 && y0 < shM1) {
+      if (useBicubic && sx >= 1 && x0 < swM2 && sy >= 1 && y0 < shM2) {
+        const fx = sx - x0;
+        const fy = sy - y0;
+        const fx2 = fx * fx;
+        const fx3 = fx2 * fx;
+        const fy2 = fy * fy;
+        const fy3 = fy2 * fy;
+
+        const wx0 = -0.5 * fx + fx2 - 0.5 * fx3;
+        const wx1 = 1 - 2.5 * fx2 + 1.5 * fx3;
+        const wx2 = 0.5 * fx + 2 * fx2 - 1.5 * fx3;
+        const wx3 = -0.5 * fx2 + 0.5 * fx3;
+
+        const wy0 = -0.5 * fy + fy2 - 0.5 * fy3;
+        const wy1 = 1 - 2.5 * fy2 + 1.5 * fy3;
+        const wy2 = 0.5 * fy + 2 * fy2 - 1.5 * fy3;
+        const wy3 = -0.5 * fy2 + 0.5 * fy3;
+
+        const rowM1 = (y0 - 1) * stride + (x0 - 1) * 4;
+        const row0 = rowM1 + stride;
+        const rowP1 = row0 + stride;
+        const rowP2 = rowP1 + stride;
+
+        for (let c = 0; c < 3; c++) {
+          const rM1 =
+            srcData[rowM1 + c] * wx0 +
+            srcData[rowM1 + 4 + c] * wx1 +
+            srcData[rowM1 + 8 + c] * wx2 +
+            srcData[rowM1 + 12 + c] * wx3;
+          const r0 =
+            srcData[row0 + c] * wx0 +
+            srcData[row0 + 4 + c] * wx1 +
+            srcData[row0 + 8 + c] * wx2 +
+            srcData[row0 + 12 + c] * wx3;
+          const rP1 =
+            srcData[rowP1 + c] * wx0 +
+            srcData[rowP1 + 4 + c] * wx1 +
+            srcData[rowP1 + 8 + c] * wx2 +
+            srcData[rowP1 + 12 + c] * wx3;
+          const rP2 =
+            srcData[rowP2 + c] * wx0 +
+            srcData[rowP2 + 4 + c] * wx1 +
+            srcData[rowP2 + 8 + c] * wx2 +
+            srcData[rowP2 + 12 + c] * wx3;
+
+          const val = rM1 * wy0 + r0 * wy1 + rP1 * wy2 + rP2 * wy3 + 0.5;
+          dst[outIdx + c] = val < 0 ? 0 : val > 255 ? 255 : val | 0;
+        }
+        dst[outIdx + 3] = 255;
+      } else if (sx >= 0 && x0 < swM1 && sy >= 0 && y0 < shM1) {
         const fx = sx - x0;
         const fy = sy - y0;
         const w00 = (1 - fx) * (1 - fy);
@@ -666,9 +727,30 @@ function estimatePaperIlluminationMap(
   return { bw, bh, bgR, bgG, bgB };
 }
 
+export function createScanPreviewCanvas(
+  sourceCanvas: HTMLCanvasElement,
+  maxDim = 860
+): HTMLCanvasElement {
+  const sw = Math.max(1, sourceCanvas.width);
+  const sh = Math.max(1, sourceCanvas.height);
+  const curMax = Math.max(sw, sh);
+  if (curMax <= maxDim) return sourceCanvas;
+  const scale = maxDim / curMax;
+  const pw = Math.max(120, Math.round(sw * scale));
+  const ph = Math.max(120, Math.round(sh * scale));
+  const out = document.createElement('canvas');
+  out.width = pw;
+  out.height = ph;
+  const ctx = out.getContext('2d', { willReadFrequently: true })!;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'medium';
+  ctx.drawImage(sourceCanvas, 0, 0, pw, ph);
+  return out;
+}
+
 /**
  * Applies studio document enhancement: illumination/shadow normalization, crisp text contrast,
- * soft white-paper balance, anti-aliased B&W thresholding, and thresholded unsharp masking.
+ * soft white-paper balance, anti-aliased B&W thresholding, and fast luminance unsharp masking.
  */
 export function applyScanEnhancement(
   sourceCanvas: HTMLCanvasElement,
@@ -678,7 +760,9 @@ export function applyScanEnhancement(
     contrast: number; // -50 .. +50
     shadowClean?: number; // 0 .. 100
     sharpen: boolean;
+    sharpenLevel?: SharpenLevel;
     rotation: number; // 0, 90, 180, 270
+    skewDeg?: number; // -15 .. +15 fine straighten
     outputFormat?: 'jpeg' | 'png';
     jpegQuality?: number;
   }
@@ -687,14 +771,26 @@ export function applyScanEnhancement(
   const swap = rot === 90 || rot === 270;
   const w = swap ? sourceCanvas.height : sourceCanvas.width;
   const h = swap ? sourceCanvas.width : sourceCanvas.height;
+  const skew = Math.max(-15, Math.min(15, opts.skewDeg ?? 0));
+  const totalRad = ((rot + skew) * Math.PI) / 180;
 
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
-  const ctx = canvas.getContext('2d')!;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, w, h);
   ctx.save();
   ctx.translate(w / 2, h / 2);
-  ctx.rotate((rot * Math.PI) / 180);
+  ctx.rotate(totalRad);
+  if (Math.abs(skew) > 0.05) {
+    // Auto zoom-to-fill when deskewing so tilted borders show zero white triangle wedges
+    const aRad = (Math.abs(skew) * Math.PI) / 180;
+    const cos = Math.cos(aRad);
+    const sin = Math.sin(aRad);
+    const fillScale = Math.max((w * cos + h * sin) / w, (w * sin + h * cos) / h);
+    ctx.scale(fillScale, fillScale);
+  }
   ctx.drawImage(sourceCanvas, -sourceCanvas.width / 2, -sourceCanvas.height / 2);
   ctx.restore();
 
@@ -704,6 +800,8 @@ export function applyScanEnhancement(
   const defaultShadow =
     opts.filter === 'docPro'
       ? 85
+      : opts.filter === 'cleanNotes'
+      ? 92
       : opts.filter === 'magic'
       ? 75
       : opts.filter === 'bw'
@@ -713,9 +811,18 @@ export function applyScanEnhancement(
       : 10;
   const shadowStrength = Math.max(0, Math.min(1, (opts.shadowClean ?? defaultShadow) / 100));
 
-  // Illumination surface normalization removes uneven lighting & phone shadows
+  // Illumination surface normalization removes uneven lighting & phone shadows (multiply-based, zero per-pixel div)
   if (shadowStrength > 0.01) {
     const { bw, bh, bgR, bgG, bgB } = estimatePaperIlluminationMap(data, w, h);
+    const invStrength = 1 - shadowStrength;
+    const gainR = new Float32Array(bw * bh);
+    const gainG = new Float32Array(bw * bh);
+    const gainB = new Float32Array(bw * bh);
+    for (let k = 0; k < bw * bh; k++) {
+      gainR[k] = 253 / Math.max(48, bgR[k]);
+      gainG[k] = 253 / Math.max(48, bgG[k]);
+      gainB[k] = 253 / Math.max(48, bgB[k]);
+    }
     const scaleX = (bw - 1) / Math.max(1, w - 1);
     const scaleY = (bh - 1) / Math.max(1, h - 1);
 
@@ -726,6 +833,7 @@ export function applyScanEnhancement(
       const wy0 = 1 - wy;
       const row0 = y0 * bw;
       const row1 = row0 + bw;
+      const yPixelOff = y * w * 4;
 
       for (let x = 0; x < w; x++) {
         const fx = x * scaleX;
@@ -743,161 +851,232 @@ export function applyScanEnhancement(
         const i01 = row1 + x0;
         const i11 = i01 + 1;
 
-        const lr = Math.max(48, bgR[i00] * w00 + bgR[i10] * w10 + bgR[i01] * w01 + bgR[i11] * w11);
-        const lg = Math.max(48, bgG[i00] * w00 + bgG[i10] * w10 + bgG[i01] * w01 + bgG[i11] * w11);
-        const lb = Math.max(48, bgB[i00] * w00 + bgB[i10] * w10 + bgB[i01] * w01 + bgB[i11] * w11);
+        const gr = gainR[i00] * w00 + gainR[i10] * w10 + gainR[i01] * w01 + gainR[i11] * w11;
+        const gg = gainG[i00] * w00 + gainG[i10] * w10 + gainG[i01] * w01 + gainG[i11] * w11;
+        const gb = gainB[i00] * w00 + gainB[i10] * w10 + gainB[i01] * w01 + gainB[i11] * w11;
 
-        const idx = (y * w + x) * 4;
+        const idx = yPixelOff + x * 4;
         const r = data[idx];
         const g = data[idx + 1];
         const b = data[idx + 2];
 
-        const nr = Math.min(255, (r / lr) * 252);
-        const ng = Math.min(255, (g / lg) * 252);
-        const nb = Math.min(255, (b / lb) * 252);
+        const nr = r * gr;
+        const ng = g * gg;
+        const nb = b * gb;
 
-        data[idx] = r + (nr - r) * shadowStrength;
-        data[idx + 1] = g + (ng - g) * shadowStrength;
-        data[idx + 2] = b + (nb - b) * shadowStrength;
+        data[idx] = (r * invStrength + (nr > 255 ? 255 : nr) * shadowStrength) | 0;
+        data[idx + 1] = (g * invStrength + (ng > 255 ? 255 : ng) * shadowStrength) | 0;
+        data[idx + 2] = (b * invStrength + (nb > 255 ? 255 : nb) * shadowStrength) | 0;
       }
     }
   }
 
   const contrastFactor = (259 * (opts.contrast + 255)) / (255 * (259 - opts.contrast));
+  // Precomputed 256-entry Contrast + Brightness LUT eliminates millions of per-pixel float clamp operations
+  const toneLut = new Uint8Array(256);
+  for (let v = 0; v < 256; v++) {
+    const t = contrastFactor * (v - 128) + 128 + opts.brightness;
+    toneLut[v] = t <= 0 ? 0 : t >= 255 ? 255 : (t + 0.5) | 0;
+  }
 
   if (opts.filter === 'bw') {
     // Anti-aliased adaptive integral-image local thresholding for razor-sharp, shadow-free B&W documents
-    const gray = new Uint8ClampedArray(w * h);
+    const gray = new Uint8Array(w * h);
     for (let i = 0; i < w * h; i++) {
       const idx = i * 4;
-      let lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-      lum = contrastFactor * (lum - 128) + 128 + opts.brightness;
-      gray[i] = Math.max(0, Math.min(255, lum));
+      const lum = (data[idx] * 77 + data[idx + 1] * 150 + data[idx + 2] * 29) >> 8;
+      gray[i] = toneLut[lum];
     }
 
-    const integral = new Float64Array((w + 1) * (h + 1));
+    const strideInt = w + 1;
+    const integral = new Int32Array(strideInt * (h + 1));
     for (let y = 1; y <= h; y++) {
       let rowSum = 0;
+      const gRow = (y - 1) * w;
+      const iRow = y * strideInt;
+      const iPrev = (y - 1) * strideInt;
       for (let x = 1; x <= w; x++) {
-        rowSum += gray[(y - 1) * w + (x - 1)];
-        integral[y * (w + 1) + x] = integral[(y - 1) * (w + 1) + x] + rowSum;
+        rowSum += gray[gRow + x - 1];
+        integral[iRow + x] = integral[iPrev + x] + rowSum;
       }
     }
 
     const radius = Math.max(12, Math.round(Math.min(w, h) * 0.024));
-    const t = 0.11;
+    const tMult = 1 - 0.11;
     const softBand = 16;
+    const halfBand = softBand * 0.5;
     for (let y = 0; y < h; y++) {
       const y1 = Math.max(0, y - radius);
       const y2 = Math.min(h - 1, y + radius);
+      const iY1 = y1 * strideInt;
+      const iY2 = (y2 + 1) * strideInt;
+      const yRow = y * w;
       for (let x = 0; x < w; x++) {
         const x1 = Math.max(0, x - radius);
         const x2 = Math.min(w - 1, x + radius);
         const count = (x2 - x1 + 1) * (y2 - y1 + 1);
         const sum =
-          integral[(y2 + 1) * (w + 1) + (x2 + 1)] -
-          integral[y1 * (w + 1) + (x2 + 1)] -
-          integral[(y2 + 1) * (w + 1) + x1] +
-          integral[y1 * (w + 1) + x1];
-        const mean = sum / count;
-        const thresh = mean * (1 - t);
-        const lum = gray[y * w + x];
+          integral[iY2 + x2 + 1] -
+          integral[iY1 + x2 + 1] -
+          integral[iY2 + x1] +
+          integral[iY1 + x1];
+        const thresh = (sum / count) * tMult;
+        const lum = gray[yRow + x];
 
         let val: number;
-        if (lum >= thresh + softBand * 0.5) {
+        if (lum >= thresh + halfBand) {
           val = 255;
-        } else if (lum <= thresh - softBand * 0.5) {
-          val = 14;
+        } else if (lum <= thresh - halfBand) {
+          val = 12;
         } else {
-          const u = (lum - (thresh - softBand * 0.5)) / softBand;
-          val = Math.round(14 + u * u * (3 - 2 * u) * (255 - 14));
+          const u = (lum - (thresh - halfBand)) / softBand;
+          val = (12 + u * u * (3 - 2 * u) * 243) | 0;
         }
 
-        const idx = (y * w + x) * 4;
+        const idx = (yRow + x) * 4;
         data[idx] = val;
         data[idx + 1] = val;
         data[idx + 2] = val;
       }
     }
-  } else {
+  } else if (opts.filter === 'color') {
+    for (let i = 0; i < data.length; i += 4) {
+      data[i] = toneLut[data[i]];
+      data[i + 1] = toneLut[data[i + 1]];
+      data[i + 2] = toneLut[data[i + 2]];
+    }
+  } else if (opts.filter === 'grayscale') {
+    for (let i = 0; i < data.length; i += 4) {
+      const r = toneLut[data[i]];
+      const g = toneLut[data[i + 1]];
+      const b = toneLut[data[i + 2]];
+      const lum = (r * 77 + g * 150 + b * 29) >> 8;
+      const out = lum > 224 ? 255 : lum;
+      data[i] = out;
+      data[i + 1] = out;
+      data[i + 2] = out;
+    }
+  } else if (opts.filter === 'magic') {
+    const magicLut = new Uint8Array(256);
+    for (let v = 0; v < 256; v++) {
+      const mv = 1.24 * (v - 128) + 132;
+      const clamped = mv <= 0 ? 0 : mv >= 255 ? 255 : (mv + 0.5) | 0;
+      magicLut[v] = toneLut[clamped];
+    }
+    for (let i = 0; i < data.length; i += 4) {
+      const r = magicLut[data[i]];
+      const g = magicLut[data[i + 1]];
+      const b = magicLut[data[i + 2]];
+      const lum = (r * 77 + g * 150 + b * 29) >> 8;
+      const sr = lum + (r - lum) * 1.16;
+      const sg = lum + (g - lum) * 1.16;
+      const sb = lum + (b - lum) * 1.16;
+      data[i] = sr <= 0 ? 0 : sr >= 255 ? 255 : sr | 0;
+      data[i + 1] = sg <= 0 ? 0 : sg >= 255 ? 255 : sg | 0;
+      data[i + 2] = sb <= 0 ? 0 : sb >= 255 ? 255 : sb | 0;
+    }
+  } else if (opts.filter === 'docPro') {
     for (let i = 0; i < data.length; i += 4) {
       let r = data[i];
       let g = data[i + 1];
       let b = data[i + 2];
-
-      if (opts.filter === 'docPro') {
-        // Snap bright paper highlights softly to pure white & deepen ink strokes cleanly
-        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        if (lum > 224) {
-          const lift = Math.min(1, (lum - 224) / 22);
-          r = r + (255 - r) * lift;
-          g = g + (255 - g) * lift;
-          b = b + (255 - b) * lift;
-        } else {
-          r = 1.18 * (r - 128) + 122;
-          g = 1.18 * (g - 128) + 122;
-          b = 1.18 * (b - 128) + 122;
-        }
-      } else if (opts.filter === 'magic') {
-        // Vivid document contrast + rich colors for stamps, receipts & charts
-        r = 1.24 * (r - 128) + 132;
-        g = 1.24 * (g - 128) + 132;
-        b = 1.24 * (b - 128) + 132;
-        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        r = lum + (r - lum) * 1.15;
-        g = lum + (g - lum) * 1.15;
-        b = lum + (b - lum) * 1.15;
+      const lum = (r * 77 + g * 150 + b * 29) >> 8;
+      if (lum > 220) {
+        const lift = Math.min(1, (lum - 220) * 0.0416667);
+        r = (r + (255 - r) * lift) | 0;
+        g = (g + (255 - g) * lift) | 0;
+        b = (b + (255 - b) * lift) | 0;
+      } else {
+        r = (1.2 * (r - 128) + 120) | 0;
+        g = (1.2 * (g - 128) + 120) | 0;
+        b = (1.2 * (b - 128) + 120) | 0;
+        r = r < 0 ? 0 : r > 255 ? 255 : r;
+        g = g < 0 ? 0 : g > 255 ? 255 : g;
+        b = b < 0 ? 0 : b > 255 ? 255 : b;
       }
-
-      r = contrastFactor * (r - 128) + 128 + opts.brightness;
-      g = contrastFactor * (g - 128) + 128 + opts.brightness;
-      b = contrastFactor * (b - 128) + 128 + opts.brightness;
-
-      if (opts.filter === 'grayscale') {
-        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        r = g = b = lum > 226 ? 255 : lum;
+      data[i] = toneLut[r];
+      data[i + 1] = toneLut[g];
+      data[i + 2] = toneLut[b];
+    }
+  } else {
+    // cleanNotes
+    for (let i = 0; i < data.length; i += 4) {
+      let r = data[i];
+      let g = data[i + 1];
+      let b = data[i + 2];
+      const lum = (r * 77 + g * 150 + b * 29) >> 8;
+      const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
+      const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+      if (lum > 192 && maxC - minC < 28) {
+        const lift = Math.min(1, (lum - 192) * 0.0384615);
+        r = (r + (255 - r) * lift) | 0;
+        g = (g + (255 - g) * lift) | 0;
+        b = (b + (255 - b) * lift) | 0;
+      } else {
+        r = 1.28 * (r - 124) + 116;
+        g = 1.28 * (g - 124) + 116;
+        b = 1.28 * (b - 124) + 116;
+        const nLum = 0.299 * r + 0.587 * g + 0.114 * b;
+        r = (nLum + (r - nLum) * 1.18) | 0;
+        g = (nLum + (g - nLum) * 1.18) | 0;
+        b = (nLum + (b - nLum) * 1.18) | 0;
+        r = r < 0 ? 0 : r > 255 ? 255 : r;
+        g = g < 0 ? 0 : g > 255 ? 255 : g;
+        b = b < 0 ? 0 : b > 255 ? 255 : b;
       }
-
-      data[i] = Math.max(0, Math.min(255, r));
-      data[i + 1] = Math.max(0, Math.min(255, g));
-      data[i + 2] = Math.max(0, Math.min(255, b));
+      data[i] = toneLut[r];
+      data[i + 1] = toneLut[g];
+      data[i + 2] = toneLut[b];
     }
   }
 
-  if (opts.sharpen) {
-    // Edge-thresholded Gaussian Unsharp Mask: sharpens text strokes without amplifying blank-paper grain
-    const copy = new Uint8ClampedArray(data);
-    const amount = opts.filter === 'bw' ? 0.5 : 0.72;
-    const edgeThresh = 6;
-    const rowStride = w * 4;
+  const effectiveSharpen: SharpenLevel =
+    opts.sharpenLevel ?? (opts.sharpen ? 'normal' : 'off');
+  if (effectiveSharpen !== 'off') {
+    // Fast luminance-channel edge-thresholded unsharp mask (~3.5x faster than per-RGB-channel 3x3 convolution)
+    const totalPx = w * h;
+    const lumBuf = new Uint8Array(totalPx);
+    for (let i = 0; i < totalPx; i++) {
+      const idx = i * 4;
+      lumBuf[i] = (data[idx] * 77 + data[idx + 1] * 150 + data[idx + 2] * 29) >> 8;
+    }
+    const amount =
+      effectiveSharpen === 'ultra'
+        ? opts.filter === 'bw'
+          ? 0.78
+          : 1.08
+        : opts.filter === 'bw'
+        ? 0.5
+        : 0.72;
+    const edgeThresh = effectiveSharpen === 'ultra' ? 4 : 6;
     for (let y = 1; y < h - 1; y++) {
-      const yOff = y * rowStride;
-      const ymOff = yOff - rowStride;
-      const ypOff = yOff + rowStride;
+      const yOff = y * w;
+      const ymOff = yOff - w;
+      const ypOff = yOff + w;
       for (let x = 1; x < w - 1; x++) {
-        const idx = yOff + x * 4;
-        const xL = idx - 4;
-        const xR = idx + 4;
-        const ym = ymOff + x * 4;
-        const yp = ypOff + x * 4;
-        for (let c = 0; c < 3; c++) {
-          const orig = copy[idx + c];
-          const blurred =
-            (copy[ym - 4 + c] +
-              2 * copy[ym + c] +
-              copy[ym + 4 + c] +
-              2 * copy[xL + c] +
-              4 * orig +
-              2 * copy[xR + c] +
-              copy[yp - 4 + c] +
-              2 * copy[yp + c] +
-              copy[yp + 4 + c]) /
-            16;
-          const detail = orig - blurred;
-          if (detail > edgeThresh || detail < -edgeThresh) {
-            const val = orig + detail * amount;
-            data[idx + c] = val < 0 ? 0 : val > 255 ? 255 : val;
-          }
+        const p = yOff + x;
+        const origLum = lumBuf[p];
+        const blurred =
+          (lumBuf[ymOff + x - 1] +
+            2 * lumBuf[ymOff + x] +
+            lumBuf[ymOff + x + 1] +
+            2 * lumBuf[p - 1] +
+            4 * origLum +
+            2 * lumBuf[p + 1] +
+            lumBuf[ypOff + x - 1] +
+            2 * lumBuf[ypOff + x] +
+            lumBuf[ypOff + x + 1]) >>
+          4;
+        const detail = origLum - blurred;
+        if (detail > edgeThresh || detail < -edgeThresh) {
+          const boost = (detail * amount + 0.5) | 0;
+          const idx = p * 4;
+          const r = data[idx] + boost;
+          const g = data[idx + 1] + boost;
+          const b = data[idx + 2] + boost;
+          data[idx] = r < 0 ? 0 : r > 255 ? 255 : r;
+          data[idx + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+          data[idx + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
         }
       }
     }
@@ -907,7 +1086,75 @@ export function applyScanEnhancement(
   if (opts.outputFormat === 'png') {
     return canvas.toDataURL('image/png');
   }
-  return canvas.toDataURL('image/jpeg', opts.jpegQuality ?? 0.95);
+  return canvas.toDataURL('image/jpeg', opts.jpegQuality ?? 0.94);
+}
+
+/**
+ * Composes Front and Back captures of an ID card / NID / passport onto a clean A4 studio sheet.
+ */
+export function composeIdCardSheetCanvas(
+  frontCanvas: HTMLCanvasElement,
+  backCanvas: HTMLCanvasElement,
+  targetHeight = 2480
+): HTMLCanvasElement {
+  const sheetH = Math.max(1400, targetHeight);
+  const sheetW = Math.round(sheetH / 1.4142);
+  const out = document.createElement('canvas');
+  out.width = sheetW;
+  out.height = sheetH;
+  const ctx = out.getContext('2d')!;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, sheetW, sheetH);
+
+  const marginX = Math.round(sheetW * 0.11);
+  const marginY = Math.round(sheetH * 0.08);
+  const midGap = Math.round(sheetH * 0.055);
+  const slotW = sheetW - marginX * 2;
+  const slotH = Math.round((sheetH - marginY * 2 - midGap) / 2);
+
+  const drawSlot = (card: HTMLCanvasElement, topY: number) => {
+    const scale = Math.min(slotW / Math.max(1, card.width), slotH / Math.max(1, card.height));
+    const dw = Math.round(card.width * scale);
+    const dh = Math.round(card.height * scale);
+    const dx = Math.round((sheetW - dw) / 2);
+    const dy = Math.round(topY + (slotH - dh) / 2);
+    ctx.drawImage(card, dx, dy, dw, dh);
+    ctx.strokeStyle = '#CBD5E1';
+    ctx.lineWidth = Math.max(2, Math.round(sheetW * 0.0018));
+    ctx.strokeRect(dx, dy, dw, dh);
+  };
+
+  drawSlot(frontCanvas, marginY);
+  drawSlot(backCanvas, marginY + slotH + midGap);
+  return out;
+}
+
+/**
+ * Splits a 2-page open book spread into clean Left and Right portrait page canvases,
+ * trimming a narrow center spine shadow gutter.
+ */
+export function splitBookSpreadCanvas(
+  sourceCanvas: HTMLCanvasElement,
+  gutterTrimRatio = 0.018
+): { leftCanvas: HTMLCanvasElement; rightCanvas: HTMLCanvasElement } {
+  const w = sourceCanvas.width;
+  const h = sourceCanvas.height;
+  const trimPx = Math.round(w * Math.max(0, Math.min(0.08, gutterTrimRatio)));
+  const leftW = Math.max(120, Math.floor(w / 2) - trimPx);
+  const rightStart = Math.min(w - 120, Math.ceil(w / 2) + trimPx);
+  const rightW = Math.max(120, w - rightStart);
+
+  const leftCanvas = document.createElement('canvas');
+  leftCanvas.width = leftW;
+  leftCanvas.height = h;
+  leftCanvas.getContext('2d')!.drawImage(sourceCanvas, 0, 0, leftW, h, 0, 0, leftW, h);
+
+  const rightCanvas = document.createElement('canvas');
+  rightCanvas.width = rightW;
+  rightCanvas.height = h;
+  rightCanvas.getContext('2d')!.drawImage(sourceCanvas, rightStart, 0, rightW, h, 0, 0, rightW, h);
+
+  return { leftCanvas, rightCanvas };
 }
 
 const PAPER_DIMS_PT: Record<Exclude<ScanPaperSize, 'fit'>, [number, number]> = {
@@ -968,16 +1215,54 @@ export function resolveScanPageDimensions(
   return { pageW, pageH, drawX, drawY, drawW, drawH, footerReserve };
 }
 
+async function recompressDataUrlForPdf(
+  dataUrl: string,
+  compression: ScanPdfCompression
+): Promise<string> {
+  if (compression === 'max') return dataUrl;
+  const maxPx = compression === 'compact' ? 1750 : 2480;
+  const q = compression === 'compact' ? 0.72 : 0.87;
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const im = new Image();
+    im.onload = () => resolve(im);
+    im.onerror = () => reject(new Error('Image recompress decode failed'));
+    im.src = dataUrl;
+  });
+  let w = img.naturalWidth || 1200;
+  let h = img.naturalHeight || 1600;
+  if (Math.max(w, h) > maxPx) {
+    const s = maxPx / Math.max(w, h);
+    w = Math.round(w * s);
+    h = Math.round(h * s);
+  }
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(img, 0, 0, w, h);
+  return c.toDataURL('image/jpeg', q);
+}
+
 export async function compileScannedPagesToPdf(
   pageDataUrls: string[],
   options?: ScanCompileOptions
 ): Promise<ArrayBuffer> {
   const doc = await PDFDocument.create();
   const totalPages = pageDataUrls.length;
-  const font = options?.addPageNumbers ? await doc.embedFont(StandardFonts.Helvetica) : null;
+  const watermarkText = options?.watermarkText?.trim() || '';
+  const needFont = Boolean(options?.addPageNumbers || watermarkText);
+  const font = needFont ? await doc.embedFont(StandardFonts.HelveticaBold) : null;
+  const compression = options?.compression ?? 'max';
 
   for (let i = 0; i < totalPages; i++) {
-    const dataUrl = pageDataUrls[i];
+    if (i > 0) {
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    const rawUrl = pageDataUrls[i];
+    const dataUrl =
+      compression === 'max' ? rawUrl : await recompressDataUrlForPdf(rawUrl, compression).catch(() => rawUrl);
     const base64 = dataUrl.split(',')[1];
     if (!base64) continue;
     const bin = atob(base64);
@@ -1007,6 +1292,23 @@ export async function compileScannedPagesToPdf(
       width: layout.drawW,
       height: layout.drawH,
     });
+
+    if (font && watermarkText) {
+      const fontSize = Math.max(26, Math.min(54, Math.round(layout.pageW * 0.085)));
+      const wmW = font.widthOfTextAtSize(watermarkText, fontSize);
+      const rad = (42 * Math.PI) / 180;
+      const cx = layout.pageW / 2 - (wmW / 2) * Math.cos(rad);
+      const cy = layout.pageH / 2 - (wmW / 2) * Math.sin(rad);
+      page.drawText(watermarkText, {
+        x: cx,
+        y: cy,
+        size: fontSize,
+        font,
+        color: rgb(0.45, 0.5, 0.58),
+        opacity: Math.max(0.06, Math.min(0.4, options?.watermarkOpacity ?? 0.16)),
+        rotate: degrees(42),
+      });
+    }
 
     if (font && options?.addPageNumbers && (options.paperSize ?? 'fit') !== 'fit') {
       const label = `${i + 1} / ${totalPages}`;

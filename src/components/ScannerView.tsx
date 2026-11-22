@@ -3,20 +3,25 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  BookOpen,
   Camera,
   Check,
+  Columns2,
   Copy,
+  CreditCard,
   Crop,
   Download,
   Eye,
   FileText,
   Grid3x3,
   ImagePlus,
+  Images,
   Layers,
   Loader2,
   Maximize2,
   Pencil,
   RefreshCw,
+  RotateCcw,
   RotateCw,
   ScanLine,
   ScanText,
@@ -24,15 +29,20 @@ import {
   Sparkles,
   Trash2,
   Zap,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import type { AppLanguage, DocumentRecord } from '../types';
 import { getT } from '../i18n/translations';
 import {
   applyScanEnhancement,
   compileScannedPagesToPdf,
+  composeIdCardSheetCanvas,
+  createScanPreviewCanvas,
   detectDocumentBoundsWithConfidence,
   getResolutionMaxDim,
   perspectiveWarpCanvas,
+  splitBookSpreadCanvas,
   type DocumentBoundsResult,
   type EdgeSensitivity,
   type Point2D,
@@ -41,7 +51,9 @@ import {
   type ScanMarginSize,
   type ScanOrientation,
   type ScanPaperSize,
+  type ScanPdfCompression,
   type ScanResolutionTier,
+  type SharpenLevel,
 } from '../services/imageProcessing';
 import {
   cloneBuffer,
@@ -50,8 +62,10 @@ import {
 } from '../services/pdfEngine';
 import { runOnDeviceOcrBatch, type OcrLanguage } from '../services/ocrService';
 import { emitAppToast, saveBufferToDeviceStorage } from '../services/deviceFileActions';
+import { usePdfPinchZoom } from '../hooks/usePdfPinchZoom';
 
 export type ScannerNextAction = 'viewer' | 'ocr' | 'editor';
+type ScanCaptureMode = 'doc' | 'idCard' | 'book';
 
 interface ScannerViewProps {
   language: AppLanguage;
@@ -70,6 +84,7 @@ interface ScannedPageItem {
   rawCanvas: HTMLCanvasElement;
   rawPreviewUrl: string;
   warpedCanvas: HTMLCanvasElement;
+  previewCanvas: HTMLCanvasElement;
   warpedOriginalUrl: string;
   corners: [Point2D, Point2D, Point2D, Point2D];
   sideLocked: { top: boolean; right: boolean; bottom: boolean; left: boolean };
@@ -78,8 +93,11 @@ interface ScannedPageItem {
   contrast: number;
   shadowClean: number;
   sharpen: boolean;
+  sharpenLevel: SharpenLevel;
   rotation: number;
+  skewDeg: number;
   processedUrl: string;
+  needsFullResSync?: boolean;
 }
 
 type DragTarget =
@@ -93,6 +111,7 @@ type DragTarget =
     };
 
 function getDefaultShadowForFilter(filter: ScanFilter): number {
+  if (filter === 'cleanNotes') return 92;
   if (filter === 'docPro') return 85;
   if (filter === 'magic') return 75;
   if (filter === 'bw') return 65;
@@ -152,6 +171,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const cropBoxRef = useRef<HTMLDivElement | null>(null);
   const probeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const reviewRootRef = useRef<HTMLDivElement | null>(null);
+  const reviewScrollRef = useRef<HTMLDivElement | null>(null);
+  const reviewContentRef = useRef<HTMLDivElement | null>(null);
 
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -161,19 +183,37 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const [showGrid, setShowGrid] = useState(true);
   const [continuousMode, setContinuousMode] = useState(true);
   const [autoCapture, setAutoCapture] = useState(false);
+  const [scanMode, setScanMode] = useState<ScanCaptureMode>('doc');
+  const [idFrontCanvas, setIdFrontCanvas] = useState<{ canvas: HTMLCanvasElement; thumbUrl: string } | null>(null);
+  const idFrontRef = useRef<{ canvas: HTMLCanvasElement; thumbUrl: string } | null>(null);
+  const setIdFrontState = (val: { canvas: HTMLCanvasElement; thumbUrl: string } | null) => {
+    idFrontRef.current = val;
+    setIdFrontCanvas(val);
+  };
+  const [retakeTargetIdx, setRetakeTargetIdx] = useState<number | null>(null);
   const [edgeSensitivity, setEdgeSensitivity] = useState<EdgeSensitivity>('high');
-  const [resolutionTier, setResolutionTier] = useState<ScanResolutionTier>('ultra');
+  const [resolutionTier, setResolutionTier] = useState<ScanResolutionTier>('high');
   const [liveBounds, setLiveBounds] = useState<DocumentBoundsResult | null>(null);
   const [videoAspect, setVideoAspect] = useState<number>(3 / 4);
   const [captureFlash, setCaptureFlash] = useState(false);
   const [capturing, setCapturing] = useState(false);
 
   const [pages, setPages] = useState<ScannedPageItem[]>([]);
+  const pagesRef = useRef<ScannedPageItem[]>([]);
+  pagesRef.current = pages;
+  const fullResTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const previewRafRef = useRef<number | null>(null);
   const [activeIdx, setActiveIdx] = useState<number>(0);
   const [step, setStep] = useState<'capture' | 'crop' | 'review'>('capture');
   const [dragTarget, setDragTarget] = useState<DragTarget | null>(null);
   const [loupeFocus, setLoupeFocus] = useState<Point2D | null>(null);
   const [compareOriginal, setCompareOriginal] = useState(false);
+  const [cropZoomed, setCropZoomed] = useState(false);
+  const [reviewScale, setReviewScale] = useState(1.0);
+  const [reviewZoomHud, setReviewZoomHud] = useState<{ active: boolean; pct: number }>({
+    active: false,
+    pct: 100,
+  });
 
   // Complete-Document Options
   const [docTitle, setDocTitle] = useState(
@@ -183,6 +223,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const [marginSize, setMarginSize] = useState<ScanMarginSize>('narrow');
   const [orientation, setOrientation] = useState<ScanOrientation>('auto');
   const [addPageNumbers, setAddPageNumbers] = useState(true);
+  const [pdfCompression, setPdfCompression] = useState<ScanPdfCompression>('max');
+  const [watermarkText, setWatermarkText] = useState('');
   const [ocrLang, setOcrLang] = useState<OcrLanguage>(
     language === 'bn' ? 'eng+ben' : 'eng'
   );
@@ -198,6 +240,23 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const smoothedBoundsRef = useRef<DocumentBoundsResult | null>(null);
   const stableLockTicksRef = useRef<number>(0);
   const lastAutoSnapRef = useRef<number>(0);
+
+  // Smooth pinch/wheel/double-tap zoom on Review stage without zooming browser screen
+  usePdfPinchZoom({
+    rootRef: reviewRootRef,
+    scrollRef: reviewScrollRef,
+    contentRef: reviewContentRef,
+    scale: reviewScale,
+    setScale: setReviewScale,
+    minScale: 1.0,
+    maxScale: 3.5,
+    dragPan: 'all',
+    doubleTapZoom: true,
+    defaultScale: 1.0,
+    onZoomGestureChange: (active, previewScale) => {
+      setReviewZoomHud({ active, pct: Math.round(previewScale * 100) });
+    },
+  });
 
   // Prefer Doc Pro cleanly if user kept legacy default 'magic' or explicit choice
   const initialFilter: ScanFilter = defaultFilter || 'docPro';
@@ -216,7 +275,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   };
 
   useEffect(() => {
-    return () => stopCamera();
+    return () => {
+      stopCamera();
+      if (fullResTimerRef.current) clearTimeout(fullResTimerRef.current);
+      if (previewRafRef.current) cancelAnimationFrame(previewRafRef.current);
+    };
   }, []);
 
   const toggleTorch = async () => {
@@ -284,6 +347,53 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     }
   };
 
+  const buildPageItemFromWarped = (
+    rawCanvas: HTMLCanvasElement,
+    warped: HTMLCanvasElement,
+    corners: [Point2D, Point2D, Point2D, Point2D],
+    sideLocked: { top: boolean; right: boolean; bottom: boolean; left: boolean },
+    tier: ScanResolutionTier,
+    deferFullRes = false
+  ): ScannedPageItem => {
+    const chosenFilter = initialFilter;
+    const shadowClean = getDefaultShadowForFilter(chosenFilter);
+    const sharpenLevel: SharpenLevel = 'normal';
+    const previewCanvas = createScanPreviewCanvas(warped, 860);
+    const rawPreviewCanvas = createScanPreviewCanvas(rawCanvas, 900);
+    const enhanceTarget = deferFullRes ? previewCanvas : warped;
+    const processedUrl = applyScanEnhancement(enhanceTarget, {
+      filter: chosenFilter,
+      brightness: 0,
+      contrast: 8,
+      shadowClean,
+      sharpen: true,
+      sharpenLevel,
+      rotation: 0,
+      skewDeg: 0,
+      jpegQuality: deferFullRes ? 0.88 : tier === 'ultra' ? 0.95 : 0.92,
+    });
+    return {
+      id: `scan_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      rawCanvas,
+      rawPreviewUrl: rawPreviewCanvas.toDataURL('image/jpeg', 0.82),
+      warpedCanvas: warped,
+      previewCanvas,
+      warpedOriginalUrl: '',
+      corners,
+      sideLocked,
+      filter: chosenFilter,
+      brightness: 0,
+      contrast: 8,
+      shadowClean,
+      sharpen: true,
+      sharpenLevel,
+      rotation: 0,
+      skewDeg: 0,
+      processedUrl,
+      needsFullResSync: deferFullRes,
+    };
+  };
+
   const ingestSourceCanvas = (
     rawCanvas: HTMLCanvasElement,
     options?: {
@@ -311,38 +421,95 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           sideLocked: { top: true, right: true, bottom: true, left: true },
         };
 
+    const nativeMax = Math.max(rawCanvas.width, rawCanvas.height);
     const warped = perspectiveWarpCanvas(rawCanvas, detected.corners, {
       maxDim: targetMaxDim,
-      allowUpscale: tier !== 'standard',
-    });
-    const chosenFilter = initialFilter;
-    const shadowClean = getDefaultShadowForFilter(chosenFilter);
-    const processedUrl = applyScanEnhancement(warped, {
-      filter: chosenFilter,
-      brightness: 0,
-      contrast: 8,
-      shadowClean,
-      sharpen: true,
-      rotation: 0,
-      jpegQuality: tier === 'ultra' ? 0.96 : 0.94,
+      allowUpscale: tier === 'ultra' && nativeMax < 1400,
+      bicubic: false,
     });
 
-    const newItem: ScannedPageItem = {
-      id: `scan_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    // Guided 2-sided ID Card Mode -> capture Front, then Back -> combine cleanly on 1 A4 sheet
+    if (scanMode === 'idCard' && retakeTargetIdx === null) {
+      const currentFront = idFrontRef.current;
+      if (!currentFront) {
+        setIdFrontState({
+          canvas: warped,
+          thumbUrl: warped.toDataURL('image/jpeg', 0.8),
+        });
+        emitAppToast({
+          message: t.scanner.idBackPrompt,
+          variant: 'success',
+        });
+        return;
+      }
+      const mergedSheet = composeIdCardSheetCanvas(currentFront.canvas, warped, targetMaxDim);
+      setIdFrontState(null);
+      const sheetItem = buildPageItemFromWarped(
+        mergedSheet,
+        mergedSheet,
+        [
+          { x: 0.01, y: 0.01 },
+          { x: 0.99, y: 0.01 },
+          { x: 0.99, y: 0.99 },
+          { x: 0.01, y: 0.99 },
+        ],
+        { top: true, right: true, bottom: true, left: true },
+        tier
+      );
+      setPages((prev) => {
+        const next = [...prev, sheetItem];
+        setActiveIdx(next.length - 1);
+        return next;
+      });
+      if (!options?.stayInCamera) {
+        stopCamera();
+        setStep('review');
+      }
+      return;
+    }
+
+    // Book Spread 2-page Auto Split
+    if (scanMode === 'book' && retakeTargetIdx === null) {
+      const { leftCanvas, rightCanvas } = splitBookSpreadCanvas(warped);
+      const fullCorners: [Point2D, Point2D, Point2D, Point2D] = [
+        { x: 0.01, y: 0.01 },
+        { x: 0.99, y: 0.01 },
+        { x: 0.99, y: 0.99 },
+        { x: 0.01, y: 0.99 },
+      ];
+      const allLocked = { top: true, right: true, bottom: true, left: true };
+      const leftItem = buildPageItemFromWarped(leftCanvas, leftCanvas, fullCorners, allLocked, tier, true);
+      const rightItem = buildPageItemFromWarped(rightCanvas, rightCanvas, fullCorners, allLocked, tier, true);
+      setPages((prev) => {
+        const next = [...prev, leftItem, rightItem];
+        setActiveIdx(next.length - 2);
+        return next;
+      });
+      if (!options?.stayInCamera) {
+        stopCamera();
+        setStep('review');
+      }
+      return;
+    }
+
+    const newItem = buildPageItemFromWarped(
       rawCanvas,
-      rawPreviewUrl: rawCanvas.toDataURL('image/jpeg', 0.84),
-      warpedCanvas: warped,
-      warpedOriginalUrl: renderRotatedPreviewUrl(warped, 0),
-      corners: detected.corners,
-      sideLocked: detected.sideLocked,
-      filter: chosenFilter,
-      brightness: 0,
-      contrast: 8,
-      shadowClean,
-      sharpen: true,
-      rotation: 0,
-      processedUrl,
-    };
+      warped,
+      detected.corners,
+      detected.sideLocked,
+      tier,
+      Boolean(options?.stayInCamera)
+    );
+
+    if (retakeTargetIdx !== null) {
+      const replaceAt = Math.max(0, Math.min(pages.length - 1, retakeTargetIdx));
+      setRetakeTargetIdx(null);
+      setPages((prev) => prev.map((p, i) => (i === replaceAt ? newItem : p)));
+      setActiveIdx(replaceAt);
+      stopCamera();
+      setStep('crop');
+      return;
+    }
 
     setPages((prev) => {
       const next = [...prev, newItem];
@@ -443,6 +610,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     }
   };
 
+  const captureFromVideoRef = useRef(captureFromVideo);
+  captureFromVideoRef.current = captureFromVideo;
+
   // Real-time 4-side & 4-corner live camera sensor loop with EMA smoothing & Auto-Capture
   useEffect(() => {
     if (!cameraActive || step !== 'capture') return;
@@ -495,14 +665,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       if (autoCapture && lockedCount === 4 && nextBounds.confidence >= 0.62) {
         stableLockTicksRef.current += 1;
         const now = Date.now();
-        if (stableLockTicksRef.current >= 5 && now - lastAutoSnapRef.current > 2400) {
+        if (stableLockTicksRef.current >= 4 && now - lastAutoSnapRef.current > 2200) {
           lastAutoSnapRef.current = now;
-          void captureFromVideo();
+          void captureFromVideoRef.current();
         }
       } else {
         stableLockTicksRef.current = 0;
       }
-    }, 170);
+    }, 220);
     return () => clearInterval(id);
   }, [cameraActive, step, edgeSensitivity, autoCapture, continuousMode, resolutionTier]);
 
@@ -553,99 +723,199 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
   const activePage = pages[activeIdx];
 
+  const renderPageFullResUrl = (p: ScannedPageItem, tier: ScanResolutionTier): string =>
+    applyScanEnhancement(p.warpedCanvas, {
+      filter: p.filter,
+      brightness: p.brightness,
+      contrast: p.contrast,
+      shadowClean: p.shadowClean,
+      sharpen: p.sharpenLevel !== 'off',
+      sharpenLevel: p.sharpenLevel,
+      rotation: p.rotation,
+      skewDeg: p.skewDeg,
+      jpegQuality: tier === 'ultra' ? 0.95 : 0.92,
+    });
+
+  const ensureFullResPages = async (): Promise<ScannedPageItem[]> => {
+    if (fullResTimerRef.current) {
+      clearTimeout(fullResTimerRef.current);
+      fullResTimerRef.current = null;
+    }
+    const current = pagesRef.current;
+    const anyDirty = current.some((p) => p.needsFullResSync);
+    if (!anyDirty) return current;
+    const updatedList: ScannedPageItem[] = [];
+    for (let i = 0; i < current.length; i++) {
+      const p = current[i];
+      if (!p.needsFullResSync) {
+        updatedList.push(p);
+        continue;
+      }
+      if (i > 0) await new Promise((r) => setTimeout(r, 0));
+      updatedList.push({
+        ...p,
+        processedUrl: renderPageFullResUrl(p, resolutionTier),
+        needsFullResSync: false,
+      });
+    }
+    pagesRef.current = updatedList;
+    setPages(updatedList);
+    return updatedList;
+  };
+
   const reprocessActivePage = (
     patch: Partial<ScannedPageItem>,
-    overrideTier?: ScanResolutionTier
+    overrideTier?: ScanResolutionTier,
+    fastInteractive = false
   ) => {
-    if (!activePage) return;
+    const targetIdx = activeIdx;
+    const currentPage = pagesRef.current[targetIdx];
+    if (!currentPage) return;
     const tier = overrideTier ?? resolutionTier;
-    const updated = { ...activePage, ...patch };
+    const updated: ScannedPageItem = { ...currentPage, ...patch };
     if (patch.filter && patch.shadowClean === undefined) {
       updated.shadowClean = getDefaultShadowForFilter(patch.filter);
     }
-    const warped =
-      patch.corners !== undefined || overrideTier !== undefined
-        ? perspectiveWarpCanvas(updated.rawCanvas, updated.corners, {
-            maxDim: getResolutionMaxDim(tier),
-            allowUpscale: tier !== 'standard',
-          })
-        : updated.warpedCanvas;
-    updated.warpedCanvas = warped;
-    if (
-      patch.corners !== undefined ||
-      patch.rotation !== undefined ||
-      overrideTier !== undefined
-    ) {
-      updated.warpedOriginalUrl = renderRotatedPreviewUrl(warped, updated.rotation);
+    if (patch.sharpenLevel !== undefined) {
+      updated.sharpen = patch.sharpenLevel !== 'off';
     }
-    updated.processedUrl = applyScanEnhancement(warped, {
-      filter: updated.filter,
-      brightness: updated.brightness,
-      contrast: updated.contrast,
-      shadowClean: updated.shadowClean,
-      sharpen: updated.sharpen,
-      rotation: updated.rotation,
-      jpegQuality: tier === 'ultra' ? 0.96 : 0.94,
-    });
-    setPages((prev) => prev.map((p, i) => (i === activeIdx ? updated : p)));
+    if (patch.corners !== undefined || overrideTier !== undefined) {
+      const nativeMax = Math.max(updated.rawCanvas.width, updated.rawCanvas.height);
+      const warped = perspectiveWarpCanvas(updated.rawCanvas, updated.corners, {
+        maxDim: getResolutionMaxDim(tier),
+        allowUpscale: tier === 'ultra' && nativeMax < 1400,
+        bicubic: false,
+      });
+      updated.warpedCanvas = warped;
+      updated.previewCanvas = createScanPreviewCanvas(warped, 860);
+      updated.warpedOriginalUrl = '';
+    } else if (patch.rotation !== undefined && compareOriginal) {
+      updated.warpedOriginalUrl = renderRotatedPreviewUrl(updated.previewCanvas, updated.rotation);
+    }
+
+    if (fastInteractive) {
+      // Stage 1: Instant (<12ms) preview update for silky slider responsiveness
+      updated.processedUrl = applyScanEnhancement(updated.previewCanvas, {
+        filter: updated.filter,
+        brightness: updated.brightness,
+        contrast: updated.contrast,
+        shadowClean: updated.shadowClean,
+        sharpen: updated.sharpenLevel !== 'off',
+        sharpenLevel: updated.sharpenLevel,
+        rotation: updated.rotation,
+        skewDeg: updated.skewDeg,
+        jpegQuality: 0.88,
+      });
+      updated.needsFullResSync = true;
+
+      if (previewRafRef.current) cancelAnimationFrame(previewRafRef.current);
+      const pageId = updated.id;
+      previewRafRef.current = requestAnimationFrame(() => {
+        previewRafRef.current = null;
+        setPages((prev) => prev.map((p) => (p.id === pageId ? updated : p)));
+      });
+
+      // Stage 2: Commit crisp full-res render asynchronously once user pauses dragging
+      if (fullResTimerRef.current) clearTimeout(fullResTimerRef.current);
+      fullResTimerRef.current = setTimeout(() => {
+        fullResTimerRef.current = null;
+        const latest = pagesRef.current.find((p) => p.id === pageId);
+        if (!latest || !latest.needsFullResSync) return;
+        const fullUrl = renderPageFullResUrl(latest, tier);
+        setPages((prev) =>
+          prev.map((p) =>
+            p.id === pageId ? { ...p, processedUrl: fullUrl, needsFullResSync: false } : p
+          )
+        );
+      }, 190);
+      return;
+    }
+
+    if (fullResTimerRef.current) {
+      clearTimeout(fullResTimerRef.current);
+      fullResTimerRef.current = null;
+    }
+    updated.processedUrl = renderPageFullResUrl(updated, tier);
+    updated.needsFullResSync = false;
+    setPages((prev) => prev.map((p, i) => (i === targetIdx ? updated : p)));
   };
 
-  const handleResolutionTierChange = (nextTier: ScanResolutionTier) => {
+  const handleResolutionTierChange = async (nextTier: ScanResolutionTier) => {
     setResolutionTier(nextTier);
-    if (pages.length === 0) return;
+    const snapshot = pagesRef.current;
+    if (snapshot.length === 0) return;
     const maxDim = getResolutionMaxDim(nextTier);
-    setPages((prev) =>
-      prev.map((p) => {
-        const warped = perspectiveWarpCanvas(p.rawCanvas, p.corners, {
-          maxDim,
-          allowUpscale: nextTier !== 'standard',
-        });
-        return {
-          ...p,
-          warpedCanvas: warped,
-          warpedOriginalUrl: renderRotatedPreviewUrl(warped, p.rotation),
-          processedUrl: applyScanEnhancement(warped, {
-            filter: p.filter,
-            brightness: p.brightness,
-            contrast: p.contrast,
-            shadowClean: p.shadowClean,
-            sharpen: p.sharpen,
-            rotation: p.rotation,
-            jpegQuality: nextTier === 'ultra' ? 0.96 : 0.94,
-          }),
-        };
-      })
-    );
+    const rebuilt: ScannedPageItem[] = [];
+    for (let i = 0; i < snapshot.length; i++) {
+      if (i > 0) await new Promise((r) => setTimeout(r, 0));
+      const p = snapshot[i];
+      const nativeMax = Math.max(p.rawCanvas.width, p.rawCanvas.height);
+      const warped = perspectiveWarpCanvas(p.rawCanvas, p.corners, {
+        maxDim,
+        allowUpscale: nextTier === 'ultra' && nativeMax < 1400,
+        bicubic: false,
+      });
+      const nextItem: ScannedPageItem = {
+        ...p,
+        warpedCanvas: warped,
+        previewCanvas: createScanPreviewCanvas(warped, 860),
+        warpedOriginalUrl: '',
+        needsFullResSync: false,
+      };
+      nextItem.processedUrl = renderPageFullResUrl(nextItem, nextTier);
+      rebuilt.push(nextItem);
+    }
+    setPages(rebuilt);
   };
 
-  const applyEnhancementsToAll = () => {
-    if (!activePage || pages.length <= 1) return;
-    const { filter, brightness, contrast, shadowClean, sharpen } = activePage;
-    const jq = resolutionTier === 'ultra' ? 0.96 : 0.94;
-    setPages((prev) =>
-      prev.map((p) => {
-        const nextUrl = applyScanEnhancement(p.warpedCanvas, {
-          filter,
-          brightness,
-          contrast,
-          shadowClean,
-          sharpen,
-          rotation: p.rotation,
-          jpegQuality: jq,
-        });
-        return {
-          ...p,
-          filter,
-          brightness,
-          contrast,
-          shadowClean,
-          sharpen,
-          processedUrl: nextUrl,
-        };
-      })
-    );
+  const applyEnhancementsToAll = async () => {
+    if (!activePage || pagesRef.current.length <= 1) return;
+    const { filter, brightness, contrast, shadowClean, sharpen, sharpenLevel } = activePage;
+    const snapshot = pagesRef.current;
+    const rebuilt: ScannedPageItem[] = [];
+    for (let i = 0; i < snapshot.length; i++) {
+      if (i > 0) await new Promise((r) => setTimeout(r, 0));
+      const p = snapshot[i];
+      const nextItem: ScannedPageItem = {
+        ...p,
+        filter,
+        brightness,
+        contrast,
+        shadowClean,
+        sharpen,
+        sharpenLevel,
+        needsFullResSync: false,
+      };
+      nextItem.processedUrl = renderPageFullResUrl(nextItem, resolutionTier);
+      rebuilt.push(nextItem);
+    }
+    setPages(rebuilt);
     setApplyBatchNotice(t.scanner.applyToAllDone);
     setTimeout(() => setApplyBatchNotice(null), 2400);
+  };
+
+  const handleSplitActiveSpread = () => {
+    if (!activePage) return;
+    const { leftCanvas, rightCanvas } = splitBookSpreadCanvas(activePage.warpedCanvas);
+    const fullCorners: [Point2D, Point2D, Point2D, Point2D] = [
+      { x: 0.01, y: 0.01 },
+      { x: 0.99, y: 0.01 },
+      { x: 0.99, y: 0.99 },
+      { x: 0.01, y: 0.99 },
+    ];
+    const allLocked = { top: true, right: true, bottom: true, left: true };
+    const leftItem = buildPageItemFromWarped(leftCanvas, leftCanvas, fullCorners, allLocked, resolutionTier);
+    const rightItem = buildPageItemFromWarped(rightCanvas, rightCanvas, fullCorners, allLocked, resolutionTier);
+    setPages((prev) => [
+      ...prev.slice(0, activeIdx),
+      leftItem,
+      rightItem,
+      ...prev.slice(activeIdx + 1),
+    ]);
+    emitAppToast({
+      message: language === 'bn' ? '২টি পৃথক পৃষ্ঠায় ভাগ হয়েছে।' : 'Split into 2 separate pages.',
+      variant: 'success',
+    });
   };
 
   // Render live zoomed magnifier loupe while dragging crop handles
@@ -794,8 +1064,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       orientation,
       addPageNumbers: paperSize !== 'fit' && addPageNumbers,
       title: docTitle.trim() || `Document_${new Date().toISOString().slice(0, 10)}`,
+      watermarkText: watermarkText.trim() || undefined,
+      watermarkOpacity: 0.16,
+      compression: pdfCompression,
     }),
-    [paperSize, marginSize, orientation, addPageNumbers, docTitle]
+    [paperSize, marginSize, orientation, addPageNumbers, docTitle, watermarkText, pdfCompression]
   );
 
   const buildSanitizedPdfName = (suffix = '') => {
@@ -844,17 +1117,18 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   };
 
   const handleSaveStandardPdf = async (nextAction: ScannerNextAction) => {
-    if (pages.length === 0 || saving) return;
+    if (pagesRef.current.length === 0 || saving) return;
     setSaving(true);
     try {
+      const readyPages = await ensureFullResPages();
       const pdfBytes = await compileScannedPagesToPdf(
-        pages.map((p) => p.processedUrl),
+        readyPages.map((p) => p.processedUrl),
         compileOptions
       );
       await persistPdfDocument(
         pdfBytes,
         buildSanitizedPdfName(),
-        `Scanned ${pages.length} page(s) · ${paperSize.toUpperCase()}`,
+        `Scanned ${readyPages.length} page(s) · ${paperSize.toUpperCase()}`,
         nextAction
       );
     } finally {
@@ -863,19 +1137,20 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   };
 
   const handleSaveSearchablePdf = async () => {
-    if (pages.length === 0 || saving) return;
+    if (pagesRef.current.length === 0 || saving) return;
     setSaving(true);
-    setOcrProgress({ page: 1, total: pages.length, pct: 0 });
+    setOcrProgress({ page: 1, total: pagesRef.current.length, pct: 0 });
     try {
+      const readyPages = await ensureFullResPages();
       const texts = await runOnDeviceOcrBatch(
-        pages.map((p) => p.processedUrl),
+        readyPages.map((p) => p.processedUrl),
         ocrLang,
         (pageIdx, pct) => {
-          setOcrProgress({ page: pageIdx + 1, total: pages.length, pct });
+          setOcrProgress({ page: pageIdx + 1, total: readyPages.length, pct });
         }
       );
       const pdfBytes = await createSearchablePdfFromOcr(
-        pages.map((p, i) => ({
+        readyPages.map((p, i) => ({
           imageDataUrl: p.processedUrl,
           ocrText: texts[i] || '',
         })),
@@ -884,7 +1159,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       await persistPdfDocument(
         pdfBytes,
         buildSanitizedPdfName('_Searchable'),
-        `Searchable OCR Scan (${pages.length} page${pages.length > 1 ? 's' : ''})`,
+        `Searchable OCR Scan (${readyPages.length} page${readyPages.length > 1 ? 's' : ''})`,
         'viewer'
       );
     } catch {
@@ -902,15 +1177,16 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   };
 
   const handleConvertToWord = async () => {
-    if (pages.length === 0 || saving || !onOpenInWordCreator) return;
+    if (pagesRef.current.length === 0 || saving || !onOpenInWordCreator) return;
     setSaving(true);
-    setOcrProgress({ page: 1, total: pages.length, pct: 0 });
+    setOcrProgress({ page: 1, total: pagesRef.current.length, pct: 0 });
     try {
+      const readyPages = await ensureFullResPages();
       const texts = await runOnDeviceOcrBatch(
-        pages.map((p) => p.processedUrl),
+        readyPages.map((p) => p.processedUrl),
         ocrLang,
         (pageIdx, pct) => {
-          setOcrProgress({ page: pageIdx + 1, total: pages.length, pct });
+          setOcrProgress({ page: pageIdx + 1, total: readyPages.length, pct });
         }
       );
       const heading = escapeHtml(docTitle.trim() || 'Scanned Document');
@@ -922,7 +1198,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           .map((block) => `<p>${escapeHtml(block).replace(/\n/g, '<br/>')}</p>`)
           .join('');
         const body = paragraphs || '<p></p>';
-        return pages.length > 1
+        return readyPages.length > 1
           ? `<h2>${language === 'bn' ? `পৃষ্ঠা ${idx + 1}` : `Page ${idx + 1}`}</h2>${body}`
           : body;
       });
@@ -951,8 +1227,10 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       brightness: activePage.brightness,
       contrast: activePage.contrast,
       shadowClean: activePage.shadowClean,
-      sharpen: activePage.sharpen,
+      sharpen: activePage.sharpenLevel !== 'off',
+      sharpenLevel: activePage.sharpenLevel,
       rotation: activePage.rotation,
+      skewDeg: activePage.skewDeg,
       outputFormat: 'png',
     });
     const base = (docTitle.trim() || 'Scanned_Page')
@@ -961,6 +1239,37 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     const filename =
       pages.length > 1 ? `${base}_Page_${activeIdx + 1}.png` : `${base}.png`;
     await saveBufferToDeviceStorage(dataUrlToBuffer(pngUrl), filename, 'image/png');
+  };
+
+  const handleDownloadAllHdImages = async () => {
+    if (pages.length === 0 || saving) return;
+    setSaving(true);
+    try {
+      const base = (docTitle.trim() || 'Scanned_Page')
+        .replace(/\.pdf$/i, '')
+        .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_');
+      for (let i = 0; i < pages.length; i++) {
+        const p = pages[i];
+        const pngUrl = applyScanEnhancement(p.warpedCanvas, {
+          filter: p.filter,
+          brightness: p.brightness,
+          contrast: p.contrast,
+          shadowClean: p.shadowClean,
+          sharpen: p.sharpenLevel !== 'off',
+          sharpenLevel: p.sharpenLevel,
+          rotation: p.rotation,
+          skewDeg: p.skewDeg,
+          outputFormat: 'png',
+        });
+        await saveBufferToDeviceStorage(
+          dataUrlToBuffer(pngUrl),
+          `${base}_Page_${i + 1}.png`,
+          'image/png'
+        );
+      }
+    } finally {
+      setSaving(false);
+    }
   };
 
   const sensOptions: Array<{ id: EdgeSensitivity; label: string }> = [
@@ -1301,16 +1610,20 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                     <div className="pointer-events-none absolute inset-0 bg-white/60 transition-opacity" />
                   )}
 
-                  {/* Top Live Sensor Status */}
+                  {/* Top Live Sensor Status + Scan Mode Guidance */}
                   <div className="pointer-events-none absolute top-3 inset-x-3 flex items-center justify-between gap-2">
-                    <div className="px-2.5 py-1 rounded-xl bg-black/70 backdrop-blur-md border border-white/10 text-[11px] font-semibold flex items-center gap-1.5">
+                    <div className="px-2.5 py-1 rounded-xl bg-black/75 backdrop-blur-md border border-white/10 text-[11px] font-semibold flex items-center gap-1.5">
                       <ScanLine
                         className={`w-3.5 h-3.5 ${
                           lockedSidesCount >= 3 ? 'text-emerald-400' : 'text-cyan-400'
                         }`}
                       />
                       <span>
-                        {lockedSidesCount >= 3
+                        {scanMode === 'idCard'
+                          ? idFrontCanvas
+                            ? t.scanner.idBackPrompt
+                            : t.scanner.idFrontPrompt
+                          : lockedSidesCount >= 3
                           ? language === 'bn'
                             ? '৪ প্রান্ত ও কোণা শনাক্ত'
                             : '4 Corners Locked'
@@ -1340,6 +1653,57 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                       ))}
                     </div>
                   </div>
+
+                  {/* Scan Mode Switcher Pills on Live Camera */}
+                  <div className="absolute top-12 left-1/2 -translate-x-1/2 flex items-center gap-1 px-1 py-0.5 rounded-xl bg-black/70 backdrop-blur-md border border-white/10">
+                    {(
+                      [
+                        { id: 'doc', label: t.scanner.modeDoc, Icon: FileText },
+                        { id: 'idCard', label: t.scanner.modeIdCard, Icon: CreditCard },
+                        { id: 'book', label: t.scanner.modeBook, Icon: BookOpen },
+                      ] as const
+                    ).map(({ id, label, Icon }) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => {
+                          setScanMode(id);
+                          setIdFrontState(null);
+                        }}
+                        className={`px-2 py-1 rounded-lg text-[10.5px] font-semibold flex items-center gap-1 whitespace-nowrap transition-colors ${
+                          scanMode === id
+                            ? 'bg-[#2563EB] text-white'
+                            : 'text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        <Icon className="w-3 h-3" />
+                        <span>{label}</span>
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* ID Card Front Thumbnail Preview Pill */}
+                  {scanMode === 'idCard' && idFrontCanvas && (
+                    <div className="absolute bottom-20 left-3 flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-black/80 border border-cyan-500/50 backdrop-blur-md">
+                      <img
+                        src={idFrontCanvas.thumbUrl}
+                        alt="ID Front"
+                        className="w-11 h-7 rounded object-cover border border-white/20"
+                      />
+                      <div className="text-[10.5px] leading-tight">
+                        <p className="font-bold text-cyan-300">
+                          {language === 'bn' ? 'সামনের দিক সংরক্ষিত' : 'Front Side Ready'}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setIdFrontState(null)}
+                          className="text-slate-300 underline hover:text-white"
+                        >
+                          {language === 'bn' ? 'বাতিল / পুনরায়' : 'Reset'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Bottom Capture Bar */}
                   <div className="absolute bottom-3 inset-x-3 flex items-center justify-between gap-2">
@@ -1421,6 +1785,40 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                       : '300 DPI ultra-sharp capture, automatic shadow removal, 4-corner edge detection, and complete A4 document framing.'}
                   </p>
                 </div>
+
+                {/* Scan Capture Mode Selector */}
+                <div className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-slate-800/80 border border-slate-700/80">
+                  {(
+                    [
+                      { id: 'doc', label: t.scanner.modeDoc, Icon: FileText },
+                      { id: 'idCard', label: t.scanner.modeIdCard, Icon: CreditCard },
+                      { id: 'book', label: t.scanner.modeBook, Icon: BookOpen },
+                    ] as const
+                  ).map(({ id, label, Icon }) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => {
+                        setScanMode(id);
+                        setIdFrontState(null);
+                      }}
+                      className={`min-h-[38px] px-2 rounded-xl text-[11px] font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
+                        scanMode === id
+                          ? 'bg-[#2563EB] text-white shadow'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{label}</span>
+                    </button>
+                  ))}
+                </div>
+
+                {scanMode === 'idCard' && (
+                  <p className="text-[11px] text-cyan-300 bg-cyan-950/40 border border-cyan-500/30 rounded-xl px-3 py-2">
+                    {idFrontCanvas ? t.scanner.idBackPrompt : t.scanner.idFrontPrompt}
+                  </p>
+                )}
 
                 {/* Output Resolution Selector */}
                 <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-slate-800/70 border border-slate-700/70 text-xs">
@@ -1521,44 +1919,63 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                   ? '৪ কোণা বা প্রান্ত টেনে কাগজ ঠিক করুন'
                   : 'Drag 4 corners or edges to straighten page'}
               </span>
-              <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-lg p-0.5">
-                {sensOptions.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => {
-                      setEdgeSensitivity(opt.id);
-                      runAutoDetectOnActive(opt.id);
-                    }}
-                    className={`px-2 py-1 rounded text-[10.5px] font-semibold whitespace-nowrap ${
-                      edgeSensitivity === opt.id
-                        ? 'bg-[#06B6D4] text-slate-950'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setCropZoomed((v) => !v)}
+                  className={`px-2 py-1 rounded-lg border text-[10.5px] font-semibold flex items-center gap-1 ${
+                    cropZoomed
+                      ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                      : 'bg-slate-900 text-slate-300 border-slate-800'
+                  }`}
+                >
+                  {cropZoomed ? <ZoomOut className="w-3 h-3" /> : <ZoomIn className="w-3 h-3" />}
+                  <span>{cropZoomed ? '100%' : '150%'}</span>
+                </button>
+                <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-lg p-0.5">
+                  {sensOptions.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        setEdgeSensitivity(opt.id);
+                        runAutoDetectOnActive(opt.id);
+                      }}
+                      className={`px-2 py-1 rounded text-[10.5px] font-semibold whitespace-nowrap ${
+                        edgeSensitivity === opt.id
+                          ? 'bg-[#06B6D4] text-slate-950'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
 
-            <div
-              ref={cropBoxRef}
-              onPointerMove={handleCropPointerMove}
-              onPointerUp={() => {
-                setDragTarget(null);
-                setLoupeFocus(null);
-              }}
-              onPointerCancel={() => {
-                setDragTarget(null);
-                setLoupeFocus(null);
-              }}
-              className="relative max-w-full touch-none select-none rounded-xl overflow-hidden border border-slate-700 bg-black"
-              style={{
-                width: Math.min(460, typeof window !== 'undefined' ? window.innerWidth - 32 : 460),
-                aspectRatio: `${activePage.rawCanvas.width} / ${activePage.rawCanvas.height}`,
-              }}
-            >
+            <div className="w-full overflow-auto max-h-[60vh] flex justify-center rounded-xl">
+              <div
+                ref={cropBoxRef}
+                onPointerMove={handleCropPointerMove}
+                onPointerUp={() => {
+                  setDragTarget(null);
+                  setLoupeFocus(null);
+                }}
+                onPointerCancel={() => {
+                  setDragTarget(null);
+                  setLoupeFocus(null);
+                }}
+                className="relative touch-none select-none rounded-xl overflow-hidden border border-slate-700 bg-black shrink-0"
+                style={{
+                  width: Math.min(
+                    cropZoomed ? 690 : 460,
+                    (typeof window !== 'undefined' ? window.innerWidth - 32 : 460) *
+                      (cropZoomed ? 1.45 : 1)
+                  ),
+                  aspectRatio: `${activePage.rawCanvas.width} / ${activePage.rawCanvas.height}`,
+                }}
+              >
               <img
                 src={activePage.rawPreviewUrl}
                 alt="Raw scan"
@@ -1680,6 +2097,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 );
               })}
             </div>
+            </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 w-full max-w-lg">
               <button
@@ -1752,31 +2170,60 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             )}
 
             <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.15fr)_minmax(340px,1fr)] gap-4 items-start">
-              {/* Left Column: Preview Stage & Page Actions */}
+              {/* Left Column: Pinch-Zoomable Preview Stage & Page Actions */}
               <div className="space-y-3">
-                <div className="relative bg-slate-950 rounded-2xl p-3 border border-slate-800 flex flex-col items-center justify-center">
-                  {/* Live Framed Document Sheet Preview */}
+                <div
+                  ref={reviewRootRef}
+                  className="relative bg-slate-950 rounded-2xl p-3 border border-slate-800 flex flex-col items-center justify-center"
+                >
+                  {reviewZoomHud.active && (
+                    <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-30 px-3 py-1 rounded-xl bg-slate-900/90 border border-slate-700 text-white text-xs font-mono tabular-nums font-bold shadow-lg">
+                      {reviewZoomHud.pct}%
+                    </div>
+                  )}
+
+                  {/* Smooth Pinch & Pan Preview Scroller */}
                   <div
-                    className={`relative flex items-center justify-center overflow-hidden rounded-lg transition-all ${
-                      paperSize !== 'fit' && marginSize !== 'none'
-                        ? `bg-white shadow-xl ${
-                            marginSize === 'standard' ? 'p-4 sm:p-5' : 'p-2 sm:p-2.5'
-                          }`
-                        : ''
-                    }`}
+                    ref={reviewScrollRef}
+                    style={{ touchAction: 'pan-x pan-y', overscrollBehavior: 'contain' }}
+                    className="w-full overflow-auto max-h-[54vh] lg:max-h-[60vh] rounded-lg"
                   >
-                    <img
-                      src={
-                        compareOriginal
-                          ? activePage.warpedOriginalUrl
-                          : activePage.processedUrl
-                      }
-                      alt="Enhanced document preview"
-                      className="max-h-[48vh] lg:max-h-[58vh] w-auto object-contain rounded"
-                    />
+                    <div
+                      ref={reviewContentRef}
+                      style={{
+                        width: `${Math.round(reviewScale * 100)}%`,
+                        minWidth: '100%',
+                      }}
+                      className="min-h-full flex items-center justify-center mx-auto shrink-0"
+                    >
+                      {/* Live Framed Document Sheet Preview */}
+                      <div
+                        className={`relative flex items-center justify-center overflow-hidden rounded-lg transition-all ${
+                          paperSize !== 'fit' && marginSize !== 'none'
+                            ? `bg-white shadow-xl ${
+                                marginSize === 'standard' ? 'p-4 sm:p-5' : 'p-2 sm:p-2.5'
+                              }`
+                            : ''
+                        }`}
+                      >
+                        <img
+                          src={
+                            compareOriginal
+                              ? activePage.warpedOriginalUrl
+                              : activePage.processedUrl
+                          }
+                          alt="Enhanced document preview"
+                          className={`${
+                            reviewScale > 1.01
+                              ? 'w-full h-auto'
+                              : 'max-h-[48vh] lg:max-h-[56vh] w-auto'
+                          } object-contain rounded select-none`}
+                        />
+                      </div>
+                    </div>
                   </div>
 
-                  {/* Preview Controls & Clean Unboxed Metadata */}
+                  {/* Preview Controls, Smooth Zoom Bar & Clean Metadata */}
                   <div className="w-full flex flex-wrap items-center justify-between gap-2 pt-3 mt-2 border-t border-slate-800/80 text-xs">
                     <div className="flex items-center gap-2 text-slate-400 font-mono tabular-nums">
                       <span>
@@ -1787,18 +2234,72 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                       <span aria-hidden="true">·</span>
                       <span>{paperSize.toUpperCase()}</span>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setCompareOriginal((v) => !v)}
-                      className={`min-h-[34px] px-2.5 rounded-lg border text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors ${
-                        compareOriginal
-                          ? 'bg-amber-500 text-slate-950 border-amber-400'
-                          : 'bg-slate-900 border-slate-700 text-slate-200 hover:border-slate-500'
-                      }`}
-                    >
-                      <Eye className="w-3.5 h-3.5" />
-                      <span>{t.scanner.compareOriginal}</span>
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-0.5 bg-slate-900 border border-slate-800 rounded-lg p-0.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setReviewScale((s) => Math.max(1.0, Number((s - 0.35).toFixed(2))))
+                          }
+                          aria-label="Zoom out preview"
+                          className="w-7 h-7 rounded flex items-center justify-center text-slate-300 hover:text-white hover:bg-slate-800"
+                        >
+                          <ZoomOut className="w-3.5 h-3.5" />
+                        </button>
+                        <span className="font-mono tabular-nums text-[11px] px-1.5 text-slate-300 min-w-[40px] text-center">
+                          {Math.round(reviewScale * 100)}%
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setReviewScale((s) => Math.min(3.5, Number((s + 0.35).toFixed(2))))
+                          }
+                          aria-label="Zoom in preview"
+                          className="w-7 h-7 rounded flex items-center justify-center text-slate-300 hover:text-white hover:bg-slate-800"
+                        >
+                          <ZoomIn className="w-3.5 h-3.5" />
+                        </button>
+                        {reviewScale > 1.02 && (
+                          <button
+                            type="button"
+                            onClick={() => setReviewScale(1.0)}
+                            aria-label="Reset preview zoom"
+                            className="w-7 h-7 rounded flex items-center justify-center text-cyan-300 hover:bg-slate-800"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCompareOriginal((v) => {
+                            const next = !v;
+                            if (next && activePage && !activePage.warpedOriginalUrl) {
+                              const origUrl = renderRotatedPreviewUrl(
+                                activePage.previewCanvas,
+                                activePage.rotation
+                              );
+                              setPages((prev) =>
+                                prev.map((p) =>
+                                  p.id === activePage.id ? { ...p, warpedOriginalUrl: origUrl } : p
+                                )
+                              );
+                            }
+                            return next;
+                          });
+                        }}
+                        className={`min-h-[32px] px-2.5 rounded-lg border text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                          compareOriginal
+                            ? 'bg-amber-500 text-slate-950 border-amber-400'
+                            : 'bg-slate-900 border-slate-700 text-slate-200 hover:border-slate-500'
+                        }`}
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>{t.scanner.compareOriginal}</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -1819,6 +2320,24 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                     className="min-h-[42px] px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold flex items-center gap-1.5 shrink-0 whitespace-nowrap"
                   >
                     <Crop className="w-3.5 h-3.5" /> {t.scanner.adjustCrop}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSplitActiveSpread}
+                    className="min-h-[42px] px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+                  >
+                    <Columns2 className="w-3.5 h-3.5 text-[#06B6D4]" /> {t.scanner.splitSpread}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRetakeTargetIdx(activeIdx);
+                      setStep('capture');
+                      void startCamera();
+                    }}
+                    className="min-h-[42px] px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 text-amber-400" /> {t.scanner.retakePage}
                   </button>
                   <button
                     type="button"
@@ -1894,6 +2413,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                   <button
                     type="button"
                     onClick={() => {
+                      setRetakeTargetIdx(null);
                       setStep('capture');
                       void startCamera();
                     }}
@@ -1920,23 +2440,23 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               <div className="space-y-3">
                 {/* Filter & Quality Studio */}
                 <div className="w-full rounded-2xl bg-slate-900 border border-slate-800 p-4 space-y-3.5">
-                  <div className="grid grid-cols-5 gap-1.5">
-                    {(['docPro', 'magic', 'color', 'grayscale', 'bw'] as ScanFilter[]).map(
-                      (f) => (
-                        <button
-                          key={f}
-                          type="button"
-                          onClick={() => reprocessActivePage({ filter: f })}
-                          className={`min-h-[40px] px-1.5 rounded-xl text-[11px] font-semibold whitespace-nowrap truncate transition-colors ${
-                            activePage.filter === f
-                              ? 'bg-[#2563EB] text-white'
-                              : 'bg-slate-800 text-slate-300 hover:text-white'
-                          }`}
-                        >
-                          {t.scanner.filters[f]}
-                        </button>
-                      )
-                    )}
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      ['docPro', 'cleanNotes', 'magic', 'color', 'grayscale', 'bw'] as ScanFilter[]
+                    ).map((f) => (
+                      <button
+                        key={f}
+                        type="button"
+                        onClick={() => reprocessActivePage({ filter: f })}
+                        className={`min-h-[38px] px-1.5 rounded-xl text-[11px] font-semibold whitespace-nowrap truncate transition-colors ${
+                          activePage.filter === f
+                            ? 'bg-[#2563EB] text-white'
+                            : 'bg-slate-800 text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        {t.scanner.filters[f]}
+                      </button>
+                    ))}
                   </div>
 
                   {/* Resolution Switcher inside Review */}
@@ -1962,27 +2482,61 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                     </div>
                   </div>
 
-                  {/* Shadow Removal + Brightness + Contrast Sliders */}
+                  {/* Shadow Clean + Fine Deskew Straighten + Brightness/Contrast */}
                   <div className="space-y-2.5 text-xs">
-                    <label className="block space-y-1">
-                      <span className="flex items-center justify-between text-slate-300">
-                        <span className="flex items-center gap-1.5">
-                          <Sparkles className="w-3.5 h-3.5 text-[#06B6D4]" />
-                          {t.scanner.shadowClean}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <label className="block space-y-1">
+                        <span className="flex items-center justify-between text-slate-300">
+                          <span className="flex items-center gap-1.5">
+                            <Sparkles className="w-3.5 h-3.5 text-[#06B6D4]" />
+                            {t.scanner.shadowClean}
+                          </span>
+                          <span className="font-mono tabular-nums">{activePage.shadowClean}%</span>
                         </span>
-                        <span className="font-mono tabular-nums">{activePage.shadowClean}%</span>
-                      </span>
-                      <input
-                        type="range"
-                        min={0}
-                        max={100}
-                        value={activePage.shadowClean}
-                        onChange={(e) =>
-                          reprocessActivePage({ shadowClean: Number(e.target.value) })
-                        }
-                        className="w-full accent-[#06B6D4]"
-                      />
-                    </label>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          value={activePage.shadowClean}
+                          onChange={(e) =>
+                            reprocessActivePage({ shadowClean: Number(e.target.value) }, undefined, true)
+                          }
+                          className="w-full accent-[#06B6D4]"
+                        />
+                      </label>
+
+                      <label className="block space-y-1">
+                        <span className="flex items-center justify-between text-slate-300">
+                          <span>{t.scanner.straighten}</span>
+                          <span className="flex items-center gap-1 font-mono tabular-nums">
+                            {activePage.skewDeg > 0 ? `+${activePage.skewDeg}°` : `${activePage.skewDeg}°`}
+                            {activePage.skewDeg !== 0 && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  reprocessActivePage({ skewDeg: 0 });
+                                }}
+                                className="text-[10px] text-cyan-400 underline ml-1"
+                              >
+                                0°
+                              </button>
+                            )}
+                          </span>
+                        </span>
+                        <input
+                          type="range"
+                          min={-15}
+                          max={15}
+                          step={0.5}
+                          value={activePage.skewDeg}
+                          onChange={(e) =>
+                            reprocessActivePage({ skewDeg: Number(e.target.value) }, undefined, true)
+                          }
+                          className="w-full accent-[#2563EB]"
+                        />
+                      </label>
+                    </div>
 
                     <div className="grid grid-cols-2 gap-3">
                       <label className="space-y-1">
@@ -1999,7 +2553,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                           max={40}
                           value={activePage.brightness}
                           onChange={(e) =>
-                            reprocessActivePage({ brightness: Number(e.target.value) })
+                            reprocessActivePage({ brightness: Number(e.target.value) }, undefined, true)
                           }
                           className="w-full accent-[#2563EB]"
                         />
@@ -2015,7 +2569,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                           max={50}
                           value={activePage.contrast}
                           onChange={(e) =>
-                            reprocessActivePage({ contrast: Number(e.target.value) })
+                            reprocessActivePage({ contrast: Number(e.target.value) }, undefined, true)
                           }
                           className="w-full accent-[#2563EB]"
                         />
@@ -2023,31 +2577,37 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                     </div>
                   </div>
 
+                  {/* 3-Level Text Crispness + Apply Batch */}
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => reprocessActivePage({ sharpen: !activePage.sharpen })}
-                      className={`min-h-[38px] px-3 rounded-xl text-xs font-semibold whitespace-nowrap ${
-                        activePage.sharpen
-                          ? 'bg-[#06B6D4]/20 text-[#38BDF8] border border-[#06B6D4]/40'
-                          : 'bg-slate-800 text-slate-300'
-                      }`}
-                    >
-                      {t.scanner.sharpen}:{' '}
-                      {activePage.sharpen
-                        ? language === 'bn'
-                          ? 'চালু'
-                          : 'On'
-                        : language === 'bn'
-                        ? 'বন্ধ'
-                        : 'Off'}
-                    </button>
+                    <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-xl p-0.5">
+                      <span className="px-2 text-[11px] text-slate-400">{t.scanner.sharpen}:</span>
+                      {(
+                        [
+                          { id: 'off', label: t.scanner.crispOff },
+                          { id: 'normal', label: t.scanner.crispNormal },
+                          { id: 'ultra', label: t.scanner.crispUltra },
+                        ] as Array<{ id: SharpenLevel; label: string }>
+                      ).map((lvl) => (
+                        <button
+                          key={lvl.id}
+                          type="button"
+                          onClick={() => reprocessActivePage({ sharpenLevel: lvl.id })}
+                          className={`px-2 py-1 rounded-lg text-[10.5px] font-semibold whitespace-nowrap transition-colors ${
+                            activePage.sharpenLevel === lvl.id
+                              ? 'bg-[#06B6D4] text-slate-950'
+                              : 'text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          {lvl.label}
+                        </button>
+                      ))}
+                    </div>
 
                     {pages.length > 1 && (
                       <button
                         type="button"
                         onClick={applyEnhancementsToAll}
-                        className="min-h-[38px] px-3 rounded-xl bg-cyan-500/15 border border-cyan-500/35 text-cyan-300 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                        className="min-h-[36px] px-3 rounded-xl bg-cyan-500/15 border border-cyan-500/35 text-cyan-300 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
                       >
                         <Layers className="w-3.5 h-3.5" />
                         <span>{t.scanner.applyToAll}</span>
@@ -2174,6 +2734,67 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                     </div>
                   )}
 
+                  {/* PDF Quality / Compression Tier */}
+                  <div className="space-y-1.5">
+                    <span className="text-slate-400 font-medium block">
+                      {t.scanner.compressionLabel}
+                    </span>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          { id: 'max', label: t.scanner.compMax },
+                          { id: 'balanced', label: t.scanner.compBalanced },
+                          { id: 'compact', label: t.scanner.compCompact },
+                        ] as Array<{ id: ScanPdfCompression; label: string }>
+                      ).map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => setPdfCompression(c.id)}
+                          className={`min-h-[34px] px-2 rounded-lg text-[11px] font-semibold whitespace-nowrap truncate ${
+                            pdfCompression === c.id
+                              ? 'bg-[#2563EB] text-white'
+                              : 'bg-slate-800 text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          {c.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Optional Diagonal Watermark Stamp */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400 font-medium">{t.scanner.watermarkLabel}</span>
+                      <div className="flex items-center gap-1">
+                        {['CONFIDENTIAL', 'COPY', 'VERIFIED'].map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() =>
+                              setWatermarkText((cur) => (cur === preset ? '' : preset))
+                            }
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                              watermarkText === preset
+                                ? 'bg-[#06B6D4] text-slate-950'
+                                : 'bg-slate-800 text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {preset}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <input
+                      type="text"
+                      value={watermarkText}
+                      onChange={(e) => setWatermarkText(e.target.value)}
+                      placeholder={t.scanner.watermarkPlaceholder}
+                      className="w-full min-h-[36px] px-3 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs focus:outline-none focus:border-[#2563EB]"
+                    />
+                  </div>
+
                   {/* Footer Page Numbers + OCR Language */}
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                     {paperSize !== 'fit' && (
@@ -2279,6 +2900,20 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                         <Download className="w-4 h-4 text-amber-400 shrink-0" />
                         <span className="truncate">{t.scanner.downloadImage}</span>
                       </button>
+
+                      {pages.length > 1 && (
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => void handleDownloadAllHdImages()}
+                          className="col-span-2 min-h-[40px] px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-60"
+                        >
+                          <Images className="w-4 h-4 text-amber-300 shrink-0" />
+                          <span>
+                            {t.scanner.downloadAllImages} ({pages.length})
+                          </span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>

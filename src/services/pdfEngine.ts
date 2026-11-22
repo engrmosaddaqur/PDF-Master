@@ -1840,7 +1840,7 @@ export async function applyPdfEditsToBytes(
     const pageReps = edits.replacements.filter((r) => r.pageNumber === pageNum);
     const items: UnifiedRenderItem[] = [];
     edits.addedTexts.forEach((tb, i) => {
-      if (tb.pageNumber === pageNum) {
+      if (tb.pageNumber === pageNum && tb.visible !== false) {
         items.push({
           kind: 'textBox',
           z: tb.zIndex ?? 1000 + i,
@@ -1851,7 +1851,7 @@ export async function applyPdfEditsToBytes(
       }
     });
     edits.addedImages.forEach((im, i) => {
-      if (im.pageNumber === pageNum) {
+      if (im.pageNumber === pageNum && im.visible !== false) {
         items.push({
           kind: 'image',
           z: im.zIndex ?? 2000 + i,
@@ -1862,7 +1862,7 @@ export async function applyPdfEditsToBytes(
       }
     });
     edits.annotations.forEach((an, i) => {
-      if (an.pageNumber === pageNum) {
+      if (an.pageNumber === pageNum && an.visible !== false) {
         items.push({
           kind: 'annotation',
           z: an.zIndex ?? 3000 + i,
