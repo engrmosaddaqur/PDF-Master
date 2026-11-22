@@ -42,6 +42,7 @@ import {
   MessageSquare,
   MousePointer,
   MousePointer2,
+  Move,
   PaintBucket,
   Pen,
   Pencil,
@@ -87,6 +88,7 @@ import {
   extractPageTextRuns,
   getFontCssStack,
   inferOfficialFontFromPdfName,
+  isCorruptedOrLegacyBengaliRun,
   renderPageThumbnail,
   renderPageToCanvas,
 } from '../services/pdfEngine';
@@ -638,11 +640,13 @@ interface EditTextRunsLayerProps {
   replacedRunIds: Set<string>;
   scale: number;
   disabled?: boolean;
+  moveMode?: boolean;
   onSelectRun: (run: ExtractedTextRun) => void;
+  onPointerDownRun?: (e: React.PointerEvent<HTMLButtonElement>, run: ExtractedTextRun) => void;
 }
 
 const EditTextRunsLayer = React.memo<EditTextRunsLayerProps>(
-  ({ runs, replacedRunIds, scale, disabled, onSelectRun }) => {
+  ({ runs, replacedRunIds, scale, disabled, moveMode, onSelectRun, onPointerDownRun }) => {
     const untouched = useMemo(
       () => runs.filter((r) => !replacedRunIds.has(r.id)),
       [runs, replacedRunIds]
@@ -672,14 +676,20 @@ const EditTextRunsLayer = React.memo<EditTextRunsLayerProps>(
             key={run.id}
             type="button"
             data-run-id={run.id}
+            onPointerDown={(e) => onPointerDownRun?.(e, run)}
             style={{
               left: run.x * scale,
               top: run.y * scale,
               minWidth: Math.max(14, run.width * scale),
               minHeight: Math.max(12, run.height * scale),
+              touchAction: moveMode ? 'none' : 'pan-x pan-y',
               pointerEvents: disabled ? 'none' : 'auto',
             }}
-            className="absolute text-left rounded bg-[#2563EB]/[0.03] active:bg-[#2563EB]/20 border border-dashed border-[#2563EB]/35"
+            className={`absolute text-left rounded border border-dashed transition-colors ${
+              moveMode
+                ? 'cursor-move bg-[#2563EB]/[0.08] border-[#2563EB]/65 active:bg-[#2563EB]/25'
+                : 'bg-[#2563EB]/[0.03] active:bg-[#2563EB]/20 border-[#2563EB]/35'
+            }`}
           />
         ))}
       </div>
@@ -702,9 +712,11 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
   });
   const [pageSize, setPageSize] = useState({ width: 595, height: 842 });
   const [textRuns, setTextRuns] = useState<ExtractedTextRun[]>([]);
+  const [runsLoadedPage, setRunsLoadedPage] = useState<number | null>(null);
   const [ocrScannedPages, setOcrScannedPages] = useState<Record<number, ExtractedTextRun[]>>({});
   const [ocrScanning, setOcrScanning] = useState(false);
   const [editBoxDrawMode, setEditBoxDrawMode] = useState(false);
+  const [moveTextMode, setMoveTextMode] = useState(false);
   const [activeTool, setActiveTool] = useState<EditorTool>('editText');
   const [activeColor, setActiveColor] = useState('#2563EB');
 
@@ -916,6 +928,29 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
   const [draggingStickyTip, setDraggingStickyTip] = useState<{
     id: string;
   } | null>(null);
+  const [selectedRepId, setSelectedRepId] = useState<string | null>(null);
+  const [draggingReplacement, setDraggingReplacement] = useState<{
+    repId: string;
+    startClientX: number;
+    startClientY: number;
+    origX: number;
+    origY: number;
+    wasSelectedBeforeDown: boolean;
+    runForTap: ExtractedTextRun;
+  } | null>(null);
+  const pendingRunDragRef = useRef<{
+    run: ExtractedTextRun;
+    startClientX: number;
+    startClientY: number;
+    capturedByOverlay: boolean;
+  } | null>(null);
+  const autoOcrAttemptedRef = useRef<{ docId: string; pages: Set<number> }>({
+    docId: doc.id,
+    pages: new Set(),
+  });
+  if (autoOcrAttemptedRef.current.docId !== doc.id) {
+    autoOcrAttemptedRef.current = { docId: doc.id, pages: new Set() };
+  }
 
   const pointerMovedRef = useRef(false);
   const lastGestureEndTsRef = useRef(0);
@@ -952,6 +987,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
 
   useEffect(() => {
     setSelectedElements([]);
+    setSelectedRepId(null);
     setShowImageAdjustModal(false);
     setSnapGuides(null);
     setEraserCursor(null);
@@ -960,6 +996,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     setLiveFreehand([]);
     setMarqueeBox(null);
     marqueeBoxRef.current = null;
+    pendingRunDragRef.current = null;
     setPageJumpInput(String(pageNumber));
   }, [pageNumber]);
 
@@ -1001,12 +1038,18 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
   const handleUndo = useCallback(() => {
     undoHistory((prevSnap) => {
       setSelectedElements((cur) => cur.filter((s) => doesSnapContainElement(prevSnap, s)));
+      setSelectedRepId((cur) =>
+        cur && prevSnap.replacements.some((r) => r.id === cur) ? cur : null
+      );
     });
   }, [undoHistory]);
 
   const handleRedo = useCallback(() => {
     redoHistory((nextSnap) => {
       setSelectedElements((cur) => cur.filter((s) => doesSnapContainElement(nextSnap, s)));
+      setSelectedRepId((cur) =>
+        cur && nextSnap.replacements.some((r) => r.id === cur) ? cur : null
+      );
     });
   }, [redoHistory]);
 
@@ -1271,11 +1314,20 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
 
   useEffect(() => {
     let active = true;
+    setRunsLoadedPage(null);
     extractPageTextRuns(basePdfRef.current.bytes, pageNumber)
       .then(({ runs }) => {
-        if (active) setTextRuns(runs);
+        if (active) {
+          setTextRuns(runs);
+          setRunsLoadedPage(pageNumber);
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active) {
+          setTextRuns([]);
+          setRunsLoadedPage(pageNumber);
+        }
+      });
     return () => {
       active = false;
     };
@@ -1424,6 +1476,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     if (showPageJump) setShowPageJump(false);
     if (performance.now() - lastGestureEndTsRef.current < 260) return;
     if (e.target !== overlayRef.current) return;
+    setSelectedRepId(null);
     if (!multiSelectMode && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
       setSelectedElements([]);
     }
@@ -1798,6 +1851,128 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       return;
     }
 
+    if (pendingRunDragRef.current) {
+      const pending = pendingRunDragRef.current;
+      const rawDx = e.clientX - pending.startClientX;
+      const rawDy = e.clientY - pending.startClientY;
+      if (Math.hypot(rawDx, rawDy) > 5) {
+        const run = pending.run;
+        pendingRunDragRef.current = null;
+        pointerMovedRef.current = true;
+        const newRepId = nextElementId('rep');
+        const bgHex = sampleCanvasBgHex(run);
+        const inferredFont = inferOfficialFontFromPdfName(run.fontName, run.str);
+        const dxPt = rawDx / scale;
+        const dyPt = rawDy / scale;
+        const nextX = Math.round(Math.max(0, Math.min(pageSize.width - 16, run.x + dxPt)));
+        const nextY = Math.round(Math.max(0, Math.min(pageSize.height - 12, run.y + dyPt)));
+
+        beginTransaction('Move PDF text');
+        updateStateLive((prev) => {
+          const existing = prev.replacements.find((r) => r.runId === run.id);
+          if (existing) {
+            return {
+              ...prev,
+              replacements: prev.replacements.map((r) =>
+                r.id === existing.id ? { ...r, x: nextX, y: nextY } : r
+              ),
+            };
+          }
+          return {
+            ...prev,
+            replacements: [
+              ...prev.replacements,
+              {
+                id: newRepId,
+                runId: run.id,
+                pageNumber,
+                originalText: run.str,
+                newText: run.str,
+                deleted: false,
+                maskX: run.x,
+                maskY: run.y,
+                maskWidth: run.width,
+                maskHeight: run.height,
+                x: nextX,
+                y: nextY,
+                width: run.width,
+                height: run.height,
+                fontSize: Math.round(run.fontSize),
+                fontFamily: inferredFont,
+                color: '#1E293B',
+                backgroundColor: bgHex,
+                bold: false,
+                italic: false,
+                underline: false,
+                align: 'left',
+                letterSpacing: 0,
+              },
+            ],
+          };
+        });
+        setSelectedRepId(newRepId);
+        setDraggingReplacement({
+          repId: newRepId,
+          startClientX: pending.startClientX,
+          startClientY: pending.startClientY,
+          origX: run.x,
+          origY: run.y,
+          wasSelectedBeforeDown: true,
+          runForTap: run,
+        });
+      }
+      return;
+    }
+
+    if (draggingReplacement) {
+      const rawDx = e.clientX - draggingReplacement.startClientX;
+      const rawDy = e.clientY - draggingReplacement.startClientY;
+      if (Math.hypot(rawDx, rawDy) > 4) {
+        pointerMovedRef.current = true;
+      }
+      const dx = rawDx / scale;
+      const dy = rawDy / scale;
+      let nx = Math.max(0, Math.min(pageSize.width - 16, draggingReplacement.origX + dx));
+      let ny = Math.max(0, Math.min(pageSize.height - 12, draggingReplacement.origY + dy));
+
+      const repItem = stateRef.current.replacements.find((r) => r.id === draggingReplacement.repId);
+      const itemW = repItem?.width || draggingReplacement.runForTap.width || 40;
+      const itemH = repItem?.height || draggingReplacement.runForTap.height || 16;
+      let gx: number | undefined;
+      let gy: number | undefined;
+      if (pointerMovedRef.current) {
+        const cx = nx + itemW / 2;
+        const pageCx = pageSize.width / 2;
+        if (Math.abs(cx - pageCx) <= 4.5) {
+          nx = pageCx - itemW / 2;
+          gx = pageCx;
+        } else if (Math.abs(nx - 24) <= 4) {
+          nx = 24;
+          gx = 24;
+        } else if (Math.abs(nx + itemW - (pageSize.width - 24)) <= 4) {
+          nx = pageSize.width - 24 - itemW;
+          gx = pageSize.width - 24;
+        }
+        const cy = ny + itemH / 2;
+        const pageCy = pageSize.height / 2;
+        if (Math.abs(cy - pageCy) <= 4.5) {
+          ny = pageCy - itemH / 2;
+          gy = pageCy;
+        }
+      }
+      setSnapGuides(gx !== undefined || gy !== undefined ? { x: gx, y: gy } : null);
+
+      const finalX = Math.round(nx);
+      const finalY = Math.round(ny);
+      updateStateLive((prev) => ({
+        ...prev,
+        replacements: prev.replacements.map((r) =>
+          r.id === draggingReplacement.repId ? { ...r, x: finalX, y: finalY } : r
+        ),
+      }));
+      return;
+    }
+
     if (draggingItem) {
       const rawDx = e.clientX - draggingItem.startClientX;
       const rawDy = e.clientY - draggingItem.startClientY;
@@ -2020,6 +2195,8 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     setResizingTextBox(null);
     setResizingImage(null);
     setResizingAnnotation(null);
+    setDraggingReplacement(null);
+    pendingRunDragRef.current = null;
     setDraggingItem(null);
     setSnapGuides(null);
     erasingActiveRef.current = false;
@@ -2037,6 +2214,36 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
 
   const handleOverlayPointerUp = (e?: React.PointerEvent<HTMLDivElement>) => {
     setSnapGuides(null);
+    if (pendingRunDragRef.current) {
+      const pending = pendingRunDragRef.current;
+      pendingRunDragRef.current = null;
+      if (pending.capturedByOverlay) {
+        lastGestureEndTsRef.current = performance.now();
+        handleOpenTextRunEditor(pending.run);
+        return;
+      }
+    }
+    if (draggingReplacement) {
+      lastGestureEndTsRef.current = performance.now();
+      const wasTap = !pointerMovedRef.current;
+      const dr = draggingReplacement;
+      if (!wasTap) {
+        commitTransaction('Move edited text');
+      } else {
+        cancelTransaction();
+      }
+      setDraggingReplacement(null);
+      if (wasTap) {
+        if (activeTool === 'editText' && !moveTextMode) {
+          handleOpenTextRunEditor(dr.runForTap);
+        } else if (dr.wasSelectedBeforeDown) {
+          handleOpenTextRunEditor(dr.runForTap);
+        } else {
+          setSelectedRepId(dr.repId);
+        }
+      }
+      return;
+    }
     if (draggingStickyTip) {
       lastGestureEndTsRef.current = performance.now();
       if (pointerMovedRef.current) commitTransaction('Move sticky note arrow');
@@ -2337,11 +2544,13 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
 
   const handleOpenTextRunEditor = (run: ExtractedTextRun) => {
     const existing = stateRef.current.replacements.find((r) => r.runId === run.id);
+    const originX = existing?.maskX ?? run.x;
+    const originY = existing?.maskY ?? run.y;
     setEditingRun(run);
     setRunDraft({
       text: existing ? existing.newText : run.str,
       fontSize: existing ? existing.fontSize : Math.round(run.fontSize),
-      fontFamily: existing?.fontFamily || inferOfficialFontFromPdfName(run.fontName),
+      fontFamily: existing?.fontFamily || inferOfficialFontFromPdfName(run.fontName, run.str),
       color: existing?.color || '#1E293B',
       backgroundColor: existing?.backgroundColor || sampleCanvasBgHex(run),
       bold: existing?.bold || false,
@@ -2349,66 +2558,130 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       underline: existing?.underline || false,
       align: existing?.align || 'left',
       letterSpacing: existing?.letterSpacing || 0,
-      dx: existing ? Math.round(existing.x - run.x) : 0,
-      dy: existing ? Math.round(existing.y - run.y) : 0,
+      dx: existing ? Math.round(existing.x - originX) : 0,
+      dy: existing ? Math.round(existing.y - originY) : 0,
     });
   };
 
   const openRunEditorRef = useRef(handleOpenTextRunEditor);
   openRunEditorRef.current = handleOpenTextRunEditor;
   const handleSelectRunStable = useCallback((run: ExtractedTextRun) => {
+    if (performance.now() - lastGestureEndTsRef.current < 160) return;
     openRunEditorRef.current(run);
   }, []);
 
-  const handleScanMissingTextOcr = async () => {
-    if (ocrScanning) return;
-    setOcrScanning(true);
-    setStatusMessage(
-      language === 'bn' ? 'অদৃশ্য/ইমেজ টেক্সট স্ক্যান হচ্ছে...' : 'Scanning missing text...'
-    );
-    try {
-      const offscreen = document.createElement('canvas');
-      const res = await renderPageToCanvas(basePdfRef.current.bytes, pageNumber, offscreen, 2.0);
-      const existingAll = [...textRuns, ...(ocrScannedPages[pageNumber] || [])];
-      const found = await detectOcrLineRuns(
-        offscreen,
-        pageNumber,
-        res.unscaledWidth,
-        res.unscaledHeight,
-        existingAll,
-        'eng+ben'
-      );
-      if (found.length > 0) {
-        setOcrScannedPages((prev) => ({
-          ...prev,
-          [pageNumber]: [...(prev[pageNumber] || []), ...found],
-        }));
-        flashStatus(
-          language === 'bn'
-            ? `আরও ${found.length}টি টেক্সট লাইন পাওয়া গেছে`
-            : `Found ${found.length} more editable lines`,
-          3200
-        );
-      } else {
-        flashStatus(
-          language === 'bn'
-            ? 'সব টেক্সট চিহ্নিত আছে — প্রয়োজনে "বক্স এঁকে এডিট" ব্যবহার করুন'
-            : 'All text detected — use Box Select for any custom area',
-          3200
-        );
+  const handleRunPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLButtonElement>, run: ExtractedTextRun) => {
+      if (activeTool !== 'editText' || editBoxDrawMode || eyedropperActive) return;
+      if (!moveTextMode && e.pointerType === 'touch') return;
+      if (!e.isPrimary) return;
+      const captured = Boolean(moveTextMode);
+      if (captured) {
+        e.stopPropagation();
+        tryCapturePointer(overlayRef.current, e.pointerId);
       }
-    } catch {
-      flashStatus(language === 'bn' ? 'টেক্সট স্ক্যান ব্যর্থ হয়েছে' : 'OCR scan failed', 2600);
-    } finally {
-      setOcrScanning(false);
-    }
+      pointerMovedRef.current = false;
+      pendingRunDragRef.current = {
+        run,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        capturedByOverlay: captured,
+      };
+    },
+    [activeTool, editBoxDrawMode, eyedropperActive, moveTextMode]
+  );
+
+  const runMissingTextOcr = useCallback(
+    async (silentIfEmpty = false) => {
+      if (ocrScanning) return;
+      const targetPage = pageNumber;
+      setOcrScanning(true);
+      setStatusMessage(
+        silentIfEmpty
+          ? t.editor.detectingText
+          : language === 'bn'
+          ? 'অদৃশ্য/বাংলা টেক্সট স্ক্যান হচ্ছে...'
+          : 'Scanning missing text...'
+      );
+      try {
+        const offscreen = document.createElement('canvas');
+        const res = await renderPageToCanvas(basePdfRef.current.bytes, targetPage, offscreen, 2.5);
+        const usableExisting = [
+          ...textRuns.filter((r) => !isCorruptedOrLegacyBengaliRun(r.str, r.fontName)),
+          ...(ocrScannedPages[targetPage] || []),
+        ];
+        const found = await detectOcrLineRuns(
+          offscreen,
+          targetPage,
+          res.unscaledWidth,
+          res.unscaledHeight,
+          usableExisting,
+          'eng+ben'
+        );
+        if (!isMountedRef.current) return;
+        if (found.length > 0) {
+          setOcrScannedPages((prev) => ({
+            ...prev,
+            [targetPage]: [...(prev[targetPage] || []), ...found],
+          }));
+          flashStatus(
+            language === 'bn'
+              ? `${found.length}টি এডিটযোগ্য টেক্সট লাইন পাওয়া গেছে`
+              : `Found ${found.length} editable text lines`,
+            2800
+          );
+        } else if (!silentIfEmpty) {
+          flashStatus(
+            language === 'bn'
+              ? 'সব টেক্সট চিহ্নিত আছে — প্রয়োজনে "বক্স এঁকে এডিট" ব্যবহার করুন'
+              : 'All text detected — use Box Select for any custom area',
+            3200
+          );
+        } else {
+          setStatusMessage(null);
+        }
+      } catch {
+        if (!silentIfEmpty) {
+          flashStatus(language === 'bn' ? 'টেক্সট স্ক্যান ব্যর্থ হয়েছে' : 'OCR scan failed', 2600);
+        } else {
+          setStatusMessage(null);
+        }
+      } finally {
+        if (isMountedRef.current) setOcrScanning(false);
+      }
+    },
+    [flashStatus, language, ocrScannedPages, ocrScanning, pageNumber, t.editor.detectingText, textRuns]
+  );
+
+  const handleScanMissingTextOcr = () => {
+    void runMissingTextOcr(false);
   };
+
+  useEffect(() => {
+    if (activeTool !== 'editText') return;
+    if (runsLoadedPage !== pageNumber) return;
+    if (ocrScanning) return;
+    if (autoOcrAttemptedRef.current.pages.has(pageNumber)) return;
+    const usableNative = textRuns.filter((r) => !isCorruptedOrLegacyBengaliRun(r.str, r.fontName));
+    const hasCorruptedNative = usableNative.length < textRuns.length;
+    if (usableNative.length > 0 && !hasCorruptedNative) return;
+    autoOcrAttemptedRef.current.pages.add(pageNumber);
+    void runMissingTextOcr(true);
+  }, [activeTool, ocrScanning, pageNumber, runMissingTextOcr, runsLoadedPage, textRuns]);
 
   const handleApplyRunReplacement = (deleted: boolean) => {
     if (!editingRun) return;
-    const baseRun = textRuns.find((r) => r.id === editingRun.id) || (ocrScannedPages[pageNumber] || []).find((r) => r.id === editingRun.id) || editingRun;
+    const baseRun =
+      textRuns.find((r) => r.id === editingRun.id) ||
+      (ocrScannedPages[pageNumber] || []).find((r) => r.id === editingRun.id) ||
+      editingRun;
     const nextRepId = nextElementId('rep');
     commitState((prev) => {
+      const existing = prev.replacements.find((r) => r.runId === editingRun.id);
+      const maskX = existing?.maskX ?? baseRun.x;
+      const maskY = existing?.maskY ?? baseRun.y;
+      const maskWidth = existing?.maskWidth ?? baseRun.width;
+      const maskHeight = existing?.maskHeight ?? baseRun.height;
       const filtered = prev.replacements.filter((r) => r.runId !== editingRun.id);
       return {
         ...prev,
@@ -2421,8 +2694,12 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
             originalText: baseRun.str,
             newText: runDraft.text,
             deleted,
-            x: Math.max(0, baseRun.x + runDraft.dx),
-            y: Math.max(0, baseRun.y + runDraft.dy),
+            maskX,
+            maskY,
+            maskWidth,
+            maskHeight,
+            x: Math.max(0, maskX + runDraft.dx),
+            y: Math.max(0, maskY + runDraft.dy),
             width: editingRun.width,
             height: editingRun.height,
             fontSize: runDraft.fontSize,
@@ -2438,6 +2715,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         ],
       };
     });
+    setSelectedRepId(deleted ? null : nextRepId);
     setEditingRun(null);
   };
 
@@ -2447,6 +2725,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       ...prev,
       replacements: prev.replacements.filter((r) => r.runId !== editingRun.id),
     }));
+    setSelectedRepId(null);
     setEditingRun(null);
   };
 
@@ -2635,10 +2914,14 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     () => new Set(pageReplacements.map((r) => r.runId)),
     [pageReplacements]
   );
-  const displayedTextRuns = useMemo(
-    () => [...textRuns, ...(ocrScannedPages[pageNumber] || [])],
-    [textRuns, ocrScannedPages, pageNumber]
-  );
+  const displayedTextRuns = useMemo(() => {
+    const ocrRuns = ocrScannedPages[pageNumber] || [];
+    const usableNative =
+      ocrRuns.length > 0
+        ? textRuns.filter((r) => !isCorruptedOrLegacyBengaliRun(r.str, r.fontName))
+        : textRuns;
+    return [...usableNative, ...ocrRuns];
+  }, [textRuns, ocrScannedPages, pageNumber]);
   const pageAddedTexts = state.addedTexts.filter((tb) => tb.pageNumber === pageNumber);
   const pageAddedImages = state.addedImages.filter((im) => im.pageNumber === pageNumber);
   const pageAnnotations = state.annotations.filter((an) => an.pageNumber === pageNumber);
@@ -2759,6 +3042,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     if (!clickedItem || clickedItem.visible === false || clickedItem.locked) return;
 
     e.stopPropagation();
+    setSelectedRepId(null);
     pointerMovedRef.current = false;
     beginTransaction('Move element');
     const toggleRequested = e.shiftKey || e.ctrlKey || e.metaKey || multiSelectMode;
@@ -3895,65 +4179,167 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                 }}
                 className="absolute inset-0 z-[10]"
               >
-                {/* Always render committed native text replacements across all tools */}
+                {/* Always render committed native text replacements across all tools (masks + movable text) */}
                 {pageReplacements.map((rep) => {
                   const runMatch = displayedTextRuns.find((r) => r.id === rep.runId);
+                  const maskX = rep.maskX ?? rep.x;
+                  const maskY = rep.maskY ?? rep.y;
+                  const maskW = rep.maskWidth ?? rep.width;
+                  const maskH = rep.maskHeight ?? rep.height;
+                  const hasMoved = Math.hypot(rep.x - maskX, rep.y - maskY) >= 2;
+                  const runForTap: ExtractedTextRun = runMatch || {
+                    id: rep.runId,
+                    pageNumber: rep.pageNumber,
+                    str: rep.originalText,
+                    x: maskX,
+                    y: maskY,
+                    width: maskW,
+                    height: maskH,
+                    fontSize: rep.fontSize,
+                    fontName: rep.fontFamily === 'bengali' ? 'Noto Sans Bengali' : 'Arial',
+                  };
+                  const isRepSelected = selectedRepId === rep.id;
+                  const canInteract = !lockExistingElements && !isPlacementTool && !eyedropperActive;
+
                   return (
-                    <button
-                      key={rep.id}
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (runMatch) {
-                          handleOpenTextRunEditor(runMatch);
-                        } else {
-                          handleOpenTextRunEditor({
-                            id: rep.runId,
-                            pageNumber: rep.pageNumber,
-                            str: rep.originalText,
-                            x: rep.x,
-                            y: rep.y,
-                            width: rep.width,
-                            height: rep.height,
-                            fontSize: rep.fontSize,
-                            fontName: 'Arial',
-                          });
-                        }
-                      }}
-                      title="Tap to modify replaced text"
-                      style={{
-                        left: rep.x * scale,
-                        top: rep.y * scale,
-                        minWidth: Math.max(16, rep.width * scale),
-                        minHeight: Math.max(14, rep.height * scale),
-                        backgroundColor: rep.backgroundColor || '#FFFFFF',
-                        pointerEvents: lockExistingElements || isPlacementTool || eyedropperActive ? 'none' : 'auto',
-                      }}
-                      className={`absolute text-left rounded z-10 ${
-                        activeTool === 'editText'
-                          ? 'border border-[#2563EB]/80'
-                          : rep.deleted
-                          ? 'border-0'
-                          : 'border border-transparent hover:border-[#2563EB]/60'
-                      }`}
-                    >
-                      {!rep.deleted && (
-                        <span
-                          style={{
-                            fontSize: rep.fontSize * scale,
-                            fontFamily: getFontCssStack(rep.fontFamily),
-                            color: rep.color,
-                            fontWeight: rep.bold ? 700 : 400,
-                            fontStyle: rep.italic ? 'italic' : 'normal',
-                            textDecoration: rep.underline ? 'underline' : 'none',
-                            letterSpacing: `${(rep.letterSpacing || 0) * scale}px`,
+                    <React.Fragment key={rep.id}>
+                      {(hasMoved || rep.deleted) && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (activeTool === 'editText') handleOpenTextRunEditor(runForTap);
                           }}
-                          className="block leading-tight whitespace-pre-wrap px-0.5"
-                        >
-                          {rep.newText}
-                        </span>
+                          title={
+                            rep.deleted
+                              ? language === 'bn'
+                                ? 'মুছে ফেলা অংশ — পুনরুদ্ধার বা পরিবর্তন করতে ট্যাপ করুন'
+                                : 'Deleted text mask — tap to restore or edit'
+                              : language === 'bn'
+                              ? 'মূল লেখার অবস্থান (সরিয়ে নেওয়া হয়েছে)'
+                              : 'Original text mask'
+                          }
+                          style={{
+                            left: maskX * scale,
+                            top: maskY * scale,
+                            width: Math.max(16, maskW * scale),
+                            height: Math.max(14, maskH * scale),
+                            backgroundColor: rep.backgroundColor || '#FFFFFF',
+                            pointerEvents:
+                              canInteract && activeTool === 'editText' ? 'auto' : 'none',
+                          }}
+                          className={`absolute rounded z-[9] ${
+                            activeTool === 'editText'
+                              ? 'border border-dashed border-slate-400/70'
+                              : 'border-0'
+                          }`}
+                        />
                       )}
-                    </button>
+
+                      {!rep.deleted && (
+                        <div
+                          onPointerDown={(e) => {
+                            if (!canInteract) return;
+                            if (!e.isPrimary) return;
+                            e.stopPropagation();
+                            pointerMovedRef.current = false;
+                            beginTransaction('Move edited text');
+                            tryCapturePointer(overlayRef.current, e.pointerId);
+                            const wasSel = selectedRepId === rep.id;
+                            setSelectedElements([]);
+                            setSelectedRepId(rep.id);
+                            setDraggingReplacement({
+                              repId: rep.id,
+                              startClientX: e.clientX,
+                              startClientY: e.clientY,
+                              origX: rep.x,
+                              origY: rep.y,
+                              wasSelectedBeforeDown: wasSel,
+                              runForTap,
+                            });
+                          }}
+                          title={
+                            language === 'bn'
+                              ? 'সরাতে টেনে নিন · পরিবর্তন করতে ট্যাপ করুন'
+                              : 'Drag to move · Tap to edit text'
+                          }
+                          style={{
+                            left: rep.x * scale,
+                            top: rep.y * scale,
+                            minWidth: Math.max(16, rep.width * scale),
+                            minHeight: Math.max(14, rep.height * scale),
+                            backgroundColor: hasMoved
+                              ? 'transparent'
+                              : rep.backgroundColor || '#FFFFFF',
+                            touchAction: 'none',
+                            pointerEvents: canInteract ? 'auto' : 'none',
+                            zIndex: isRepSelected ? 32 : 12,
+                          }}
+                          className={`absolute text-left rounded cursor-move select-none ${
+                            isRepSelected
+                              ? 'ring-2 ring-[#2563EB] bg-[#2563EB]/[0.04]'
+                              : activeTool === 'editText'
+                              ? 'border border-[#2563EB]/85'
+                              : 'border border-transparent hover:border-[#2563EB]/60'
+                          }`}
+                        >
+                          <span
+                            style={{
+                              fontSize: rep.fontSize * scale,
+                              fontFamily: getFontCssStack(rep.fontFamily),
+                              color: rep.color,
+                              fontWeight: rep.bold ? 700 : 400,
+                              fontStyle: rep.italic ? 'italic' : 'normal',
+                              textDecoration: rep.underline ? 'underline' : 'none',
+                              letterSpacing: `${(rep.letterSpacing || 0) * scale}px`,
+                              textAlign: rep.align,
+                            }}
+                            className="block leading-[1.38] whitespace-pre-wrap px-0.5"
+                          >
+                            {rep.newText}
+                          </span>
+
+                          {isRepSelected && (
+                            <div
+                              onPointerDown={(e) => e.stopPropagation()}
+                              className="absolute -top-7 left-0 flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-[#142B4A] text-white text-[10px] font-semibold shadow-md whitespace-nowrap z-40"
+                            >
+                              <Move className="w-3 h-3 text-cyan-300" />
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleOpenTextRunEditor(runForTap);
+                                }}
+                                className="px-1 py-0.5 rounded hover:bg-white/15 flex items-center gap-0.5"
+                                title={language === 'bn' ? 'টেক্সট পরিবর্তন' : 'Edit text'}
+                              >
+                                <Pencil className="w-2.5 h-2.5" />
+                                <span>{language === 'bn' ? 'এডিট' : 'Edit'}</span>
+                              </button>
+                              {hasMoved && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    commitState((prev) => ({
+                                      ...prev,
+                                      replacements: prev.replacements.map((r) =>
+                                        r.id === rep.id ? { ...r, x: maskX, y: maskY } : r
+                                      ),
+                                    }), 'Reset text position');
+                                  }}
+                                  className="px-1 py-0.5 rounded hover:bg-white/15 text-amber-300"
+                                  title={language === 'bn' ? 'পূর্বের স্থানে নিন' : 'Reset position'}
+                                >
+                                  <RotateCcw className="w-2.5 h-2.5" />
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </React.Fragment>
                   );
                 })}
 
@@ -3964,7 +4350,9 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                     replacedRunIds={replacedRunIds}
                     scale={scale}
                     disabled={editBoxDrawMode}
+                    moveMode={moveTextMode}
                     onSelectRun={handleSelectRunStable}
+                    onPointerDownRun={handleRunPointerDown}
                   />
                 )}
 
@@ -6158,13 +6546,38 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
               </div>
             ) : activeTool === 'editText' ? (
               <div className="flex items-center justify-between gap-2 w-full">
-                <span className="text-[11px] font-mono-nums font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                <span className="text-[11px] font-mono-nums font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap flex items-center gap-1">
+                  {ocrScanning && <Loader2 className="w-3 h-3 animate-spin text-cyan-600" />}
                   {displayedTextRuns.length} {language === 'bn' ? 'লাইন' : 'lines'}
                 </span>
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    onClick={() => setEditBoxDrawMode((v) => !v)}
+                    onClick={() => {
+                      setMoveTextMode((v) => {
+                        const next = !v;
+                        if (next) setEditBoxDrawMode(false);
+                        return next;
+                      });
+                    }}
+                    className={`px-2.5 py-1 rounded-lg font-semibold whitespace-nowrap border flex items-center gap-1 ${
+                      moveTextMode
+                        ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    <Move className="w-3 h-3" />
+                    {t.editor.moveTextMode}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditBoxDrawMode((v) => {
+                        const next = !v;
+                        if (next) setMoveTextMode(false);
+                        return next;
+                      });
+                    }}
                     className={`px-2.5 py-1 rounded-lg font-semibold whitespace-nowrap border flex items-center gap-1 ${
                       editBoxDrawMode
                         ? 'bg-[#2563EB] text-white border-[#2563EB]'
@@ -6189,7 +6602,11 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setActiveTool('select')}
+                    onClick={() => {
+                      setMoveTextMode(false);
+                      setEditBoxDrawMode(false);
+                      setActiveTool('select');
+                    }}
                     className="px-2.5 py-1 rounded-lg bg-[#142B4A] text-white font-semibold whitespace-nowrap"
                   >
                     {t.editor.doneSelect}
@@ -6896,11 +7313,12 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
             <textarea
               ref={runTextareaRef}
               rows={2}
+              lang={/[\u0980-\u09FF]/.test(runDraft.text) ? 'bn' : undefined}
               value={runDraft.text}
               onChange={(e) => setRunDraft((d) => ({ ...d, text: e.target.value }))}
               placeholder={t.editor.textPlaceholder}
               style={{ fontFamily: getFontCssStack(runDraft.fontFamily) }}
-              className="w-full p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm text-slate-900 dark:text-white"
+              className="w-full p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm leading-relaxed text-slate-900 dark:text-white"
             />
 
             <div className="flex flex-wrap items-center gap-2">
@@ -7095,6 +7513,10 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                 )}
               </div>
             </div>
+
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              {t.editor.dragToMoveTip}
+            </p>
 
             <label className="flex items-center gap-2 text-xs">
               <span className="text-slate-500 whitespace-nowrap">

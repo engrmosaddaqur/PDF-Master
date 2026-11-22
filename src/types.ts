@@ -160,6 +160,11 @@ export interface TextReplacementEdit {
   originalText: string;
   newText: string;
   deleted: boolean;
+  /** Original PDF text run bounds to keep masked when edited text is moved */
+  maskX?: number;
+  maskY?: number;
+  maskWidth?: number;
+  maskHeight?: number;
   x: number;
   y: number;
   width: number;

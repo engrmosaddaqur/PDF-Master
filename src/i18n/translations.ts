@@ -285,6 +285,10 @@ export const translations = {
       lassoHint: 'Drag across empty canvas to lasso-select elements',
       layerOrderLabel: 'Top to bottom stacking order',
       deleteLayer: 'Delete layer',
+      moveTextMode: 'Move Text',
+      moveTextHint: 'Drag any text box to move it anywhere on the page',
+      detectingText: 'Detecting Bengali & English text...',
+      dragToMoveTip: 'Tip: After applying, drag any text directly on the page to move it.',
     },
     organizer: {
       title: 'Page Organizer',
@@ -728,6 +732,10 @@ export const translations = {
       lassoHint: 'পেজের খালি অংশে টেনে ল্যাসো বক্স এঁকে একাধিক এলিমেন্ট সিলেক্ট করুন',
       layerOrderLabel: 'উপর থেকে নিচে স্তরের ক্রম',
       deleteLayer: 'লেয়ার মুছুন',
+      moveTextMode: 'লেখা সরান',
+      moveTextHint: 'যেকোনো লেখা টেনে পেজের সুবিধামতো স্থানে সরান',
+      detectingText: 'বাংলা ও ইংরেজি লেখা শনাক্ত হচ্ছে...',
+      dragToMoveTip: 'টিপস: টেক্সট সেট করার পর পেজে টেনে যেকোনো স্থানে সরাতে পারবেন।',
     },
     organizer: {
       title: 'পেজ অর্গানাইজার',

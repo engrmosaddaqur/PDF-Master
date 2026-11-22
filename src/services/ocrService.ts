@@ -64,8 +64,10 @@ export async function detectOcrLineRuns(
     for (const block of data.blocks || []) {
       for (const para of block.paragraphs || []) {
         for (const line of para.lines || []) {
-          const text = (line.text || '').replace(/\s+/g, ' ').trim();
-          if (!text || line.confidence < 35) continue;
+          const text = (line.text || '').replace(/\s+/g, ' ').trim().normalize('NFC');
+          const hasBengali = /[\u0980-\u09FF]/.test(text);
+          const minConf = hasBengali ? 18 : 30;
+          if (!text || line.confidence < minConf) continue;
           if (text.length === 1 && /^[^\w\u0980-\u09FF]$/.test(text)) continue;
 
           const x = line.bbox.x0 / scaleX;
@@ -95,7 +97,7 @@ export async function detectOcrLineRuns(
             width,
             height,
             fontSize: Math.max(6, Math.min(44, Math.round(height * 0.78))),
-            fontName: line.words?.[0]?.font_name || 'Arial',
+            fontName: hasBengali ? 'Noto Sans Bengali' : (line.words?.[0]?.font_name || 'Arial'),
           });
         }
       }

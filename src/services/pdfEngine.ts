@@ -164,20 +164,29 @@ export const OFFICIAL_FONT_OPTIONS: Array<{
   { value: 'tahoma', label: 'Tahoma', cssStack: "Tahoma, Geneva, 'Noto Sans Bengali', sans-serif" },
   { value: 'garamond', label: 'Garamond', cssStack: "Garamond, 'Times New Roman', 'Noto Sans Bengali', serif" },
   { value: 'trebuchet', label: 'Trebuchet MS', cssStack: "'Trebuchet MS', Helvetica, 'Noto Sans Bengali', sans-serif" },
-  { value: 'courier', label: 'Courier New', cssStack: "'Courier New', Courier, monospace" },
+  { value: 'courier', label: 'Courier New', cssStack: "'Courier New', Courier, 'Noto Sans Bengali', monospace" },
   { value: 'bengali', label: 'Noto Sans (বাংলা)', cssStack: "'Noto Sans Bengali', 'DM Sans', sans-serif" },
 ];
 
 export function getFontCssStack(fontFamily: PdfFontFamily): string {
   if (fontFamily === 'sans') return "'DM Sans', Arial, 'Noto Sans Bengali', sans-serif";
   if (fontFamily === 'serif') return "'Times New Roman', Georgia, 'Noto Sans Bengali', serif";
-  if (fontFamily === 'mono') return "'Courier New', 'JetBrains Mono', monospace";
+  if (fontFamily === 'mono') return "'Courier New', 'JetBrains Mono', 'Noto Sans Bengali', monospace";
   const found = OFFICIAL_FONT_OPTIONS.find((f) => f.value === fontFamily);
   return found ? found.cssStack : "Arial, 'Noto Sans Bengali', sans-serif";
 }
 
-export function inferOfficialFontFromPdfName(rawFontName?: string): PdfFontFamily {
+export function inferOfficialFontFromPdfName(
+  rawFontName?: string,
+  sampleText?: string
+): PdfFontFamily {
+  if (sampleText && /[\u0980-\u09FF]/.test(sampleText)) {
+    return 'bengali';
+  }
   const n = (rawFontName || '').toLowerCase();
+  if (n.includes('bengali') || n.includes('noto') || n.includes('kalpurush') || n.includes('solaiman') || n.includes('vrinda') || n.includes('siyam') || n.includes('nikosh')) {
+    return 'bengali';
+  }
   if (n.includes('cambria')) return 'cambria';
   if (n.includes('calibri')) return 'calibri';
   if (n.includes('georgia')) return 'georgia';
@@ -187,9 +196,40 @@ export function inferOfficialFontFromPdfName(rawFontName?: string): PdfFontFamil
   if (n.includes('trebuchet')) return 'trebuchet';
   if (n.includes('courier') || n.includes('mono') || n.includes('consola')) return 'courier';
   if (n.includes('times') || n.includes('roman') || n.includes('serif')) return 'times';
-  if (n.includes('bengali') || n.includes('noto') || n.includes('kalpurush') || n.includes('solaiman')) return 'bengali';
   return 'arial';
 }
+
+export function isCorruptedOrLegacyBengaliRun(str: string, rawFontName?: string): boolean {
+  if (!str) return false;
+  // Replacement char, Private Use Area glyphs, or ASCII control chars from missing ToUnicode CMap
+  if (/[\uFFFD\uE000-\uF8FF\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(str)) {
+    return true;
+  }
+  const hasBengaliUnicode = /[\u0980-\u09FF]/.test(str);
+  if (hasBengaliUnicode) return false;
+  const fn = (rawFontName || '').toLowerCase();
+  const isLegacyBanglaFont =
+    /(sutonny|bijoy|tonny|lekhoni|adorsho|proshika|borno|mukti|ruposhi|bangsee|dhanshiri)/.test(fn);
+  if (isLegacyBanglaFont) return true;
+  // Characteristic Bijoy / ANSI-Bengali encoding markers mixed with Latin letters
+  if (/[†‡¶¤¢¡]/.test(str) && /[A-Za-z]/.test(str)) {
+    return true;
+  }
+  return false;
+}
+
+const segmentGraphemes = (text: string): string[] => {
+  try {
+    const SegCtor = (Intl as unknown as { Segmenter?: new (loc: string, opts: { granularity: 'grapheme' }) => { segment: (s: string) => Iterable<{ segment: string }> } }).Segmenter;
+    if (SegCtor) {
+      const seg = new SegCtor('bn', { granularity: 'grapheme' });
+      return Array.from(seg.segment(text), (x) => x.segment);
+    }
+  } catch {
+    // Fallback below
+  }
+  return Array.from(text);
+};
 
 /**
  * Renders text (including full Bengali & Unicode scripts, bold/italic/underline/spacing)
@@ -207,6 +247,13 @@ export async function renderUnicodeTextPng(opts: {
   letterSpacing?: number;
   maxWidth?: number;
 }): Promise<{ pngBytes: Uint8Array; widthPt: number; heightPt: number }> {
+  if (typeof document !== 'undefined' && document.fonts?.ready) {
+    await Promise.race([
+      document.fonts.ready,
+      new Promise<void>((resolve) => setTimeout(resolve, 250)),
+    ]).catch(() => {});
+  }
+
   const dpr = 3;
   const cssStack = getFontCssStack(opts.fontFamily);
   const fontSpec = `${opts.italic ? 'italic ' : ''}${opts.bold ? '700 ' : '400 '}${opts.fontSize}px ${cssStack}`;
@@ -224,7 +271,8 @@ export async function renderUnicodeTextPng(opts: {
     return Math.max(m.width, bboxW);
   };
 
-  const lines = opts.text.split('\n');
+  const normalizedText = opts.text.normalize('NFC');
+  const lines = normalizedText.split('\n');
   const wrappedLines: string[] = [];
   const limit = opts.maxWidth && opts.maxWidth > 40 ? opts.maxWidth : 520;
 
@@ -237,7 +285,7 @@ export async function renderUnicodeTextPng(opts: {
     let cur = '';
     const pushTokenChars = (token: string) => {
       let chunk = '';
-      for (const ch of token) {
+      for (const ch of segmentGraphemes(token)) {
         const testChunk = chunk + ch;
         if (measureInkWidth(testChunk) > limit && chunk) {
           wrappedLines.push(chunk);
@@ -271,10 +319,18 @@ export async function renderUnicodeTextPng(opts: {
   for (const l of wrappedLines) {
     widest = Math.max(widest, measureInkWidth(l));
   }
-  const lineHeight = opts.fontSize * 1.38;
+  const hasBengali = /[\u0980-\u09FF]/.test(normalizedText);
+  const lineHeight = opts.fontSize * (hasBengali ? 1.48 : 1.38);
+  const padTop = Math.max(4, Math.ceil(opts.fontSize * (hasBengali ? 0.24 : 0.14)));
+  const padBottom = Math.max(6, Math.ceil(opts.fontSize * (hasBengali ? 0.28 : 0.18)));
   const padX = 16;
-  const widthPt = Math.ceil(Math.max(widest + padX, opts.maxWidth && opts.align !== 'left' ? Math.max(opts.maxWidth, widest + padX) : widest + padX));
-  const heightPt = Math.ceil(wrappedLines.length * lineHeight + 10);
+  const widthPt = Math.ceil(
+    Math.max(
+      widest + padX,
+      opts.maxWidth && opts.align !== 'left' ? Math.max(opts.maxWidth, widest + padX) : widest + padX
+    )
+  );
+  const heightPt = Math.ceil(padTop + wrappedLines.length * lineHeight + padBottom);
 
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.ceil(widthPt * dpr));
@@ -289,7 +345,7 @@ export async function renderUnicodeTextPng(opts: {
   }
 
   wrappedLines.forEach((line, idx) => {
-    const y = 4 + idx * lineHeight;
+    const y = padTop + idx * lineHeight;
     const m = ctx.measureText(line);
     const lw = Math.max(m.width, (m.actualBoundingBoxRight || 0) + Math.max(0, m.actualBoundingBoxLeft || 0));
     let x = 4;
@@ -300,8 +356,8 @@ export async function renderUnicodeTextPng(opts: {
       ctx.strokeStyle = opts.color;
       ctx.lineWidth = Math.max(1, opts.fontSize * 0.07);
       ctx.beginPath();
-      ctx.moveTo(x, y + opts.fontSize * 1.05);
-      ctx.lineTo(x + lw, y + opts.fontSize * 1.05);
+      ctx.moveTo(x, y + opts.fontSize * 1.12);
+      ctx.lineTo(x + lw, y + opts.fontSize * 1.12);
       ctx.stroke();
     }
   });
@@ -589,6 +645,7 @@ export async function extractPageTextRuns(
   const page = await pdf.getPage(safePage);
   const viewport = page.getViewport({ scale: 1 });
   const tc = await page.getTextContent();
+  const styles = (tc as { styles?: Record<string, { fontFamily?: string }> }).styles || {};
 
   const rawSpans: RawTextSpan[] = [];
   for (const item of tc.items) {
@@ -605,16 +662,20 @@ export async function extractPageTextRuns(
         : Math.max(4, item.str.length * fontSize * 0.48);
     const height = Math.max(fontSize * 1.15, item.height || fontSize * 1.15);
     const y = baselineY - fontSize * 0.85;
+    const styleFont = styles[item.fontName || '']?.fontFamily;
+    const resolvedFontName = styleFont && styleFont !== 'sans-serif' && styleFont !== 'serif'
+      ? `${item.fontName || ''} ${styleFont}`.trim()
+      : (item.fontName || styleFont || 'Helvetica');
 
     rawSpans.push({
-      str: item.str,
+      str: item.str.normalize('NFC'),
       x,
       y,
       baselineY,
       width,
       height,
       fontSize,
-      fontName: item.fontName || 'Helvetica',
+      fontName: resolvedFontName,
     });
   }
 
@@ -645,7 +706,7 @@ export async function extractPageTextRuns(
     mergedRuns.push({
       id: `run_${safePage}_${runSeq++}`,
       pageNumber: safePage,
-      str: span.str.replace(/\s+/g, ' ').trim(),
+      str: span.str.replace(/\s+/g, ' ').trim().normalize('NFC'),
       x: span.x,
       y: span.y,
       width: Math.max(10, span.width),
@@ -670,12 +731,21 @@ export async function extractPageTextRuns(
       const gap = sp.x - curRight;
       const maxFs = Math.max(prev.fontSize, sp.fontSize);
       const minFs = Math.min(prev.fontSize, sp.fontSize);
+      const hasBengaliSpan = /[\u0980-\u09FF]/.test(prev.str) || /[\u0980-\u09FF]/.test(sp.str);
       const compatibleSize = maxFs <= minFs * 1.55;
-      const sameLineColumn = gap >= -Math.max(6, maxFs * 0.85) && gap <= maxFs * 2.1;
+      const minOverlapGap = hasBengaliSpan ? -Math.max(8, maxFs * 1.1) : -Math.max(6, maxFs * 0.85);
+      const sameLineColumn = gap >= minOverlapGap && gap <= maxFs * 2.1;
 
       if (compatibleSize && sameLineColumn) {
+        const startsWithBengaliMark = /^[\u0981-\u0983\u09BC\u09BE-\u09CC\u09CD\u09D7\u09E2\u09E3\u200C\u200D]/.test(sp.str);
+        const endsWithJoinerOrVirama = /[\u09CD\u200C\u200D]$/.test(prev.str);
+        const gapRatio = hasBengaliSpan ? 0.28 : 0.16;
         const needsSpace: boolean =
-          gap > minFs * 0.16 && !prev.str.endsWith(' ') && !sp.str.startsWith(' ');
+          !startsWithBengaliMark &&
+          !endsWithJoinerOrVirama &&
+          gap > minFs * gapRatio &&
+          !prev.str.endsWith(' ') &&
+          !sp.str.startsWith(' ');
         const nextStr: string = needsSpace ? `${prev.str} ${sp.str}` : `${prev.str}${sp.str}`;
         const nextLeft = Math.min(prev.x, sp.x);
         const nextRight = Math.max(curRight, sp.x + sp.width);
@@ -1188,18 +1258,22 @@ export async function applyPdfEditsToBytes(
   type VisualMapper = ReturnType<typeof makeVisualMapper>;
 
   const renderReplacement = async (page: PageRef, vm: VisualMapper, rep: TextReplacementEdit) => {
+    const maskX = rep.maskX ?? rep.x;
+    const maskY = rep.maskY ?? rep.y;
+    const maskW = rep.maskWidth ?? rep.width;
+    const maskH = rep.maskHeight ?? rep.height;
     const maskPt = vm.mapRect(
-      Math.max(0, rep.x - 1.5),
-      Math.max(0, rep.y - 1.5),
-      rep.width + 4,
-      rep.height + 4,
+      Math.max(0, maskX - 1.5),
+      Math.max(0, maskY - 1.5),
+      maskW + 4,
+      maskH + 4,
       0
     );
     page.drawRectangle({
       x: maskPt.x,
       y: maskPt.y,
-      width: rep.width + 4,
-      height: rep.height + 4,
+      width: maskW + 4,
+      height: maskH + 4,
       color: rep.backgroundColor ? hexToRgb(rep.backgroundColor) : rgb(1, 1, 1),
       ...(maskPt.angleDeg !== 0 ? { rotate: degrees(maskPt.angleDeg) } : {}),
     });
