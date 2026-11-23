@@ -1,5 +1,6 @@
+import './pdfPolyfills';
 import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import pdfWorkerUrl from './pdfWorkerEntry.ts?worker&url';
 import {
   PDFArray,
   PDFDocument,
@@ -378,6 +379,9 @@ const canvasRenderQueues = new WeakMap<HTMLCanvasElement, Promise<void>>();
 export async function getSharedPdfDocument(
   pdfBytes: ArrayBuffer
 ): Promise<pdfjsLib.PDFDocumentProxy> {
+  if (!pdfBytes || pdfBytes.byteLength === 0) {
+    throw new Error('Empty PDF data buffer');
+  }
   let cached = pdfDocCache.get(pdfBytes);
   if (!cached) {
     const task = pdfjsLib.getDocument({ data: new Uint8Array(cloneBuffer(pdfBytes)) });
@@ -471,8 +475,6 @@ export async function renderPageToCanvas(
       const displayH = Math.max(1, Math.floor(baseViewport.height * scale));
       canvas.width = Math.max(1, Math.floor(viewport.width));
       canvas.height = Math.max(1, Math.floor(viewport.height));
-      canvas.style.width = `${displayW}px`;
-      canvas.style.height = `${displayH}px`;
 
       const ctx = canvas.getContext('2d')!;
       ctx.setTransform(1, 0, 0, 1, 0, 0);

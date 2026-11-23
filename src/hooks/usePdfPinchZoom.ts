@@ -18,6 +18,8 @@ interface UsePdfPinchZoomOptions {
   defaultScale?: number;
   /** Live callback firing at 60fps during pinch / trackpad wheel zoom before commit */
   onZoomGestureChange?: (active: boolean, previewScale: number) => void;
+  /** Value (e.g. current step/tab) whose change re-checks refs for conditionally mounted views */
+  attachTrigger?: unknown;
 }
 
 interface VisualZoomSession {
@@ -27,8 +29,11 @@ interface VisualZoomSession {
   localX: number;
   localY: number;
   oldContentWidth: number;
+  oldContentHeight: number;
   endViewX: number;
   endViewY: number;
+  tx: number;
+  ty: number;
 }
 
 interface PinchState {
@@ -87,6 +92,7 @@ export function usePdfPinchZoom({
   doubleTapZoom = false,
   defaultScale,
   onZoomGestureChange,
+  attachTrigger,
 }: UsePdfPinchZoomOptions) {
   const scaleRef = useRef(scale);
   scaleRef.current = scale;
@@ -118,8 +124,11 @@ export function usePdfPinchZoom({
     localX: 0,
     localY: 0,
     oldContentWidth: 0,
+    oldContentHeight: 0,
     endViewX: 0,
     endViewY: 0,
+    tx: 0,
+    ty: 0,
   });
 
   const panSessionRef = useRef<PanSession>({
@@ -333,8 +342,11 @@ export function usePdfPinchZoom({
         localX: scroller.scrollLeft + viewX,
         localY: scroller.scrollTop + viewY,
         oldContentWidth: contentEl.offsetWidth || scroller.scrollWidth,
+        oldContentHeight: contentEl.offsetHeight || scroller.scrollHeight,
         endViewX: viewX,
         endViewY: viewY,
+        tx: 0,
+        ty: 0,
       };
       contentEl.style.willChange = 'transform';
       contentEl.style.transformOrigin = '0 0';
@@ -352,16 +364,28 @@ export function usePdfPinchZoom({
       const curViewX = clientX - rect.left;
       const curViewY = clientY - rect.top;
 
-      // Re-anchor local point smoothly when fingers or cursor pan across viewport
+      // Clamp visual transform edges & center horizontally when narrower than viewport to prevent snap-back jumps
       const ratio = nextScale / Math.max(0.01, vz.baseScale);
-      const desiredScrolledX = scroller.scrollLeft + curViewX;
-      const desiredScrolledY = scroller.scrollTop + curViewY;
-      const tx = desiredScrolledX - vz.localX * ratio;
-      const ty = desiredScrolledY - vz.localY * ratio;
+      const scaledW = Math.max(1, vz.oldContentWidth * ratio);
+      const scaledH = Math.max(1, vz.oldContentHeight * ratio);
+      const maxVisLeft = Math.max(0, scaledW - scroller.clientWidth);
+      const maxVisTop = Math.max(0, scaledH - scroller.clientHeight);
+      const desiredVisLeft =
+        maxVisLeft <= 0
+          ? -(scroller.clientWidth - scaledW) / 2
+          : Math.max(0, Math.min(maxVisLeft, vz.localX * ratio - curViewX));
+      const desiredVisTop =
+        maxVisTop <= 0
+          ? 0
+          : Math.max(0, Math.min(maxVisTop, vz.localY * ratio - curViewY));
+      const tx = scroller.scrollLeft - desiredVisLeft;
+      const ty = scroller.scrollTop - desiredVisTop;
 
       vz.targetScale = nextScale;
       vz.endViewX = curViewX;
       vz.endViewY = curViewY;
+      vz.tx = tx;
+      vz.ty = ty;
       contentEl.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) scale(${ratio.toFixed(4)})`;
       onZoomGestureRef.current?.(true, nextScale);
     };
@@ -406,7 +430,7 @@ export function usePdfPinchZoom({
     const getDist = (t: TouchList) => {
       const dx = t[0].clientX - t[1].clientX;
       const dy = t[0].clientY - t[1].clientY;
-      return Math.max(1, Math.hypot(dx, dy));
+      return Math.max(12, Math.hypot(dx, dy));
     };
 
     const getMid = (t: TouchList) => ({
@@ -457,36 +481,32 @@ export function usePdfPinchZoom({
         if (e.cancelable) e.preventDefault();
         e.stopPropagation();
 
-        // Normalize DOM_DELTA_LINE (1) & DOM_DELTA_PAGE (2) -> pixels so standard & Firefox wheels both scale predictably
+        // Normalize DOM_DELTA_LINE (1) & DOM_DELTA_PAGE (2) -> pixels
         const rawDeltaY =
           e.deltaMode === 1 ? e.deltaY * 32 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY;
-        const clampedDelta = Math.max(-180, Math.min(180, rawDeltaY));
-        const factor = Math.exp(-clampedDelta * 0.0028);
+        if (!rawDeltaY) return;
+
+        // Smooth bounded step for discrete mouse wheels (~10-12% per click) vs responsive continuous trackpad pinch
+        const isDiscreteWheel = e.deltaMode !== 0 || Math.abs(rawDeltaY) >= 40;
+        const factor = isDiscreteWheel
+          ? Math.exp(Math.sign(-rawDeltaY) * Math.min(0.14, Math.max(0.05, Math.abs(rawDeltaY) * 0.00095)))
+          : Math.exp(-Math.max(-45, Math.min(45, rawDeltaY)) * 0.0075);
 
         if (contentRef?.current && scrollRef?.current) {
           if (!visualZoomRef.current.active) {
             beginVisualZoom(e.clientX, e.clientY);
           } else {
-            // If cursor moved significantly to a new spot on the page, rebase anchor cleanly onto current transformed view
+            // Rebase focal anchor directly onto current transformed viewport coordinates (zero deadzone)
             const scroller = scrollRef.current;
             const rect = scroller.getBoundingClientRect();
             const curViewX = e.clientX - rect.left;
             const curViewY = e.clientY - rect.top;
-            if (
-              Math.hypot(
-                curViewX - visualZoomRef.current.endViewX,
-                curViewY - visualZoomRef.current.endViewY
-              ) > 16
-            ) {
-              const vz = visualZoomRef.current;
-              const prevRatio = vz.targetScale / Math.max(0.01, vz.baseScale);
-              const dX = curViewX - vz.endViewX;
-              const dY = curViewY - vz.endViewY;
-              vz.localX += dX / prevRatio;
-              vz.localY += dY / prevRatio;
-              vz.endViewX = curViewX;
-              vz.endViewY = curViewY;
-            }
+            const vz = visualZoomRef.current;
+            const prevRatio = vz.targetScale / Math.max(0.01, vz.baseScale);
+            vz.localX = (scroller.scrollLeft + curViewX - vz.tx) / prevRatio;
+            vz.localY = (scroller.scrollTop + curViewY - vz.ty) / prevRatio;
+            vz.endViewX = curViewX;
+            vz.endViewY = curViewY;
           }
           const next = clampScale(visualZoomRef.current.targetScale * factor);
           updateVisualZoom(next, e.clientX, e.clientY);
@@ -494,7 +514,7 @@ export function usePdfPinchZoom({
           if (wheelSettleTimerRef.current) clearTimeout(wheelSettleTimerRef.current);
           wheelSettleTimerRef.current = setTimeout(() => {
             commitVisualZoom();
-          }, 185);
+          }, 210);
         } else {
           syncVirtualFromDom();
           const prev = scaleRef.current;
@@ -671,22 +691,33 @@ export function usePdfPinchZoom({
         commitVisualZoom();
         pinchRef.current = null;
         syncVirtualFromDom();
-        panSessionRef.current = {
-          active: true,
-          mode: 'touch',
-          pointerId: null,
-          lastX: e.touches[0].clientX,
-          lastY: e.touches[0].clientY,
-          vx: panSessionRef.current.vx,
-          vy: panSessionRef.current.vy,
-          lastTime: performance.now(),
-        };
+        const touchDragEnabled = dragPanRef.current === true || dragPanRef.current === 'all';
+        if (touchDragEnabled) {
+          panSessionRef.current = {
+            active: true,
+            mode: 'touch',
+            pointerId: null,
+            lastX: e.touches[0].clientX,
+            lastY: e.touches[0].clientY,
+            vx: 0,
+            vy: 0,
+            lastTime: performance.now(),
+          };
+        } else {
+          panSessionRef.current.active = false;
+          panSessionRef.current.vx = 0;
+          panSessionRef.current.vy = 0;
+          if (scrollRef?.current && savedScrollerTouchRef.current !== null) {
+            scrollRef.current.style.touchAction = savedScrollerTouchRef.current;
+            savedScrollerTouchRef.current = null;
+          }
+        }
         return;
       }
 
       if (e.touches.length === 0) {
         const wasPinching = Boolean(pinchRef.current);
-        const wasCustomPanning = Boolean(wasPinching || panSessionRef.current.active);
+        const wasCustomPanning = !wasPinching && Boolean(panSessionRef.current.active);
         const { vx, vy, lastTime } = panSessionRef.current;
         if (wasPinching) {
           commitVisualZoom();
@@ -808,5 +839,5 @@ export function usePdfPinchZoom({
       root.removeEventListener('gesturechange', onGesture);
       root.removeEventListener('gestureend', onGesture);
     };
-  }, [rootRef, scrollRef, contentRef, setScale, minScale, maxScale]);
+  }, [rootRef, scrollRef, contentRef, setScale, minScale, maxScale, attachTrigger]);
 }

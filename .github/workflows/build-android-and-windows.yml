@@ -1,41 +1,68 @@
-name: Build Android Debug APK
+name: Build & Release Android + Windows
 
 on:
   push:
     branches:
       - main
+      - master
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build-debug-apk:
-    name: Build app-debug.apk (v1.1)
+  prepare:
+    name: Verify Build & Sync Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Sync version & validate TypeScript + Vite build
+        run: |
+          node scripts/sync-version.mjs
+          npm run lint
+          npm run build
+
+      - name: Export unified version
+        id: meta
+        run: |
+          APP_VER=$(node -e "console.log(require('./package.json').version)")
+          echo "version=$APP_VER" >> "$GITHUB_OUTPUT"
+          echo "Synchronized Release Version: v$APP_VER"
+
+  build-android:
+    name: Build Android APK (v${{ needs.prepare.outputs.version }})
+    needs: prepare
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Set up Java
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Verify Java environment
-        run: |
-          java -version
-          javac -version
-
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v4
         with:
           node-version: '22'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
+        uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
 
@@ -54,10 +81,12 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Configure Android permissions, PDF intent filters, version 1.1, and icons
+      - name: Configure Android permissions, PDF intent filters, version, and icons
         env:
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
           BUILD_NUM: ${{ github.run_number }}
         run: |
+          node scripts/sync-version.mjs
           node -e '
             const fs = require("fs");
             const manifestPath = "android/app/src/main/AndroidManifest.xml";
@@ -100,13 +129,6 @@ jobs:
               xml = xml.replace("</activity>", pdfFilters + "\n        </activity>");
             }
             fs.writeFileSync(manifestPath, xml, "utf8");
-
-            const gradlePath = "android/app/build.gradle";
-            let gradle = fs.readFileSync(gradlePath, "utf8");
-            const runNum = parseInt(process.env.BUILD_NUM || "1", 10) || 1;
-            gradle = gradle.replace(/versionCode\s+\d+/, "versionCode " + runNum);
-            gradle = gradle.replace(/versionName\s+"[^"]*"/, "versionName \"1.1\"");
-            fs.writeFileSync(gradlePath, gradle, "utf8");
           '
           node -e '
             const fs = require("fs");
@@ -153,11 +175,13 @@ jobs:
               "        if (this.getBridge() != null && this.getBridge().getWebView() != null) {",
               "            this.getBridge().getWebView().addJavascriptInterface(new PdfIntentBridge(), \"AndroidPdfBridge\");",
               "        }",
+              "        handlePdfIntent(getIntent());",
               "    }",
               "",
               "    @Override",
               "    protected void onNewIntent(Intent intent) {",
               "        super.onNewIntent(intent);",
+              "        setIntent(intent);",
               "        handlePdfIntent(intent);",
               "    }",
               "",
@@ -264,30 +288,132 @@ jobs:
           chmod +x android/gradlew
           ./android/gradlew -p android assembleDebug --no-daemon
 
-      - name: Verify Debug APK output
-        run: ls -lh android/app/build/outputs/apk/debug/app-debug.apk
+      - name: Stage Android APK artifacts
+        run: |
+          mkdir -p release-android
+          cp android/app/build/outputs/apk/debug/app-debug.apk release-android/app-debug.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk "release-android/PDF-MASTER-v${{ needs.prepare.outputs.version }}.apk"
+          ls -lh release-android/
 
-      - name: Upload Debug APK artifact
-        uses: actions/upload-artifact@v7
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: app-debug-v1.1
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: android-apk
+          path: release-android/*.apk
           if-no-files-found: error
 
-      - name: Publish GitHub Release (v1.1)
-        uses: softprops/action-gh-release@v3
+  build-windows:
+    name: Build Windows EXE (v${{ needs.prepare.outputs.version }})
+    needs: prepare
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install root dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Sync version & build web bundle
+        env:
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+        run: |
+          node scripts/sync-version.mjs
+          npm run build
+
+      - name: Prepare desktop bundle
+        shell: pwsh
+        run: |
+          if (Test-Path "desktop/dist") { Remove-Item -Recurse -Force "desktop/dist" }
+          Copy-Item -Recurse -Force "dist" "desktop/dist"
+          Copy-Item -Force "public/pwa-512x512.png" "desktop/icon.png"
+
+      - name: Install desktop Electron dependencies
+        working-directory: desktop
+        run: npm install
+
+      - name: Generate Windows icon.ico and prepare winCodeSign cache
+        shell: pwsh
+        run: |
+          node -e '
+            const fs = require("fs");
+            const ptiMod = require("./desktop/node_modules/png-to-ico");
+            const pngToIco = ptiMod.default || ptiMod;
+            pngToIco("public/pwa-512x512.png").then((buf) => {
+              fs.writeFileSync("desktop/icon.ico", buf);
+              console.log("Generated desktop/icon.ico:", buf.length, "bytes");
+            }).catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+          '
+          $cacheDir = Join-Path $env:LOCALAPPDATA "electron-builder\Cache\winCodeSign\winCodeSign-2.6.0"
+          if (-not (Test-Path (Join-Path $cacheDir "rcedit-x64.exe"))) {
+            New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+            $archive = Join-Path $env:TEMP "winCodeSign-2.6.0.7z"
+            Invoke-WebRequest -Uri "https://github.com/electron-userland/electron-builder-binaries/releases/download/winCodeSign-2.6.0/winCodeSign-2.6.0.7z" -OutFile $archive
+            $sevenZipCmd = Get-Command 7z -ErrorAction SilentlyContinue
+            $sevenZip = if ($sevenZipCmd) { $sevenZipCmd.Source } else { "C:\Program Files\7-Zip\7z.exe" }
+            if (Test-Path $sevenZip) {
+              & $sevenZip x $archive "-o$cacheDir" -y | Out-Null
+            }
+            $global:LASTEXITCODE = 0
+          }
+
+      - name: Build Windows Installer & Portable EXE
+        working-directory: desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: npm run dist:win
+
+      - name: Verify Windows EXE outputs
+        shell: pwsh
+        run: Get-ChildItem -Path "desktop/release" -Filter "*.exe" | Format-Table Name, Length
+
+      - name: Upload Windows EXE artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: |
+            desktop/release/PDF-MASTER-Setup-v${{ needs.prepare.outputs.version }}.exe
+            desktop/release/PDF-MASTER-Portable-v${{ needs.prepare.outputs.version }}.exe
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Synchronized Release (v${{ needs.prepare.outputs.version }})
+    needs: [prepare, build-android, build-windows]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Android & Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release files
+        run: ls -lh release-assets/
+
+      - name: Publish Synchronized Android + Windows GitHub Release
+        uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
-          tag_name: v1.1.${{ github.run_number }}
-          name: PDF MASTER v1.1.${{ github.run_number }}
+          tag_name: v${{ needs.prepare.outputs.version }}.${{ github.run_number }}
+          name: PDF MASTER v${{ needs.prepare.outputs.version }} (Android + Windows)
           body: |
-            Automated Android APK build for **PDF MASTER v1.1** (by Mosaddaq).
-            - Opens PDF files directly from Phone Storage / File Manager into PDF Viewer mode
-            - Includes 3-dot (...) menu **Save to Local Storage** & **Edit Mode** full-app unlock
-            - Previous v1.0 releases remain preserved in Releases history
+            Synchronized Android & Windows build for **PDF MASTER v${{ needs.prepare.outputs.version }}** (Build #${{ github.run_number }}).
 
-            ### Direct Download
-            `https://github.com/${{ github.repository }}/releases/latest/download/app-debug.apk`
-          files: android/app/build/outputs/apk/debug/app-debug.apk
+            ### Included Builds
+            - **Android**: `app-debug.apk` & `PDF-MASTER-v${{ needs.prepare.outputs.version }}.apk`
+            - **Windows Installer**: `PDF-MASTER-Setup-v${{ needs.prepare.outputs.version }}.exe`
+            - **Windows Portable**: `PDF-MASTER-Portable-v${{ needs.prepare.outputs.version }}.exe`
+          files: |
+            release-assets/*.apk
+            release-assets/*.exe
           make_latest: true

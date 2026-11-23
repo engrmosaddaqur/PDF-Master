@@ -193,6 +193,7 @@ export default function App() {
   const openExternalPdfBuffer = async (name: string, buf: ArrayBuffer) => {
     try {
       const info = await getPdfDocumentInfo(buf).catch(() => ({ pageCount: 1 }));
+      const safePageCount = Math.max(1, info.pageCount || 1);
       const now = Date.now();
       const normalizedName = name.trim() || 'document.pdf';
       const record: DocumentRecord = {
@@ -203,7 +204,7 @@ export default function App() {
         updatedAt: now,
         lastOpenedAt: now,
         sizeBytes: buf.byteLength,
-        pageCount: info.pageCount,
+        pageCount: safePageCount,
         isStarred: false,
         isShared: false,
         isTrashed: false,
@@ -282,12 +283,29 @@ export default function App() {
     };
     window.addEventListener('pm-open-external-pdf', onNativePdfEvent);
 
+    const toArrayBufferSafe = (raw: unknown): ArrayBuffer | null => {
+      if (!raw) return null;
+      if (raw instanceof ArrayBuffer) return cloneBuffer(raw);
+      if (ArrayBuffer.isView(raw)) {
+        const copy = new Uint8Array(raw.byteLength);
+        copy.set(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+        return copy.buffer;
+      }
+      if (Array.isArray(raw)) {
+        return new Uint8Array(raw).buffer;
+      }
+      if (typeof raw === 'object' && 'data' in raw && Array.isArray((raw as { data?: unknown }).data)) {
+        return new Uint8Array((raw as { data: number[] }).data).buffer;
+      }
+      return null;
+    };
+
     const desktopBridge = (
       window as unknown as {
         desktopPdfBridge?: {
-          consumePendingPdf?: () => Promise<{ name: string; bytes: Uint8Array } | null>;
+          consumePendingPdf?: () => Promise<{ name: string; bytes: unknown } | null>;
           onOpenExternalPdf?: (
-            cb: (payload: { name: string; bytes: Uint8Array }) => void
+            cb: (payload: { name: string; bytes: unknown }) => void
           ) => () => void;
         };
       }
@@ -295,16 +313,16 @@ export default function App() {
 
     if (desktopBridge?.consumePendingPdf) {
       void desktopBridge.consumePendingPdf().then((payload) => {
-        if (payload?.bytes) {
-          const u8 = new Uint8Array(payload.bytes);
-          void openExternalPdfBuffer(payload.name || 'document.pdf', u8.slice().buffer);
+        const buf = toArrayBufferSafe(payload?.bytes);
+        if (buf && buf.byteLength > 0) {
+          void openExternalPdfBuffer(payload?.name || 'document.pdf', buf);
         }
       });
     }
     const unsubDesktop = desktopBridge?.onOpenExternalPdf?.((payload) => {
-      if (payload?.bytes) {
-        const u8 = new Uint8Array(payload.bytes);
-        void openExternalPdfBuffer(payload.name || 'document.pdf', u8.slice().buffer);
+      const buf = toArrayBufferSafe(payload?.bytes);
+      if (buf && buf.byteLength > 0) {
+        void openExternalPdfBuffer(payload?.name || 'document.pdf', buf);
       }
     });
 

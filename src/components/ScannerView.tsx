@@ -253,6 +253,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     dragPan: 'all',
     doubleTapZoom: true,
     defaultScale: 1.0,
+    attachTrigger: step,
     onZoomGestureChange: (active, previewScale) => {
       setReviewZoomHud({ active, pct: Math.round(previewScale * 100) });
     },

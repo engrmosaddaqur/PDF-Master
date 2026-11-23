@@ -86,6 +86,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
     dragPan: 'mouse',
     doubleTapZoom: true,
     defaultScale: 1.0,
+    attachTrigger: `${Boolean(comparedPair)}:${mode}`,
   });
 
   const docAObj = available.find((d) => d.id === docAId);

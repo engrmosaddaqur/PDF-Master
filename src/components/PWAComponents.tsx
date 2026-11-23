@@ -10,7 +10,13 @@ export const PWAInstallButton: React.FC<{ label?: string; compact?: boolean }> =
   const [showGuide, setShowGuide] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
 
-  if (isInstalled) return null;
+  const isDesktopOrNative =
+    typeof window !== 'undefined' &&
+    (Boolean((window as unknown as { desktopPdfBridge?: unknown }).desktopPdfBridge) ||
+      /Electron\//i.test(navigator.userAgent) ||
+      Boolean((window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.()));
+
+  if (isInstalled || isDesktopOrNative) return null;
 
   if (isInstallable) {
     return (

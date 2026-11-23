@@ -1,6 +1,6 @@
 {
   "name": "pdf-master-desktop",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "PDF MASTER Desktop Application for Windows",
   "author": "Mosaddaq",
   "license": "MIT",
@@ -63,10 +63,10 @@
       "installerIcon": "icon.ico",
       "uninstallerIcon": "icon.ico",
       "shortcutName": "PDF MASTER",
-      "artifactName": "PDF-MASTER-Setup-v1.1.exe"
+      "artifactName": "PDF-MASTER-Setup-v${version}.exe"
     },
     "portable": {
-      "artifactName": "PDF-MASTER-Portable-v1.1.exe"
+      "artifactName": "PDF-MASTER-Portable-v${version}.exe"
     }
   }
 }

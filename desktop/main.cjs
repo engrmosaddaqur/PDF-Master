@@ -2,8 +2,21 @@ const { app, BrowserWindow, Menu, dialog, ipcMain } = require('electron');
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
+const { fileURLToPath } = require('url');
 
 const DIST_DIR = path.join(__dirname, 'dist');
+const PREFERRED_PORTS = [48731, 48732, 48733, 0];
+
+let APP_VERSION = '1.2.0';
+try {
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+  if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
+    APP_VERSION = pkg.version.trim();
+  }
+} catch {
+  // Fallback to default version
+}
+
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -14,11 +27,22 @@ const MIME_TYPES = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.eot': 'application/vnd.ms-fontobject',
   '.wasm': 'application/wasm',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.bin': 'application/octet-stream',
+  '.traineddata': 'application/octet-stream',
 };
 
 let mainWindow = null;
@@ -28,9 +52,17 @@ let pendingPdfPayload = null;
 
 function extractPdfPathFromArgs(argv) {
   if (!Array.isArray(argv)) return null;
-  for (const arg of argv) {
-    if (!arg || typeof arg !== 'string' || arg.startsWith('-')) continue;
-    const resolved = path.resolve(arg);
+  for (const rawArg of argv) {
+    if (!rawArg || typeof rawArg !== 'string' || rawArg.startsWith('-')) continue;
+    let candidate = rawArg.trim();
+    if (/^file:\/\//i.test(candidate)) {
+      try {
+        candidate = fileURLToPath(candidate);
+      } catch {
+        continue;
+      }
+    }
+    const resolved = path.resolve(candidate);
     if (/\.pdf$/i.test(resolved) && fs.existsSync(resolved)) {
       return resolved;
     }
@@ -50,38 +82,90 @@ function readPdfPayload(filePath) {
   }
 }
 
-function startStaticServer() {
+function listenOnPort(server, port) {
   return new Promise((resolve, reject) => {
-    const server = http.createServer((req, res) => {
-      try {
-        const reqPath = decodeURIComponent((req.url || '/').split('?')[0]);
-        let targetPath = path.join(DIST_DIR, reqPath === '/' ? 'index.html' : reqPath);
-        if (!targetPath.startsWith(DIST_DIR) || !fs.existsSync(targetPath) || fs.statSync(targetPath).isDirectory()) {
-          targetPath = path.join(DIST_DIR, 'index.html');
-        }
-        const ext = path.extname(targetPath).toLowerCase();
-        res.writeHead(200, {
-          'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-          'Cache-Control': 'no-cache',
-        });
-        fs.createReadStream(targetPath).pipe(res);
-      } catch {
-        res.writeHead(500);
-        res.end('Internal Error');
-      }
-    });
-
-    server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address();
-      serverUrl = `http://127.0.0.1:${addr.port}`;
-      staticServer = server;
-      resolve(serverUrl);
-    });
+    const onError = (err) => {
+      server.removeListener('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.removeListener('error', onError);
+      resolve(server.address());
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, '127.0.0.1');
   });
 }
 
+async function startStaticServer() {
+  const indexHtmlPath = path.join(DIST_DIR, 'index.html');
+  const distRootPrefix = DIST_DIR.endsWith(path.sep) ? DIST_DIR : DIST_DIR + path.sep;
+
+  const server = http.createServer((req, res) => {
+    try {
+      const reqUrl = req.url || '/';
+      const cleanPath = decodeURIComponent(reqUrl.split('?')[0] || '/').replace(/^\/+/, '');
+      const relativeTarget = cleanPath === '' ? 'index.html' : cleanPath;
+      const resolvedPath = path.resolve(DIST_DIR, relativeTarget);
+      const isInsideDist = resolvedPath === DIST_DIR || resolvedPath.startsWith(distRootPrefix);
+
+      let fileToServe = resolvedPath;
+      const existsAsFile =
+        isInsideDist &&
+        fs.existsSync(resolvedPath) &&
+        fs.statSync(resolvedPath).isFile();
+
+      if (!existsAsFile) {
+        const reqExt = path.extname(cleanPath).toLowerCase();
+        const isAssetPath = cleanPath.startsWith('assets/') || reqExt !== '';
+        if (isAssetPath) {
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Not Found');
+          return;
+        }
+        fileToServe = indexHtmlPath;
+      }
+
+      if (!fs.existsSync(fileToServe)) {
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Application bundle missing (dist/index.html not found).');
+        return;
+      }
+
+      const ext = path.extname(fileToServe).toLowerCase();
+      res.writeHead(200, {
+        'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+        'Cache-Control': ext === '.html' ? 'no-cache, no-store, must-revalidate' : 'public, max-age=3600',
+      });
+      fs.createReadStream(fileToServe).pipe(res);
+    } catch {
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Internal Error');
+    }
+  });
+
+  let boundAddress = null;
+  let lastErr = null;
+  for (const port of PREFERRED_PORTS) {
+    try {
+      boundAddress = await listenOnPort(server, port);
+      break;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (!boundAddress) {
+    throw lastErr || new Error('Failed to bind local desktop server');
+  }
+
+  staticServer = server;
+  serverUrl = `http://127.0.0.1:${boundAddress.port}`;
+  return serverUrl;
+}
+
 function buildAppMenu() {
+  const shortVer = APP_VERSION.split('.').slice(0, 2).join('.');
   const template = [
     {
       label: 'File',
@@ -112,23 +196,23 @@ function buildAppMenu() {
       label: 'View',
       submenu: [
         { role: 'reload' },
+        { role: 'forceReload' },
         { role: 'togglefullscreen' },
-        { role: 'resetZoom' },
-        { role: 'zoomIn' },
-        { role: 'zoomOut' },
+        { type: 'separator' },
+        { role: 'toggleDevTools' },
       ],
     },
     {
       label: 'Help',
       submenu: [
         {
-          label: 'About PDF MASTER v1.1',
+          label: `About PDF MASTER v${shortVer}`,
           click: () => {
             if (!mainWindow) return;
             dialog.showMessageBox(mainWindow, {
               type: 'info',
               title: 'About PDF MASTER',
-              message: 'PDF MASTER v1.1',
+              message: `PDF MASTER v${APP_VERSION}`,
               detail: 'Developed by Mosaddaq\nEverything PDF. One Powerful App.',
             });
           },
@@ -144,13 +228,14 @@ async function createMainWindow() {
     await startStaticServer();
   }
 
+  const iconPath = path.join(__dirname, 'icon.png');
   mainWindow = new BrowserWindow({
     width: 1220,
     height: 820,
     minWidth: 420,
     minHeight: 600,
     title: 'PDF MASTER',
-    icon: path.join(__dirname, 'icon.png'),
+    ...(fs.existsSync(iconPath) ? { icon: iconPath } : {}),
     backgroundColor: '#0A0F1A',
     autoHideMenuBar: false,
     webPreferences: {
@@ -159,6 +244,25 @@ async function createMainWindow() {
       nodeIntegration: false,
       sandbox: false,
     },
+  });
+
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+
+  let retriedLoad = false;
+  mainWindow.webContents.on('did-fail-load', () => {
+    if (!mainWindow || retriedLoad) return;
+    retriedLoad = true;
+    setTimeout(() => {
+      if (mainWindow && !mainWindow.isDestroyed() && serverUrl) {
+        void mainWindow.loadURL(serverUrl);
+      }
+    }, 300);
+  });
+
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    if (details.reason === 'crashed' && mainWindow && !mainWindow.isDestroyed() && serverUrl) {
+      void mainWindow.loadURL(serverUrl);
+    }
   });
 
   buildAppMenu();
@@ -183,14 +287,14 @@ if (!gotLock) {
     if (nextPdf) {
       const payload = readPdfPayload(nextPdf);
       if (payload) {
-        if (mainWindow) {
+        if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('pm-open-external-pdf', payload);
         } else {
           pendingPdfPayload = payload;
         }
       }
     }
-    if (mainWindow) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
     }
@@ -203,18 +307,50 @@ if (!gotLock) {
       return out;
     });
 
-    ipcMain.handle('pm:save-file', async (_event, filename, uint8Array) => {
+    ipcMain.handle('pm:save-file', async (_event, filename, rawBytes) => {
       const defaultDir = app.getPath('documents') || app.getPath('downloads');
       const targetWindow = mainWindow || BrowserWindow.getFocusedWindow();
-      const res = await dialog.showSaveDialog(targetWindow, {
+      const safeName = typeof filename === 'string' && filename.trim() ? filename.trim() : 'document.pdf';
+      const ext = path.extname(safeName).replace(/^\./, '').toLowerCase();
+      const filterMap = {
+        pdf: { name: 'PDF Document', extensions: ['pdf'] },
+        docx: { name: 'Word Document', extensions: ['docx'] },
+        xlsx: { name: 'Excel Spreadsheet', extensions: ['xlsx'] },
+        txt: { name: 'Text File', extensions: ['txt'] },
+        png: { name: 'PNG Image', extensions: ['png'] },
+        jpg: { name: 'JPEG Image', extensions: ['jpg', 'jpeg'] },
+        jpeg: { name: 'JPEG Image', extensions: ['jpg', 'jpeg'] },
+        json: { name: 'JSON Backup', extensions: ['json'] },
+        zip: { name: 'ZIP Archive', extensions: ['zip'] },
+      };
+      const primaryFilter = filterMap[ext] || (ext ? { name: `${ext.toUpperCase()} File`, extensions: [ext] } : null);
+      const filters = primaryFilter
+        ? [primaryFilter, { name: 'All Files', extensions: ['*'] }]
+        : [{ name: 'All Files', extensions: ['*'] }];
+
+      const dialogOptions = {
         title: 'Save to Local Storage',
-        defaultPath: path.join(defaultDir, filename || 'document.pdf'),
-        filters: [{ name: 'PDF Document', extensions: ['pdf'] }],
-      });
+        defaultPath: path.join(defaultDir, safeName),
+        filters,
+      };
+
+      const res = targetWindow
+        ? await dialog.showSaveDialog(targetWindow, dialogOptions)
+        : await dialog.showSaveDialog(dialogOptions);
+
       if (res.canceled || !res.filePath) {
         return { canceled: true, saved: false };
       }
-      await fs.promises.writeFile(res.filePath, Buffer.from(uint8Array));
+
+      const nodeBuffer = Buffer.isBuffer(rawBytes)
+        ? rawBytes
+        : ArrayBuffer.isView(rawBytes)
+        ? Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength)
+        : rawBytes instanceof ArrayBuffer
+        ? Buffer.from(rawBytes)
+        : Buffer.from(rawBytes || []);
+
+      await fs.promises.writeFile(res.filePath, nodeBuffer);
       return { canceled: false, saved: true, filePath: res.filePath };
     });
 
@@ -225,6 +361,7 @@ if (!gotLock) {
     if (staticServer) {
       staticServer.close();
       staticServer = null;
+      serverUrl = '';
     }
     if (process.platform !== 'darwin') {
       app.quit();

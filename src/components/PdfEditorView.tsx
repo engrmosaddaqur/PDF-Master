@@ -1093,8 +1093,17 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
 
   useEffect(() => {
     const onMultiTouchCap = (e: TouchEvent) => {
-      if (e.touches.length >= 2 && (dragStartRef.current || erasingActiveRef.current)) {
-        handleOverlayPointerCancel();
+      if (e.touches.length >= 2) {
+        if (dragStartRef.current || erasingActiveRef.current) {
+          handleOverlayPointerCancel();
+        }
+        setDraggingItem(null);
+        setResizingImage(null);
+        setResizingTextBox(null);
+        setResizingAnnotation(null);
+        setDraggingStickyTip(null);
+        marqueeBoxRef.current = null;
+        setMarqueeBox(null);
       }
     };
     document.addEventListener('touchstart', onMultiTouchCap, { capture: true, passive: true });
@@ -1271,6 +1280,9 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
   ]);
 
   const [renderScale, setRenderScale] = useState(scale);
+  const hasRenderedPageRef = useRef(false);
+  const [pageRenderError, setPageRenderError] = useState(false);
+  const [renderRetryTick, setRenderRetryTick] = useState(0);
 
   useEffect(() => {
     const id = setTimeout(() => setRenderScale(scale), 160);
@@ -1278,11 +1290,17 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
   }, [scale]);
 
   useEffect(() => {
+    hasRenderedPageRef.current = false;
+    setPageRenderError(false);
+  }, [doc.id, pageNumber]);
+
+  useEffect(() => {
     let active = true;
     const visibleCanvas = canvasRef.current;
     if (!visibleCanvas) return;
-    const useOffscreen = visibleCanvas.width > 0 && visibleCanvas.height > 0;
+    const useOffscreen = hasRenderedPageRef.current && visibleCanvas.width > 0 && visibleCanvas.height > 0;
     const targetCanvas = useOffscreen ? document.createElement('canvas') : visibleCanvas;
+    setPageRenderError(false);
     const loadPageCanvas = async () => {
       const res = await renderPageToCanvas(basePdfRef.current.bytes, pageNumber, targetCanvas, renderScale, 0, true);
       if (!active) return;
@@ -1296,10 +1314,19 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
           vctx.drawImage(targetCanvas, 0, 0);
         }
       }
+      hasRenderedPageRef.current = true;
+      setPageRenderError(false);
       setPageSize({ width: res.unscaledWidth, height: res.unscaledHeight });
     };
     loadPageCanvas()
-      .catch(() => {})
+      .catch((err) => {
+        if (!active) return;
+        const name = (err as { name?: string })?.name;
+        if (name !== 'RenderingCancelledException') {
+          console.error(`Editor failed to render page ${pageNumber}:`, err);
+          if (!hasRenderedPageRef.current) setPageRenderError(true);
+        }
+      })
       .finally(() => {
         if (useOffscreen) {
           targetCanvas.width = 0;
@@ -1310,7 +1337,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       active = false;
       cancelCanvasRender(targetCanvas);
     };
-  }, [doc.id, pageNumber, renderScale]);
+  }, [doc.id, pageNumber, renderScale, renderRetryTick]);
 
   useEffect(() => {
     let active = true;
@@ -4144,6 +4171,18 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                   className={`block w-full h-full ${visibleBehindPageItems.length > 0 ? 'mix-blend-multiply' : ''}`}
                 />
               </div>
+              {pageRenderError && (
+                <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-slate-50/95 text-slate-600 p-4 rounded-md">
+                  <span className="text-xs font-medium">Page {pageNumber} could not be rendered</span>
+                  <button
+                    type="button"
+                    onClick={() => setRenderRetryTick((n) => n + 1)}
+                    className="px-3 py-1.5 rounded-lg bg-[#2563EB] text-white text-xs font-semibold shadow-sm"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
 
               {/* Interactive Vector & Text Overlay Layer */}
               <div

@@ -174,8 +174,11 @@ const LazyPageCanvas: React.FC<{
     registerPageRef,
   }) => {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const hasRenderedRef = useRef(false);
     const [rendering, setRendering] = useState(shouldRender);
     const [hasRendered, setHasRendered] = useState(false);
+    const [renderError, setRenderError] = useState(false);
+    const [retryTick, setRetryTick] = useState(0);
     const [dims, setDims] = useState<{ width: number; height: number }>(defaultDims);
     const [textBoxes, setTextBoxes] = useState<ExtractedTextRun[]>([]);
 
@@ -184,7 +187,9 @@ const LazyPageCanvas: React.FC<{
     }, [defaultDims.width, defaultDims.height]);
 
     useEffect(() => {
+      hasRenderedRef.current = false;
       setHasRendered(false);
+      setRenderError(false);
       setTextBoxes([]);
     }, [pdfBytes, pageNumber]);
 
@@ -198,18 +203,20 @@ const LazyPageCanvas: React.FC<{
             canvas.height = 0;
           }
         }
+        hasRenderedRef.current = false;
         setHasRendered(false);
+        setRenderError(false);
         setRendering(false);
         return;
       }
 
       if (!canvas) return;
       let active = true;
-      // Double-buffer onto an offscreen canvas when re-rendering at a new zoom scale
-      // so the existing crisp page stays visible with zero white-flash flicker.
-      const useOffscreen = canvas.width > 0 && canvas.height > 0;
+      // Double-buffer onto an offscreen canvas when re-rendering an already painted page
+      const useOffscreen = hasRenderedRef.current && canvas.width > 0 && canvas.height > 0;
       const targetCanvas = useOffscreen ? document.createElement('canvas') : canvas;
       setRendering(true);
+      setRenderError(false);
       renderPageToCanvas(pdfBytes, pageNumber, targetCanvas, renderScale, rotation)
         .then((res) => {
           if (!active) return;
@@ -230,10 +237,21 @@ const LazyPageCanvas: React.FC<{
                 ? prev
                 : { width: res.unscaledWidth, height: res.unscaledHeight }
             );
+            hasRenderedRef.current = true;
             setHasRendered(true);
+            setRenderError(false);
+          } else {
+            setRenderError(true);
           }
         })
-        .catch(() => {})
+        .catch((err) => {
+          if (!active) return;
+          const name = (err as { name?: string })?.name;
+          if (name !== 'RenderingCancelledException') {
+            console.error(`Failed to render PDF page ${pageNumber}:`, err);
+            setRenderError(true);
+          }
+        })
         .finally(() => {
           if (useOffscreen) {
             targetCanvas.width = 0;
@@ -245,7 +263,7 @@ const LazyPageCanvas: React.FC<{
         active = false;
         cancelCanvasRender(targetCanvas);
       };
-    }, [shouldRender, pdfBytes, pageNumber, renderScale, rotation]);
+    }, [shouldRender, pdfBytes, pageNumber, renderScale, rotation, retryTick]);
 
     const needTextBoxes = shouldRender && (textSelectEnabled || searchQuery.trim().length > 0);
     useEffect(() => {
@@ -301,9 +319,23 @@ const LazyPageCanvas: React.FC<{
         style={{ width: boxW, height: boxH, contain: 'layout style paint' }}
         className="relative mx-auto my-3 bg-white shadow-md rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 shrink-0"
       >
-        {(!shouldRender || (rendering && !hasRendered)) && (
+        {(!shouldRender || (rendering && !hasRendered && !renderError)) && (
           <div className="absolute inset-0 bg-slate-100/70 dark:bg-slate-800/70 flex items-center justify-center z-10 pointer-events-none">
             <span className="text-xs font-mono-nums text-slate-500">Page {pageNumber}</span>
+          </div>
+        )}
+        {renderError && !hasRendered && (
+          <div className="absolute inset-0 bg-slate-50 dark:bg-slate-900 flex flex-col items-center justify-center gap-2 z-20 p-4 text-center">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Page {pageNumber} could not be rendered
+            </span>
+            <button
+              type="button"
+              onClick={() => setRetryTick((n) => n + 1)}
+              className="px-3 py-1.5 rounded-lg bg-[#2563EB] text-white text-xs font-semibold shadow-sm"
+            >
+              Retry
+            </button>
           </div>
         )}
         {isBookmarked && (
