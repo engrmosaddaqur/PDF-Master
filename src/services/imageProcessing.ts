@@ -514,8 +514,8 @@ export function perspectiveWarpCanvas(
   const swM2 = sw - 2;
   const shM2 = sh - 2;
   const stride = sw * 4;
-  // Fast bilinear warp by default (~12x faster than 4x4 bicubic); bicubic available on explicit opt-in for small sources
-  const useBicubic = Boolean(options?.bicubic) && outW * outH <= 4_500_000;
+  // High-precision 4x4 Catmull-Rom bicubic interpolation up to 10MP (covers Ultra 300 DPI A4 cleanly)
+  const useBicubic = Boolean(options?.bicubic) && outW * outH <= 10_000_000;
 
   for (let y = 0; y < outH; y++) {
     const rowBaseSx = h1 * y + h2;
@@ -729,7 +729,7 @@ function estimatePaperIlluminationMap(
 
 export function createScanPreviewCanvas(
   sourceCanvas: HTMLCanvasElement,
-  maxDim = 860
+  maxDim = 1280
 ): HTMLCanvasElement {
   const sw = Math.max(1, sourceCanvas.width);
   const sh = Math.max(1, sourceCanvas.height);
@@ -743,7 +743,7 @@ export function createScanPreviewCanvas(
   out.height = ph;
   const ctx = out.getContext('2d', { willReadFrequently: true })!;
   ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'medium';
+  ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(sourceCanvas, 0, 0, pw, ph);
   return out;
 }
@@ -811,7 +811,7 @@ export function applyScanEnhancement(
       : 10;
   const shadowStrength = Math.max(0, Math.min(1, (opts.shadowClean ?? defaultShadow) / 100));
 
-  // Illumination surface normalization removes uneven lighting & phone shadows (multiply-based, zero per-pixel div)
+  // Balanced illumination surface normalization removes uneven lighting & shadows without distorting ink color or amplifying shadow grain
   if (shadowStrength > 0.01) {
     const { bw, bh, bgR, bgG, bgB } = estimatePaperIlluminationMap(data, w, h);
     const invStrength = 1 - shadowStrength;
@@ -819,9 +819,17 @@ export function applyScanEnhancement(
     const gainG = new Float32Array(bw * bh);
     const gainB = new Float32Array(bw * bh);
     for (let k = 0; k < bw * bh; k++) {
-      gainR[k] = 253 / Math.max(48, bgR[k]);
-      gainG[k] = 253 / Math.max(48, bgG[k]);
-      gainB[k] = 253 / Math.max(48, bgB[k]);
+      const rBg = Math.max(54, bgR[k]);
+      const gBg = Math.max(54, bgG[k]);
+      const bBg = Math.max(54, bgB[k]);
+      const lumBg = rBg * 0.299 + gBg * 0.587 + bBg * 0.114;
+      const lumGain = Math.min(2.35, Math.max(0.92, 253 / lumBg));
+      const cGainR = Math.min(2.45, Math.max(0.9, 253 / rBg));
+      const cGainG = Math.min(2.45, Math.max(0.9, 253 / gBg));
+      const cGainB = Math.min(2.45, Math.max(0.9, 253 / bBg));
+      gainR[k] = lumGain * 0.68 + cGainR * 0.32;
+      gainG[k] = lumGain * 0.68 + cGainG * 0.32;
+      gainB[k] = lumGain * 0.68 + cGainB * 0.32;
     }
     const scaleX = (bw - 1) / Math.max(1, w - 1);
     const scaleY = (bh - 1) / Math.max(1, h - 1);
@@ -946,12 +954,18 @@ export function applyScanEnhancement(
       data[i + 2] = toneLut[data[i + 2]];
     }
   } else if (opts.filter === 'grayscale') {
+    const grayLut = new Uint8Array(256);
+    for (let v = 0; v < 256; v++) {
+      const dark = Math.max(0, v - 12);
+      const stretched = (dark / 230) * 255;
+      const u = stretched <= 200 ? 0 : stretched >= 238 ? 1 : (stretched - 200) / 38;
+      const smoothWhite = stretched + (255 - stretched) * (u * u * (3 - 2 * u));
+      const c = smoothWhite <= 0 ? 0 : smoothWhite >= 255 ? 255 : (smoothWhite + 0.5) | 0;
+      grayLut[v] = toneLut[c];
+    }
     for (let i = 0; i < data.length; i += 4) {
-      const r = toneLut[data[i]];
-      const g = toneLut[data[i + 1]];
-      const b = toneLut[data[i + 2]];
-      const lum = (r * 77 + g * 150 + b * 29) >> 8;
-      const out = lum > 224 ? 255 : lum;
+      const lum = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
+      const out = grayLut[lum];
       data[i] = out;
       data[i + 1] = out;
       data[i + 2] = out;
@@ -959,7 +973,10 @@ export function applyScanEnhancement(
   } else if (opts.filter === 'magic') {
     const magicLut = new Uint8Array(256);
     for (let v = 0; v < 256; v++) {
-      const mv = 1.24 * (v - 128) + 132;
+      const blackLifted = Math.max(0, ((v - 10) / 236) * 255);
+      const u = blackLifted <= 198 ? 0 : blackLifted >= 242 ? 1 : (blackLifted - 198) / 44;
+      const lifted = blackLifted + (255 - blackLifted) * (u * u * (3 - 2 * u));
+      const mv = 1.18 * (lifted - 128) + 128;
       const clamped = mv <= 0 ? 0 : mv >= 255 ? 255 : (mv + 0.5) | 0;
       magicLut[v] = toneLut[clamped];
     }
@@ -976,30 +993,38 @@ export function applyScanEnhancement(
       data[i + 2] = sb <= 0 ? 0 : sb >= 255 ? 255 : sb | 0;
     }
   } else if (opts.filter === 'docPro') {
+    // Continuous S-curve + smooth Hermite white paper floor: crisp deep ink & pure white background with zero halos
+    const docLut = new Uint8Array(256);
+    for (let v = 0; v < 256; v++) {
+      const stretched = Math.max(0, Math.min(255, ((v - 14) / 226) * 255));
+      const midPunch = Math.max(0, Math.min(255, 1.16 * (stretched - 118) + 114));
+      const u = midPunch <= 196 ? 0 : midPunch >= 240 ? 1 : (midPunch - 196) / 44;
+      const smoothLift = u * u * (3 - 2 * u);
+      const out = midPunch + (255 - midPunch) * smoothLift;
+      docLut[v] = toneLut[out <= 0 ? 0 : out >= 255 ? 255 : (out + 0.5) | 0];
+    }
     for (let i = 0; i < data.length; i += 4) {
-      let r = data[i];
-      let g = data[i + 1];
-      let b = data[i + 2];
+      const r = docLut[data[i]];
+      const g = docLut[data[i + 1]];
+      const b = docLut[data[i + 2]];
       const lum = (r * 77 + g * 150 + b * 29) >> 8;
-      if (lum > 220) {
-        const lift = Math.min(1, (lum - 220) * 0.0416667);
-        r = (r + (255 - r) * lift) | 0;
-        g = (g + (255 - g) * lift) | 0;
-        b = (b + (255 - b) * lift) | 0;
-      } else {
-        r = (1.2 * (r - 128) + 120) | 0;
-        g = (1.2 * (g - 128) + 120) | 0;
-        b = (1.2 * (b - 128) + 120) | 0;
-        r = r < 0 ? 0 : r > 255 ? 255 : r;
-        g = g < 0 ? 0 : g > 255 ? 255 : g;
-        b = b < 0 ? 0 : b > 255 ? 255 : b;
-      }
-      data[i] = toneLut[r];
-      data[i + 1] = toneLut[g];
-      data[i + 2] = toneLut[b];
+      // Preserve crisp ink/stamp saturation while keeping near-white paper pure neutral
+      const satBoost = lum > 230 ? 1 : 1.08;
+      const sr = lum + (r - lum) * satBoost;
+      const sg = lum + (g - lum) * satBoost;
+      const sb = lum + (b - lum) * satBoost;
+      data[i] = sr < 0 ? 0 : sr > 255 ? 255 : sr | 0;
+      data[i + 1] = sg < 0 ? 0 : sg > 255 ? 255 : sg | 0;
+      data[i + 2] = sb < 0 ? 0 : sb > 255 ? 255 : sb | 0;
     }
   } else {
-    // cleanNotes
+    // cleanNotes: smooth chroma-aware paper cleaning + deep ink contrast with zero halo artifacts
+    const notesLut = new Uint8Array(256);
+    for (let v = 0; v < 256; v++) {
+      const stretched = Math.max(0, Math.min(255, ((v - 16) / 224) * 255));
+      const inkBoost = Math.max(0, Math.min(255, 1.24 * (stretched - 122) + 115));
+      notesLut[v] = toneLut[(inkBoost + 0.5) | 0];
+    }
     for (let i = 0; i < data.length; i += 4) {
       let r = data[i];
       let g = data[i + 1];
@@ -1007,33 +1032,33 @@ export function applyScanEnhancement(
       const lum = (r * 77 + g * 150 + b * 29) >> 8;
       const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
       const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
-      if (lum > 192 && maxC - minC < 28) {
-        const lift = Math.min(1, (lum - 192) * 0.0384615);
-        r = (r + (255 - r) * lift) | 0;
-        g = (g + (255 - g) * lift) | 0;
-        b = (b + (255 - b) * lift) | 0;
-      } else {
-        r = 1.28 * (r - 124) + 116;
-        g = 1.28 * (g - 124) + 116;
-        b = 1.28 * (b - 124) + 116;
-        const nLum = 0.299 * r + 0.587 * g + 0.114 * b;
-        r = (nLum + (r - nLum) * 1.18) | 0;
-        g = (nLum + (g - nLum) * 1.18) | 0;
-        b = (nLum + (b - nLum) * 1.18) | 0;
-        r = r < 0 ? 0 : r > 255 ? 255 : r;
-        g = g < 0 ? 0 : g > 255 ? 255 : g;
-        b = b < 0 ? 0 : b > 255 ? 255 : b;
-      }
-      data[i] = toneLut[r];
-      data[i + 1] = toneLut[g];
-      data[i + 2] = toneLut[b];
+      const chroma = maxC - minC;
+
+      const uLum = lum <= 180 ? 0 : lum >= 228 ? 1 : (lum - 180) / 48;
+      const uChroma = chroma >= 40 ? 0 : chroma <= 14 ? 1 : 1 - (chroma - 14) / 26;
+      const whiteMask = uLum * uLum * (3 - 2 * uLum) * (uChroma * uChroma * (3 - 2 * uChroma));
+
+      r = notesLut[r];
+      g = notesLut[g];
+      b = notesLut[b];
+      const nLum = (r * 77 + g * 150 + b * 29) >> 8;
+      const sr = nLum + (r - nLum) * 1.15;
+      const sg = nLum + (g - nLum) * 1.15;
+      const sb = nLum + (b - nLum) * 1.15;
+
+      const fr = sr + (255 - sr) * whiteMask;
+      const fg = sg + (255 - sg) * whiteMask;
+      const fb = sb + (255 - sb) * whiteMask;
+      data[i] = fr < 0 ? 0 : fr > 255 ? 255 : fr | 0;
+      data[i + 1] = fg < 0 ? 0 : fg > 255 ? 255 : fg | 0;
+      data[i + 2] = fb < 0 ? 0 : fb > 255 ? 255 : fb | 0;
     }
   }
 
   const effectiveSharpen: SharpenLevel =
     opts.sharpenLevel ?? (opts.sharpen ? 'normal' : 'off');
   if (effectiveSharpen !== 'off') {
-    // Fast luminance-channel edge-thresholded unsharp mask (~3.5x faster than per-RGB-channel 3x3 convolution)
+    // Two-purpose Gaussian pass: suppresses flat-paper ISO grain while crisply sharpening true ink strokes
     const totalPx = w * h;
     const lumBuf = new Uint8Array(totalPx);
     for (let i = 0; i < totalPx; i++) {
@@ -1043,12 +1068,13 @@ export function applyScanEnhancement(
     const amount =
       effectiveSharpen === 'ultra'
         ? opts.filter === 'bw'
-          ? 0.78
-          : 1.08
+          ? 0.9
+          : 1.22
         : opts.filter === 'bw'
-        ? 0.5
-        : 0.72;
-    const edgeThresh = effectiveSharpen === 'ultra' ? 4 : 6;
+        ? 0.6
+        : 0.85;
+    const edgeThresh = effectiveSharpen === 'ultra' ? 3 : 5;
+    const denoisePaper = opts.filter !== 'bw';
     for (let y = 1; y < h - 1; y++) {
       const yOff = y * w;
       const ymOff = yOff - w;
@@ -1077,6 +1103,18 @@ export function applyScanEnhancement(
           data[idx] = r < 0 ? 0 : r > 255 ? 255 : r;
           data[idx + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
           data[idx + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+        } else if (denoisePaper && detail !== 0 && origLum > 80) {
+          // Mildly damp sensor speckle on smooth paper areas without softening ink edges
+          const damp = (-detail * 0.28) | 0;
+          if (damp !== 0) {
+            const idx = p * 4;
+            const r = data[idx] + damp;
+            const g = data[idx + 1] + damp;
+            const b = data[idx + 2] + damp;
+            data[idx] = r < 0 ? 0 : r > 255 ? 255 : r;
+            data[idx + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+            data[idx + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+          }
         }
       }
     }
@@ -1086,7 +1124,7 @@ export function applyScanEnhancement(
   if (opts.outputFormat === 'png') {
     return canvas.toDataURL('image/png');
   }
-  return canvas.toDataURL('image/jpeg', opts.jpegQuality ?? 0.94);
+  return canvas.toDataURL('image/jpeg', opts.jpegQuality ?? 0.95);
 }
 
 /**

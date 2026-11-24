@@ -98,6 +98,7 @@ interface ScannedPageItem {
   skewDeg: number;
   processedUrl: string;
   needsFullResSync?: boolean;
+  needsFullResWarp?: boolean;
 }
 
 type DragTarget =
@@ -125,7 +126,7 @@ function renderRotatedPreviewUrl(
 ): string {
   const rot = ((rotation % 360) + 360) % 360;
   if (rot === 0) {
-    return sourceCanvas.toDataURL('image/jpeg', 0.88);
+    return sourceCanvas.toDataURL('image/jpeg', 0.92);
   }
   const swap = rot === 90 || rot === 270;
   const c = document.createElement('canvas');
@@ -328,9 +329,17 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       }
       streamRef.current = stream;
       const track = stream.getVideoTracks()?.[0];
-      const caps = track?.getCapabilities?.() as { torch?: boolean } | undefined;
+      const caps = track?.getCapabilities?.() as { torch?: boolean; focusMode?: string[] } | undefined;
       setTorchSupported(Boolean(caps?.torch));
       setTorchOn(false);
+      // Request continuous autofocus where supported so live stream frames stay razor-sharp
+      if (track && caps?.focusMode?.includes('continuous')) {
+        void track
+          .applyConstraints({
+            advanced: [{ focusMode: 'continuous' } as unknown as MediaTrackConstraintSet],
+          })
+          .catch(() => {});
+      }
       setCameraActive(true);
       setStep('capture');
       setTimeout(() => {
@@ -338,7 +347,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           videoRef.current.srcObject = stream;
           videoRef.current.play().catch(() => {});
         }
-      }, 60);
+      }, 40);
     } catch {
       setCameraError(
         language === 'bn'
@@ -354,13 +363,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     corners: [Point2D, Point2D, Point2D, Point2D],
     sideLocked: { top: boolean; right: boolean; bottom: boolean; left: boolean },
     tier: ScanResolutionTier,
-    deferFullRes = false
+    deferFullRes = false,
+    deferFullResWarp = false
   ): ScannedPageItem => {
     const chosenFilter = initialFilter;
     const shadowClean = getDefaultShadowForFilter(chosenFilter);
     const sharpenLevel: SharpenLevel = 'normal';
-    const previewCanvas = createScanPreviewCanvas(warped, 860);
-    const rawPreviewCanvas = createScanPreviewCanvas(rawCanvas, 900);
+    const previewCanvas = createScanPreviewCanvas(warped, 1280);
+    const rawPreviewCanvas = createScanPreviewCanvas(rawCanvas, 1280);
     const enhanceTarget = deferFullRes ? previewCanvas : warped;
     const processedUrl = applyScanEnhancement(enhanceTarget, {
       filter: chosenFilter,
@@ -371,12 +381,12 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       sharpenLevel,
       rotation: 0,
       skewDeg: 0,
-      jpegQuality: deferFullRes ? 0.88 : tier === 'ultra' ? 0.95 : 0.92,
+      jpegQuality: deferFullRes ? 0.9 : tier === 'ultra' ? 0.96 : 0.94,
     });
     return {
       id: `scan_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       rawCanvas,
-      rawPreviewUrl: rawPreviewCanvas.toDataURL('image/jpeg', 0.82),
+      rawPreviewUrl: rawPreviewCanvas.toDataURL('image/jpeg', 0.88),
       warpedCanvas: warped,
       previewCanvas,
       warpedOriginalUrl: '',
@@ -392,6 +402,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       skewDeg: 0,
       processedUrl,
       needsFullResSync: deferFullRes,
+      needsFullResWarp: deferFullResWarp,
     };
   };
 
@@ -423,19 +434,19 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         };
 
     const nativeMax = Math.max(rawCanvas.width, rawCanvas.height);
-    const warped = perspectiveWarpCanvas(rawCanvas, detected.corners, {
-      maxDim: targetMaxDim,
-      allowUpscale: tier === 'ultra' && nativeMax < 1400,
-      bicubic: false,
-    });
 
     // Guided 2-sided ID Card Mode -> capture Front, then Back -> combine cleanly on 1 A4 sheet
     if (scanMode === 'idCard' && retakeTargetIdx === null) {
+      const warped = perspectiveWarpCanvas(rawCanvas, detected.corners, {
+        maxDim: Math.min(2000, targetMaxDim),
+        allowUpscale: tier === 'ultra' && nativeMax < 1200,
+        bicubic: true,
+      });
       const currentFront = idFrontRef.current;
       if (!currentFront) {
         setIdFrontState({
           canvas: warped,
-          thumbUrl: warped.toDataURL('image/jpeg', 0.8),
+          thumbUrl: warped.toDataURL('image/jpeg', 0.86),
         });
         emitAppToast({
           message: t.scanner.idBackPrompt,
@@ -471,6 +482,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
     // Book Spread 2-page Auto Split
     if (scanMode === 'book' && retakeTargetIdx === null) {
+      const warped = perspectiveWarpCanvas(rawCanvas, detected.corners, {
+        maxDim: targetMaxDim,
+        allowUpscale: tier === 'ultra' && nativeMax < 1400,
+        bicubic: false,
+      });
       const { leftCanvas, rightCanvas } = splitBookSpreadCanvas(warped);
       const fullCorners: [Point2D, Point2D, Point2D, Point2D] = [
         { x: 0.01, y: 0.01 },
@@ -493,34 +509,70 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       return;
     }
 
-    const newItem = buildPageItemFromWarped(
-      rawCanvas,
-      warped,
-      detected.corners,
-      detected.sideLocked,
-      tier,
-      Boolean(options?.stayInCamera)
-    );
-
-    if (retakeTargetIdx !== null) {
-      const replaceAt = Math.max(0, Math.min(pages.length - 1, retakeTargetIdx));
-      setRetakeTargetIdx(null);
-      setPages((prev) => prev.map((p, i) => (i === replaceAt ? newItem : p)));
-      setActiveIdx(replaceAt);
-      stopCamera();
+    // Single-shot mode opens Crop immediately: skip heavy warp/enhancement until user applies crop (<25ms transition)
+    if (!options?.stayInCamera) {
+      const rawPreviewCanvas = createScanPreviewCanvas(rawCanvas, 1280);
+      const chosenFilter = initialFilter;
+      const deferredItem: ScannedPageItem = {
+        id: `scan_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        rawCanvas,
+        rawPreviewUrl: rawPreviewCanvas.toDataURL('image/jpeg', 0.88),
+        warpedCanvas: rawPreviewCanvas,
+        previewCanvas: rawPreviewCanvas,
+        warpedOriginalUrl: '',
+        corners: detected.corners,
+        sideLocked: detected.sideLocked,
+        filter: chosenFilter,
+        brightness: 0,
+        contrast: 8,
+        shadowClean: getDefaultShadowForFilter(chosenFilter),
+        sharpen: true,
+        sharpenLevel: 'normal',
+        rotation: 0,
+        skewDeg: 0,
+        processedUrl: rawPreviewCanvas.toDataURL('image/jpeg', 0.86),
+        needsFullResSync: true,
+        needsFullResWarp: true,
+      };
+      if (retakeTargetIdx !== null) {
+        const replaceAt = Math.max(0, Math.min(pages.length - 1, retakeTargetIdx));
+        setRetakeTargetIdx(null);
+        setPages((prev) => prev.map((p, i) => (i === replaceAt ? deferredItem : p)));
+        setActiveIdx(replaceAt);
+        stopCamera();
+        setStep('crop');
+        return;
+      }
+      setPages((prev) => {
+        const next = [...prev, deferredItem];
+        setActiveIdx(next.length - 1);
+        return next;
+      });
       setStep('crop');
       return;
     }
+
+    // Continuous/batch mode: snap ultra-fast preview warp (~18ms), promote to full bicubic 300 DPI automatically in Review
+    const fastWarped = perspectiveWarpCanvas(rawCanvas, detected.corners, {
+      maxDim: 960,
+      allowUpscale: false,
+      bicubic: false,
+    });
+    const newItem = buildPageItemFromWarped(
+      rawCanvas,
+      fastWarped,
+      detected.corners,
+      detected.sideLocked,
+      tier,
+      true,
+      true
+    );
 
     setPages((prev) => {
       const next = [...prev, newItem];
       setActiveIdx(next.length - 1);
       return next;
     });
-
-    if (!options?.stayInCamera) {
-      setStep('crop');
-    }
   };
 
   const captureFromVideo = async () => {
@@ -528,61 +580,63 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     if (!video || !video.videoWidth || !video.videoHeight || capturing) return;
     setCapturing(true);
     const lockedHint = smoothedBoundsRef.current;
-    const maxCap = getResolutionMaxDim(resolutionTier);
+    // Preserve full optical camera detail (up to 3840px) so cropped sheets retain maximum DPI
+    const rawCap = Math.max(3840, getResolutionMaxDim(resolutionTier));
 
     try {
       let c: HTMLCanvasElement | null = null;
 
-      // Attempt native full-sensor ImageCapture.takePhoto() when available on track
-      const track = streamRef.current?.getVideoTracks()?.[0];
-      const ImageCaptureCtor = (
-        window as unknown as {
-          ImageCapture?: new (track: MediaStreamTrack) => {
-            takePhoto?: () => Promise<Blob>;
-          };
-        }
-      ).ImageCapture;
-
-      if (track && ImageCaptureCtor) {
-        try {
-          const ic = new ImageCaptureCtor(track);
-          if (typeof ic.takePhoto === 'function') {
-            const blob = await ic.takePhoto();
-            const bitmapUrl = URL.createObjectURL(blob);
-            try {
-              const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-                const im = new Image();
-                im.onload = () => resolve(im);
-                im.onerror = () => reject(new Error('ImageCapture decode failed'));
-                im.src = bitmapUrl;
-              });
-              let cw = img.naturalWidth || video.videoWidth;
-              let ch = img.naturalHeight || video.videoHeight;
-              if (cw > maxCap || ch > maxCap) {
-                const s = maxCap / Math.max(cw, ch);
-                cw = Math.round(cw * s);
-                ch = Math.round(ch * s);
-              }
-              c = document.createElement('canvas');
-              c.width = cw;
-              c.height = ch;
-              c.getContext('2d')!.drawImage(img, 0, 0, cw, ch);
-            } finally {
-              URL.revokeObjectURL(bitmapUrl);
-            }
+      // Instant zero-lag UHD stream capture when video feed already delivers HD/4K (>=960px);
+      // avoids multi-second hardware takePhoto() autofocus/flash shutter pauses.
+      if (video.videoWidth < 960) {
+        const track = streamRef.current?.getVideoTracks()?.[0];
+        const ImageCaptureCtor = (
+          window as unknown as {
+            ImageCapture?: new (track: MediaStreamTrack) => {
+              takePhoto?: () => Promise<Blob>;
+            };
           }
-        } catch {
-          c = null;
+        ).ImageCapture;
+
+        if (track && ImageCaptureCtor) {
+          try {
+            const ic = new ImageCaptureCtor(track);
+            if (typeof ic.takePhoto === 'function') {
+              const blob = await Promise.race<Blob | null>([
+                ic.takePhoto(),
+                new Promise<null>((resolve) => setTimeout(() => resolve(null), 700)),
+              ]);
+              if (blob) {
+                const bitmap =
+                  typeof createImageBitmap === 'function' ? await createImageBitmap(blob) : null;
+                if (bitmap) {
+                  let cw = bitmap.width;
+                  let ch = bitmap.height;
+                  if (cw > rawCap || ch > rawCap) {
+                    const s = rawCap / Math.max(cw, ch);
+                    cw = Math.round(cw * s);
+                    ch = Math.round(ch * s);
+                  }
+                  c = document.createElement('canvas');
+                  c.width = cw;
+                  c.height = ch;
+                  c.getContext('2d')!.drawImage(bitmap, 0, 0, cw, ch);
+                  bitmap.close?.();
+                }
+              }
+            }
+          } catch {
+            c = null;
+          }
         }
       }
 
-      // Fallback: full-resolution live video stream frame capture (up to 3508px)
       if (!c) {
         c = document.createElement('canvas');
         let cw = video.videoWidth;
         let ch = video.videoHeight;
-        if (cw > maxCap || ch > maxCap) {
-          const s = maxCap / Math.max(cw, ch);
+        if (cw > rawCap || ch > rawCap) {
+          const s = rawCap / Math.max(cw, ch);
           cw = Math.round(cw * s);
           ch = Math.round(ch * s);
         }
@@ -592,19 +646,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       }
 
       setCaptureFlash(true);
-      setTimeout(() => setCaptureFlash(false), 160);
+      setTimeout(() => setCaptureFlash(false), 120);
       stableLockTicksRef.current = 0;
 
       const capturedCanvas = c;
       if (continuousMode) {
-        requestAnimationFrame(() => {
-          ingestSourceCanvas(capturedCanvas, { stayInCamera: true, hintBounds: lockedHint });
-        });
+        ingestSourceCanvas(capturedCanvas, { stayInCamera: true, hintBounds: lockedHint });
       } else {
         stopCamera();
-        requestAnimationFrame(() => {
-          ingestSourceCanvas(capturedCanvas, { stayInCamera: false, hintBounds: lockedHint });
-        });
+        ingestSourceCanvas(capturedCanvas, { stayInCamera: false, hintBounds: lockedHint });
       }
     } finally {
       setCapturing(false);
@@ -682,26 +732,37 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     e.target.value = '';
     if (!files.length) return;
     const isMultiBatch = files.length > 1;
-    const maxDim = Math.max(2480, getResolutionMaxDim(resolutionTier));
+    const maxDim = Math.max(3508, getResolutionMaxDim(resolutionTier));
 
     for (let idx = 0; idx < files.length; idx++) {
       const file = files[idx];
       try {
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result || ''));
-          reader.onerror = () => reject(new Error('Failed to read image'));
-          reader.readAsDataURL(file);
-        });
-        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-          const image = new Image();
-          image.onload = () => resolve(image);
-          image.onerror = () => reject(new Error('Failed to decode image'));
-          image.src = dataUrl;
-        });
+        let srcDrawable: CanvasImageSource;
+        let natW: number;
+        let natH: number;
+        let cleanup: (() => void) | null = null;
 
-        let w = img.naturalWidth || 1600;
-        let h = img.naturalHeight || 2200;
+        if (typeof createImageBitmap === 'function') {
+          const bitmap = await createImageBitmap(file);
+          srcDrawable = bitmap;
+          natW = bitmap.width;
+          natH = bitmap.height;
+          cleanup = () => bitmap.close?.();
+        } else {
+          const blobUrl = URL.createObjectURL(file);
+          const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+            const image = new Image();
+            image.onload = () => resolve(image);
+            image.onerror = () => reject(new Error('Failed to decode image'));
+            image.src = blobUrl;
+          }).finally(() => URL.revokeObjectURL(blobUrl));
+          srcDrawable = img;
+          natW = img.naturalWidth || 1600;
+          natH = img.naturalHeight || 2200;
+        }
+
+        let w = natW;
+        let h = natH;
         if (w > maxDim || h > maxDim) {
           const s = maxDim / Math.max(w, h);
           w = Math.round(w * s);
@@ -710,7 +771,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         const c = document.createElement('canvas');
         c.width = w;
         c.height = h;
-        c.getContext('2d')!.drawImage(img, 0, 0, w, h);
+        const ctx = c.getContext('2d')!;
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(srcDrawable, 0, 0, w, h);
+        cleanup?.();
         ingestSourceCanvas(c, { stayInCamera: isMultiBatch });
       } catch {
         // Skip unreadable image file without blocking batch
@@ -734,7 +799,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       sharpenLevel: p.sharpenLevel,
       rotation: p.rotation,
       skewDeg: p.skewDeg,
-      jpegQuality: tier === 'ultra' ? 0.95 : 0.92,
+      jpegQuality: tier === 'ultra' ? 0.96 : 0.94,
     });
 
   const ensureFullResPages = async (): Promise<ScannedPageItem[]> => {
@@ -743,26 +808,53 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       fullResTimerRef.current = null;
     }
     const current = pagesRef.current;
-    const anyDirty = current.some((p) => p.needsFullResSync);
+    const anyDirty = current.some((p) => p.needsFullResSync || p.needsFullResWarp);
     if (!anyDirty) return current;
+    const targetMaxDim = getResolutionMaxDim(resolutionTier);
     const updatedList: ScannedPageItem[] = [];
     for (let i = 0; i < current.length; i++) {
-      const p = current[i];
-      if (!p.needsFullResSync) {
+      let p = current[i];
+      if (!p.needsFullResSync && !p.needsFullResWarp) {
         updatedList.push(p);
         continue;
       }
       if (i > 0) await new Promise((r) => setTimeout(r, 0));
+      if (p.needsFullResWarp) {
+        const nativeMax = Math.max(p.rawCanvas.width, p.rawCanvas.height);
+        const warped = perspectiveWarpCanvas(p.rawCanvas, p.corners, {
+          maxDim: targetMaxDim,
+          allowUpscale: resolutionTier === 'ultra' && nativeMax < 1400,
+          bicubic: true,
+        });
+        p = {
+          ...p,
+          warpedCanvas: warped,
+          previewCanvas: createScanPreviewCanvas(warped, 1280),
+          warpedOriginalUrl: '',
+          needsFullResWarp: false,
+        };
+      }
       updatedList.push({
         ...p,
         processedUrl: renderPageFullResUrl(p, resolutionTier),
         needsFullResSync: false,
+        needsFullResWarp: false,
       });
     }
     pagesRef.current = updatedList;
     setPages(updatedList);
     return updatedList;
   };
+
+  // Automatically upgrade any fast-captured preview pages to full 300 DPI bicubic studio output upon entering Review
+  useEffect(() => {
+    if (step !== 'review') return;
+    if (!pagesRef.current.some((p) => p.needsFullResSync || p.needsFullResWarp)) return;
+    const id = setTimeout(() => {
+      void ensureFullResPages();
+    }, 65);
+    return () => clearTimeout(id);
+  }, [step, pages.length]);
 
   const reprocessActivePage = (
     patch: Partial<ScannedPageItem>,
@@ -780,16 +872,21 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     if (patch.sharpenLevel !== undefined) {
       updated.sharpen = patch.sharpenLevel !== 'off';
     }
-    if (patch.corners !== undefined || overrideTier !== undefined) {
+    const mustWarpFull =
+      patch.corners !== undefined ||
+      overrideTier !== undefined ||
+      (!fastInteractive && updated.needsFullResWarp);
+    if (mustWarpFull) {
       const nativeMax = Math.max(updated.rawCanvas.width, updated.rawCanvas.height);
       const warped = perspectiveWarpCanvas(updated.rawCanvas, updated.corners, {
         maxDim: getResolutionMaxDim(tier),
         allowUpscale: tier === 'ultra' && nativeMax < 1400,
-        bicubic: false,
+        bicubic: !fastInteractive,
       });
       updated.warpedCanvas = warped;
-      updated.previewCanvas = createScanPreviewCanvas(warped, 860);
+      updated.previewCanvas = createScanPreviewCanvas(warped, 1280);
       updated.warpedOriginalUrl = '';
+      updated.needsFullResWarp = fastInteractive ? updated.needsFullResWarp : false;
     } else if (patch.rotation !== undefined && compareOriginal) {
       updated.warpedOriginalUrl = renderRotatedPreviewUrl(updated.previewCanvas, updated.rotation);
     }
@@ -805,7 +902,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         sharpenLevel: updated.sharpenLevel,
         rotation: updated.rotation,
         skewDeg: updated.skewDeg,
-        jpegQuality: 0.88,
+        jpegQuality: 0.9,
       });
       updated.needsFullResSync = true;
 
@@ -821,14 +918,32 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       fullResTimerRef.current = setTimeout(() => {
         fullResTimerRef.current = null;
         const latest = pagesRef.current.find((p) => p.id === pageId);
-        if (!latest || !latest.needsFullResSync) return;
-        const fullUrl = renderPageFullResUrl(latest, tier);
+        if (!latest || (!latest.needsFullResSync && !latest.needsFullResWarp)) return;
+        let ready = latest;
+        if (ready.needsFullResWarp) {
+          const nativeMax = Math.max(ready.rawCanvas.width, ready.rawCanvas.height);
+          const warped = perspectiveWarpCanvas(ready.rawCanvas, ready.corners, {
+            maxDim: getResolutionMaxDim(tier),
+            allowUpscale: tier === 'ultra' && nativeMax < 1400,
+            bicubic: true,
+          });
+          ready = {
+            ...ready,
+            warpedCanvas: warped,
+            previewCanvas: createScanPreviewCanvas(warped, 1280),
+            warpedOriginalUrl: '',
+            needsFullResWarp: false,
+          };
+        }
+        const fullUrl = renderPageFullResUrl(ready, tier);
         setPages((prev) =>
           prev.map((p) =>
-            p.id === pageId ? { ...p, processedUrl: fullUrl, needsFullResSync: false } : p
+            p.id === pageId
+              ? { ...ready, processedUrl: fullUrl, needsFullResSync: false, needsFullResWarp: false }
+              : p
           )
         );
-      }, 190);
+      }, 180);
       return;
     }
 
@@ -838,6 +953,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     }
     updated.processedUrl = renderPageFullResUrl(updated, tier);
     updated.needsFullResSync = false;
+    updated.needsFullResWarp = false;
     setPages((prev) => prev.map((p, i) => (i === targetIdx ? updated : p)));
   };
 
@@ -854,14 +970,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       const warped = perspectiveWarpCanvas(p.rawCanvas, p.corners, {
         maxDim,
         allowUpscale: nextTier === 'ultra' && nativeMax < 1400,
-        bicubic: false,
+        bicubic: true,
       });
       const nextItem: ScannedPageItem = {
         ...p,
         warpedCanvas: warped,
-        previewCanvas: createScanPreviewCanvas(warped, 860),
+        previewCanvas: createScanPreviewCanvas(warped, 1280),
         warpedOriginalUrl: '',
         needsFullResSync: false,
+        needsFullResWarp: false,
       };
       nextItem.processedUrl = renderPageFullResUrl(nextItem, nextTier);
       rebuilt.push(nextItem);
@@ -1222,35 +1339,38 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
   const handleDownloadActiveHdImage = async () => {
     if (!activePage) return;
-    // Generate lossless PNG at current warped resolution for maximum print/image quality
-    const pngUrl = applyScanEnhancement(activePage.warpedCanvas, {
-      filter: activePage.filter,
-      brightness: activePage.brightness,
-      contrast: activePage.contrast,
-      shadowClean: activePage.shadowClean,
-      sharpen: activePage.sharpenLevel !== 'off',
-      sharpenLevel: activePage.sharpenLevel,
-      rotation: activePage.rotation,
-      skewDeg: activePage.skewDeg,
+    const readyPages = await ensureFullResPages();
+    const target = readyPages[activeIdx] ?? activePage;
+    // Generate lossless PNG at full bicubic warped resolution for maximum print/image quality
+    const pngUrl = applyScanEnhancement(target.warpedCanvas, {
+      filter: target.filter,
+      brightness: target.brightness,
+      contrast: target.contrast,
+      shadowClean: target.shadowClean,
+      sharpen: target.sharpenLevel !== 'off',
+      sharpenLevel: target.sharpenLevel,
+      rotation: target.rotation,
+      skewDeg: target.skewDeg,
       outputFormat: 'png',
     });
     const base = (docTitle.trim() || 'Scanned_Page')
       .replace(/\.pdf$/i, '')
       .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_');
     const filename =
-      pages.length > 1 ? `${base}_Page_${activeIdx + 1}.png` : `${base}.png`;
+      readyPages.length > 1 ? `${base}_Page_${activeIdx + 1}.png` : `${base}.png`;
     await saveBufferToDeviceStorage(dataUrlToBuffer(pngUrl), filename, 'image/png');
   };
 
   const handleDownloadAllHdImages = async () => {
-    if (pages.length === 0 || saving) return;
+    if (pagesRef.current.length === 0 || saving) return;
     setSaving(true);
     try {
+      const readyPages = await ensureFullResPages();
       const base = (docTitle.trim() || 'Scanned_Page')
         .replace(/\.pdf$/i, '')
         .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_');
-      for (let i = 0; i < pages.length; i++) {
-        const p = pages[i];
+      for (let i = 0; i < readyPages.length; i++) {
+        const p = readyPages[i];
         const pngUrl = applyScanEnhancement(p.warpedCanvas, {
           filter: p.filter,
           brightness: p.brightness,

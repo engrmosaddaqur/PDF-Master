@@ -2083,6 +2083,77 @@ export async function rotateAllPages(
   return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
 }
 
+export interface PdfPageCropInsets {
+  topPct: number; // 0..0.92 inset from visual top
+  rightPct: number; // 0..0.92 inset from visual right
+  bottomPct: number; // 0..0.92 inset from visual bottom
+  leftPct: number; // 0..0.92 inset from visual left
+}
+
+export async function cropPdfPages(
+  buf: ArrayBuffer,
+  insets: PdfPageCropInsets,
+  pageNumbers1Based?: number[]
+): Promise<ArrayBuffer> {
+  const left = Math.max(0, Math.min(0.9, insets.leftPct));
+  const right = Math.max(0, Math.min(0.9 - left, insets.rightPct));
+  const top = Math.max(0, Math.min(0.9, insets.topPct));
+  const bottom = Math.max(0, Math.min(0.9 - top, insets.bottomPct));
+  const remainW = Math.max(0.08, 1 - left - right);
+  const remainH = Math.max(0.08, 1 - top - bottom);
+
+  const doc = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
+  const targetSet =
+    pageNumbers1Based && pageNumbers1Based.length > 0 ? new Set(pageNumbers1Based) : null;
+
+  doc.getPages().forEach((page, idx) => {
+    if (targetSet && !targetSet.has(idx + 1)) return;
+    const cropBox = page.getCropBox();
+    const mediaBox = page.getMediaBox();
+    const useCrop = cropBox && cropBox.width > 1 && cropBox.height > 1;
+    const bx = useCrop ? cropBox.x : mediaBox.x;
+    const by = useCrop ? cropBox.y : mediaBox.y;
+    const bw = useCrop ? cropBox.width : mediaBox.width;
+    const bh = useCrop ? cropBox.height : mediaBox.height;
+    const rot = ((page.getRotation().angle % 360) + 360) % 360;
+
+    let newX = bx;
+    let newY = by;
+    let newW = bw;
+    let newH = bh;
+
+    if (rot === 90) {
+      newX = bx + top * bw;
+      newY = by + left * bh;
+      newW = remainH * bw;
+      newH = remainW * bh;
+    } else if (rot === 180) {
+      newX = bx + right * bw;
+      newY = by + top * bh;
+      newW = remainW * bw;
+      newH = remainH * bh;
+    } else if (rot === 270) {
+      newX = bx + bottom * bw;
+      newY = by + right * bh;
+      newW = remainH * bw;
+      newH = remainW * bh;
+    } else {
+      newX = bx + left * bw;
+      newY = by + bottom * bh;
+      newW = remainW * bw;
+      newH = remainH * bh;
+    }
+
+    const safeW = Math.max(16, newW);
+    const safeH = Math.max(16, newH);
+    page.setCropBox(newX, newY, safeW, safeH);
+    page.setMediaBox(newX, newY, safeW, safeH);
+  });
+
+  const out = await doc.save();
+  return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+}
+
 export async function resizePdfPages(
   buf: ArrayBuffer,
   paperSize: PaperSizeKey,

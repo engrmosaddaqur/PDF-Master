@@ -3,10 +3,12 @@ import {
   ArrowLeft,
   Bookmark,
   BookOpen,
+  Check,
   CheckSquare,
   ChevronLeft,
   ChevronRight,
   Copy,
+  Crop,
   Download,
   Edit3,
   FileCheck2,
@@ -15,13 +17,16 @@ import {
   Home,
   Layers,
   ListTree,
+  Loader2,
   Maximize2,
   Minimize2,
   Moon,
   MoreVertical,
+  RotateCcw,
   RotateCw,
   Search,
   Share2,
+  Sparkles,
   Sun,
   TextCursorInput,
   ZoomIn,
@@ -40,6 +45,7 @@ import {
   applyPdfFormFieldValues,
   cancelCanvasRender,
   cloneBuffer,
+  cropPdfPages,
   extractDocumentPagesText,
   extractPageTextBoxes,
   extractPdfFormFields,
@@ -49,6 +55,7 @@ import {
   type PdfOutlineEntry,
   renderPageThumbnail,
   renderPageToCanvas,
+  renderPageToDataUrl,
   rotateAllPages,
 } from '../services/pdfEngine';
 import {
@@ -519,6 +526,22 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
   const [savingForm, setSavingForm] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
 
+  // Interactive PDF Page Crop modal
+  const [showCropModal, setShowCropModal] = useState(false);
+  const [cropPageNum, setCropPageNum] = useState(initialPage);
+  const [cropPreviewUrl, setCropPreviewUrl] = useState<string | null>(null);
+  const [cropLoadingPreview, setCropLoadingPreview] = useState(false);
+  const [cropBox, setCropBox] = useState({ left: 0.04, top: 0.04, right: 0.96, bottom: 0.96 });
+  const [cropScope, setCropScope] = useState<'current' | 'all'>('current');
+  const [applyingCrop, setApplyingCrop] = useState(false);
+  const cropStageRef = useRef<HTMLDivElement | null>(null);
+  const cropDragRef = useRef<{
+    handle: 'move' | 'tl' | 'tr' | 'br' | 'bl' | 't' | 'r' | 'b' | 'l';
+    startX: number;
+    startY: number;
+    origBox: { left: number; top: number; right: number; bottom: number };
+  } | null>(null);
+
   const viewerRootRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const scrollContentRef = useRef<HTMLDivElement | null>(null);
@@ -749,10 +772,30 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     [doc.pageCount, viewMode]
   );
 
+  // Render preview image whenever Page Crop modal opens or target page changes
+  useEffect(() => {
+    if (!showCropModal) return;
+    let active = true;
+    setCropLoadingPreview(true);
+    renderPageToDataUrl(doc.pdfBytes, cropPageNum, 1.5, 'image/jpeg')
+      .then((url) => {
+        if (active) setCropPreviewUrl(url);
+      })
+      .catch(() => {
+        if (active) setCropPreviewUrl(null);
+      })
+      .finally(() => {
+        if (active) setCropLoadingPreview(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [showCropModal, cropPageNum, doc.pdfBytes]);
+
   // Keyboard arrow / PageUp / PageDown / Home / End navigation
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (showTextModal || showNavDrawer || showFormListModal) return;
+      if (showTextModal || showNavDrawer || showFormListModal || showCropModal) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -856,6 +899,176 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
       updatedAt: Date.now(),
     });
     setExtraRotation(0);
+  };
+
+  const openCropModal = () => {
+    setCropPageNum(currentPage);
+    setCropBox({ left: 0.04, top: 0.04, right: 0.96, bottom: 0.96 });
+    setCropScope(doc.pageCount === 1 ? 'all' : 'current');
+    setShowCropModal(true);
+  };
+
+  const handleAutoTrimMargins = async () => {
+    if (!cropPreviewUrl) return;
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const im = new Image();
+        im.onload = () => resolve(im);
+        im.onerror = () => reject(new Error('Preview load failed'));
+        im.src = cropPreviewUrl;
+      });
+      const maxProbe = 320;
+      const scale = Math.min(1, maxProbe / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+      const pw = Math.max(24, Math.round((img.naturalWidth || 300) * scale));
+      const ph = Math.max(24, Math.round((img.naturalHeight || 400) * scale));
+      const c = document.createElement('canvas');
+      c.width = pw;
+      c.height = ph;
+      const ctx = c.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return;
+      ctx.drawImage(img, 0, 0, pw, ph);
+      const data = ctx.getImageData(0, 0, pw, ph).data;
+
+      let minX = pw;
+      let maxX = 0;
+      let minY = ph;
+      let maxY = 0;
+      let hitCount = 0;
+
+      for (let y = 0; y < ph; y++) {
+        for (let x = 0; x < pw; x++) {
+          const i = (y * pw + x) * 4;
+          const lum = data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114;
+          if (lum < 240) {
+            hitCount++;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+
+      if (hitCount < 12 || maxX <= minX || maxY <= minY) {
+        setCropBox({ left: 0.05, top: 0.05, right: 0.95, bottom: 0.95 });
+        return;
+      }
+
+      const pad = 0.025;
+      const left = Math.max(0, minX / pw - pad);
+      const right = Math.min(1, (maxX + 1) / pw + pad);
+      const top = Math.max(0, minY / ph - pad);
+      const bottom = Math.min(1, (maxY + 1) / ph + pad);
+
+      if (right - left < 0.14 || bottom - top < 0.14) {
+        setCropBox({ left: 0.05, top: 0.05, right: 0.95, bottom: 0.95 });
+        return;
+      }
+      setCropBox({ left, top, right, bottom });
+    } catch {
+      setCropBox({ left: 0.05, top: 0.05, right: 0.95, bottom: 0.95 });
+    }
+  };
+
+  const handleCropStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = cropDragRef.current;
+    const stage = cropStageRef.current;
+    if (!drag || !stage) return;
+    const rect = stage.getBoundingClientRect();
+    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+    const minSpan = 0.1;
+    const { origBox, handle } = drag;
+    const dx = nx - drag.startX;
+    const dy = ny - drag.startY;
+
+    if (handle === 'move') {
+      const bw = origBox.right - origBox.left;
+      const bh = origBox.bottom - origBox.top;
+      const nextLeft = Math.max(0, Math.min(1 - bw, origBox.left + dx));
+      const nextTop = Math.max(0, Math.min(1 - bh, origBox.top + dy));
+      setCropBox({
+        left: nextLeft,
+        top: nextTop,
+        right: nextLeft + bw,
+        bottom: nextTop + bh,
+      });
+      return;
+    }
+
+    let { left, top, right, bottom } = origBox;
+    if (handle === 'tl' || handle === 'bl' || handle === 'l') {
+      left = Math.max(0, Math.min(right - minSpan, nx));
+    }
+    if (handle === 'tr' || handle === 'br' || handle === 'r') {
+      right = Math.min(1, Math.max(left + minSpan, nx));
+    }
+    if (handle === 'tl' || handle === 'tr' || handle === 't') {
+      top = Math.max(0, Math.min(bottom - minSpan, ny));
+    }
+    if (handle === 'bl' || handle === 'br' || handle === 'b') {
+      bottom = Math.min(1, Math.max(top + minSpan, ny));
+    }
+    setCropBox({ left, top, right, bottom });
+  };
+
+  const handleApplyPdfCrop = async () => {
+    if (applyingCrop) return;
+    setApplyingCrop(true);
+    try {
+      const insets = {
+        leftPct: cropBox.left,
+        topPct: cropBox.top,
+        rightPct: Math.max(0, 1 - cropBox.right),
+        bottomPct: Math.max(0, 1 - cropBox.bottom),
+      };
+      const targetPages = cropScope === 'current' ? [cropPageNum] : undefined;
+      const croppedBytes = await cropPdfPages(doc.pdfBytes, insets, targetPages);
+      const thumb = await renderPageThumbnail(croppedBytes, 1, 200).catch(
+        () => doc.thumbnailDataUrl
+      );
+      const now = Date.now();
+      const note =
+        cropScope === 'all'
+          ? `Cropped all ${doc.pageCount} page(s)`
+          : `Cropped page ${cropPageNum}`;
+      await onUpdateDoc({
+        ...doc,
+        origin: 'edited',
+        updatedAt: now,
+        lastReadPage: cropPageNum,
+        sizeBytes: croppedBytes.byteLength,
+        thumbnailDataUrl: thumb,
+        pdfBytes: cloneBuffer(croppedBytes),
+        basePdfBytes: undefined,
+        editorState: undefined,
+        versions: [
+          {
+            id: `ver_${now}`,
+            timestamp: now,
+            note,
+            sizeBytes: croppedBytes.byteLength,
+            pdfBytes: cloneBuffer(croppedBytes),
+          },
+          ...doc.versions,
+        ],
+      });
+      setShowCropModal(false);
+      emitAppToast({
+        message:
+          language === 'bn'
+            ? 'পিডিএফ পেজ সফলভাবে ক্রপ হয়েছে।'
+            : 'PDF page cropped successfully.',
+        variant: 'success',
+      });
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to crop PDF page.',
+        variant: 'error',
+      });
+    } finally {
+      setApplyingCrop(false);
+    }
   };
 
   const handleFitWidth = () => {
@@ -1159,6 +1372,18 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
                     type="button"
                     onClick={() => {
                       setShowMoreMenu(false);
+                      openCropModal();
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1A243B] flex items-center gap-2.5"
+                  >
+                    <Crop className="w-4 h-4 text-cyan-500 shrink-0" />
+                    <span>{t.viewer.cropPage}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMoreMenu(false);
                       setShowTextModal(true);
                     }}
                     className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1A243B] flex items-center gap-2.5"
@@ -1393,6 +1618,13 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
           >
             <RotateCw className="w-3.5 h-3.5" />
             {t.viewer.rotate}
+          </button>
+          <button
+            onClick={openCropModal}
+            className="px-2.5 min-h-[36px] rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-cyan-50 dark:hover:bg-cyan-950/50 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1 whitespace-nowrap shrink-0"
+          >
+            <Crop className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+            {t.viewer.cropPage}
           </button>
           <button
             onClick={() => setShowTextModal(true)}
@@ -1846,6 +2078,306 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
                     ? 'কপি হয়েছে'
                     : 'Copied to Clipboard'
                   : t.viewer.copyText}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Interactive PDF Page Crop Modal */}
+      {showCropModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4"
+          onClick={() => !applyingCrop && setShowCropModal(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xl rounded-t-3xl sm:rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 shadow-2xl max-h-[92vh] flex flex-col gap-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="font-display text-base font-bold text-[#142B4A] dark:text-white flex items-center gap-2">
+                  <Crop className="w-4 h-4 text-[#06B6D4]" />
+                  <span>{t.viewer.cropPage}</span>
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {language === 'bn'
+                    ? 'প্রান্ত বা কোণা টেনে অবাঞ্ছিত মার্জিন কেটে নিন'
+                    : 'Drag corners or edges to trim unwanted page margins'}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={applyingCrop}
+                onClick={() => setShowCropModal(false)}
+                aria-label="Close crop modal"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Scope & Page Switcher */}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              {doc.pageCount > 1 ? (
+                <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setCropScope('current')}
+                    className={`px-2.5 py-1.5 rounded-lg font-semibold transition-colors ${
+                      cropScope === 'current'
+                        ? 'bg-[#2563EB] text-white'
+                        : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {language === 'bn' ? `শুধু পৃষ্ঠা ${cropPageNum}` : `Page ${cropPageNum} Only`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCropScope('all')}
+                    className={`px-2.5 py-1.5 rounded-lg font-semibold transition-colors ${
+                      cropScope === 'all'
+                        ? 'bg-[#2563EB] text-white'
+                        : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {language === 'bn' ? `সব পৃষ্ঠা (${doc.pageCount})` : `All Pages (${doc.pageCount})`}
+                  </button>
+                </div>
+              ) : (
+                <span className="text-xs font-mono-nums font-semibold text-slate-500">
+                  {t.viewer.page} 1 / 1
+                </span>
+              )}
+
+              {doc.pageCount > 1 && (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={cropPageNum <= 1}
+                    onClick={() => setCropPageNum((p) => Math.max(1, p - 1))}
+                    className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center disabled:opacity-40"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <span className="text-[11px] font-mono-nums font-bold px-1.5">
+                    {cropPageNum}/{doc.pageCount}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={cropPageNum >= doc.pageCount}
+                    onClick={() => setCropPageNum((p) => Math.min(doc.pageCount, p + 1))}
+                    className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center disabled:opacity-40"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Interactive Crop Canvas Area */}
+            <div className="flex-1 min-h-[240px] bg-slate-950 rounded-2xl p-3 flex items-center justify-center overflow-hidden">
+              {cropLoadingPreview || !cropPreviewUrl ? (
+                <div className="flex flex-col items-center gap-2 text-slate-400 text-xs py-16">
+                  <Loader2 className="w-6 h-6 animate-spin text-cyan-400" />
+                  <span>{language === 'bn' ? 'পৃষ্ঠা লোড হচ্ছে...' : 'Loading page preview...'}</span>
+                </div>
+              ) : (
+                <div
+                  ref={cropStageRef}
+                  onPointerMove={handleCropStagePointerMove}
+                  onPointerUp={() => {
+                    cropDragRef.current = null;
+                  }}
+                  onPointerCancel={() => {
+                    cropDragRef.current = null;
+                  }}
+                  className="relative inline-block touch-none select-none shadow-2xl rounded overflow-hidden"
+                >
+                  <img
+                    src={cropPreviewUrl}
+                    alt={`Crop preview page ${cropPageNum}`}
+                    className="block max-h-[46vh] w-auto max-w-full pointer-events-none select-none"
+                  />
+
+                  {/* Dimmed outer overlay masks */}
+                  <div
+                    className="pointer-events-none absolute inset-x-0 top-0 bg-black/55"
+                    style={{ height: `${cropBox.top * 100}%` }}
+                  />
+                  <div
+                    className="pointer-events-none absolute inset-x-0 bottom-0 bg-black/55"
+                    style={{ height: `${(1 - cropBox.bottom) * 100}%` }}
+                  />
+                  <div
+                    className="pointer-events-none absolute left-0 bg-black/55"
+                    style={{
+                      top: `${cropBox.top * 100}%`,
+                      height: `${(cropBox.bottom - cropBox.top) * 100}%`,
+                      width: `${cropBox.left * 100}%`,
+                    }}
+                  />
+                  <div
+                    className="pointer-events-none absolute right-0 bg-black/55"
+                    style={{
+                      top: `${cropBox.top * 100}%`,
+                      height: `${(cropBox.bottom - cropBox.top) * 100}%`,
+                      width: `${(1 - cropBox.right) * 100}%`,
+                    }}
+                  />
+
+                  {/* Active Draggable Crop Box */}
+                  <div
+                    onPointerDown={(e) => {
+                      if (!cropStageRef.current) return;
+                      e.stopPropagation();
+                      cropStageRef.current.setPointerCapture?.(e.pointerId);
+                      const r = cropStageRef.current.getBoundingClientRect();
+                      cropDragRef.current = {
+                        handle: 'move',
+                        startX: (e.clientX - r.left) / Math.max(1, r.width),
+                        startY: (e.clientY - r.top) / Math.max(1, r.height),
+                        origBox: { ...cropBox },
+                      };
+                    }}
+                    style={{
+                      left: `${cropBox.left * 100}%`,
+                      top: `${cropBox.top * 100}%`,
+                      width: `${(cropBox.right - cropBox.left) * 100}%`,
+                      height: `${(cropBox.bottom - cropBox.top) * 100}%`,
+                    }}
+                    className="absolute border-2 border-[#06B6D4] cursor-move shadow-[0_0_0_1px_rgba(255,255,255,0.45)]"
+                  >
+                    {/* Rule of thirds grid */}
+                    <div className="pointer-events-none absolute inset-0 grid grid-cols-3 grid-rows-3 opacity-35">
+                      <div className="border-r border-b border-white/60" />
+                      <div className="border-r border-b border-white/60" />
+                      <div className="border-b border-white/60" />
+                      <div className="border-r border-b border-white/60" />
+                      <div className="border-r border-b border-white/60" />
+                      <div className="border-b border-white/60" />
+                      <div className="border-r border-white/60" />
+                      <div className="border-r border-white/60" />
+                      <div />
+                    </div>
+
+                    {/* 4 Corner Handles */}
+                    {(
+                      [
+                        { h: 'tl', cls: '-top-2.5 -left-2.5 cursor-nwse-resize' },
+                        { h: 'tr', cls: '-top-2.5 -right-2.5 cursor-nesw-resize' },
+                        { h: 'br', cls: '-bottom-2.5 -right-2.5 cursor-nwse-resize' },
+                        { h: 'bl', cls: '-bottom-2.5 -left-2.5 cursor-nesw-resize' },
+                      ] as const
+                    ).map(({ h, cls }) => (
+                      <button
+                        key={h}
+                        type="button"
+                        aria-label={`Resize ${h}`}
+                        onPointerDown={(e) => {
+                          if (!cropStageRef.current) return;
+                          e.stopPropagation();
+                          cropStageRef.current.setPointerCapture?.(e.pointerId);
+                          const r = cropStageRef.current.getBoundingClientRect();
+                          cropDragRef.current = {
+                            handle: h,
+                            startX: (e.clientX - r.left) / Math.max(1, r.width),
+                            startY: (e.clientY - r.top) / Math.max(1, r.height),
+                            origBox: { ...cropBox },
+                          };
+                        }}
+                        className={`absolute ${cls} w-5 h-5 rounded-full bg-[#2563EB] border-2 border-white shadow-md`}
+                      />
+                    ))}
+
+                    {/* 4 Edge Midpoint Handles */}
+                    {(
+                      [
+                        { h: 't', cls: '-top-2 left-1/2 -translate-x-1/2 w-8 h-3.5 cursor-ns-resize' },
+                        { h: 'b', cls: '-bottom-2 left-1/2 -translate-x-1/2 w-8 h-3.5 cursor-ns-resize' },
+                        { h: 'l', cls: 'top-1/2 -left-2 -translate-y-1/2 w-3.5 h-8 cursor-ew-resize' },
+                        { h: 'r', cls: 'top-1/2 -right-2 -translate-y-1/2 w-3.5 h-8 cursor-ew-resize' },
+                      ] as const
+                    ).map(({ h, cls }) => (
+                      <button
+                        key={h}
+                        type="button"
+                        aria-label={`Resize edge ${h}`}
+                        onPointerDown={(e) => {
+                          if (!cropStageRef.current) return;
+                          e.stopPropagation();
+                          cropStageRef.current.setPointerCapture?.(e.pointerId);
+                          const r = cropStageRef.current.getBoundingClientRect();
+                          cropDragRef.current = {
+                            handle: h,
+                            startX: (e.clientX - r.left) / Math.max(1, r.width),
+                            startY: (e.clientY - r.top) / Math.max(1, r.height),
+                            origBox: { ...cropBox },
+                          };
+                        }}
+                        className={`absolute ${cls} rounded-full bg-[#06B6D4] border-2 border-white shadow`}
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Quick Crop Helpers + Live Output Percentage */}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={!cropPreviewUrl}
+                  onClick={() => void handleAutoTrimMargins()}
+                  className="px-2.5 py-1.5 rounded-xl bg-cyan-50 dark:bg-cyan-950/60 border border-cyan-200 dark:border-cyan-800 text-cyan-700 dark:text-cyan-300 font-semibold flex items-center gap-1 disabled:opacity-50"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>{language === 'bn' ? 'অটো মার্জিন' : 'Auto Margins'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCropBox({ left: 0.05, top: 0.05, right: 0.95, bottom: 0.95 })}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold"
+                >
+                  {language === 'bn' ? '৫% ট্রিম' : 'Trim 5%'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCropBox({ left: 0, top: 0, right: 1, bottom: 1 })}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold flex items-center gap-1"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>{language === 'bn' ? 'রিসেট' : 'Reset'}</span>
+                </button>
+              </div>
+              <span className="font-mono-nums text-[11px] text-slate-500">
+                {Math.round((cropBox.right - cropBox.left) * 100)}% ×{' '}
+                {Math.round((cropBox.bottom - cropBox.top) * 100)}%
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <button
+                type="button"
+                disabled={applyingCrop}
+                onClick={() => setShowCropModal(false)}
+                className="min-h-[44px] rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 text-xs font-semibold"
+              >
+                {t.files.cancel}
+              </button>
+              <button
+                type="button"
+                disabled={applyingCrop || cropLoadingPreview}
+                onClick={() => void handleApplyPdfCrop()}
+                className="min-h-[44px] rounded-xl bg-[#2563EB] hover:bg-blue-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-60"
+              >
+                {applyingCrop ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Check className="w-4 h-4" />
+                )}
+                <span>{language === 'bn' ? 'ক্রপ সেভ করুন' : 'Apply Crop'}</span>
               </button>
             </div>
           </div>
