@@ -27,7 +27,7 @@ import {
   formatDiffReportText,
   type PageComparisonResult,
 } from '../services/diffEngine';
-import { saveBufferToDeviceStorage } from '../services/deviceFileActions';
+import { emitAppToast, saveBufferToDeviceStorage } from '../services/deviceFileActions';
 import { formatBytes } from '../services/storageService';
 import { PdfSourcePicker } from './PdfSourcePicker';
 import { usePdfPinchZoom } from '../hooks/usePdfPinchZoom';
@@ -141,7 +141,13 @@ export const CompareView: React.FC<CompareViewProps> = ({
       const imgs = await renderSideRange(docA, docB, 1, initialMax);
       setSideImages(imgs);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to compare selected PDFs.');
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : language === 'bn'
+          ? 'নির্বাচিত পিডিএফ দুটি তুলনা করা যায়নি।'
+          : 'Failed to compare selected PDFs.'
+      );
     } finally {
       setRunning(false);
     }
@@ -211,7 +217,15 @@ export const CompareView: React.FC<CompareViewProps> = ({
     const buf = new TextEncoder().encode(report).buffer;
     const baseA = comparedPair.a.name.replace(/\.pdf$/i, '');
     const baseB = comparedPair.b.name.replace(/\.pdf$/i, '');
-    await saveBufferToDeviceStorage(buf, `Compare_${baseA}_vs_${baseB}.txt`, 'text/plain;charset=utf-8');
+    const outName = `Compare_${baseA}_vs_${baseB}.txt`;
+    await saveBufferToDeviceStorage(buf, outName, 'text/plain;charset=utf-8');
+    emitAppToast({
+      message:
+        language === 'bn'
+          ? `তুলনার রিপোর্ট সেভ হয়েছে: ${outName}`
+          : `Saved comparison report: ${outName}`,
+      variant: 'success',
+    });
   };
 
   const totalSidePages = comparedPair
@@ -374,9 +388,9 @@ export const CompareView: React.FC<CompareViewProps> = ({
           <button
             onClick={runComparison}
             disabled={running || !docAObj || !docBObj}
-            className="w-full min-h-[46px] rounded-xl bg-[#2563EB] disabled:opacity-40 text-white text-sm font-semibold flex items-center justify-center gap-2"
+            className="w-full min-h-[46px] rounded-xl bg-[#2563EB] hover:bg-blue-600 disabled:opacity-40 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
           >
-            <GitCompare className="w-4 h-4" />
+            {running ? <Loader2 className="w-4 h-4 animate-spin" /> : <GitCompare className="w-4 h-4" />}
             <span>
               {running
                 ? language === 'bn'

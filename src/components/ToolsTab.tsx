@@ -24,6 +24,7 @@ import {
   Type,
   Unlock,
   Wrench,
+  X,
 } from 'lucide-react';
 import type { ActiveWorkspace, AppLanguage, DocumentRecord } from '../types';
 
@@ -48,11 +49,12 @@ interface ToolCardItem {
 
 export const ToolsTab: React.FC<ToolsTabProps> = ({
   language,
-  docs,
+  docs: _docs,
   onOpenWorkspace,
   onPickDocForWorkspace,
 }) => {
   const [query, setQuery] = useState('');
+  const [activeCategory, setActiveCategory] = useState<'all' | ToolGroupId>('all');
 
   const tools: ToolCardItem[] = [
     // ORGANIZE
@@ -159,8 +161,11 @@ export const ToolsTab: React.FC<ToolsTabProps> = ({
     },
     {
       id: 'wordToPdf',
-      name: 'Word / Excel / PPT to PDF',
-      desc: 'Convert Office files into paginated PDF',
+      name: language === 'bn' ? 'ওয়ার্ড / এক্সেল / PPT → পিডিএফ' : 'Word / Excel / PPT to PDF',
+      desc:
+        language === 'bn'
+          ? 'অফিস ডকুমেন্ট (.docx, .xlsx, .pptx) পিডিএফ করুন'
+          : 'Convert Office files into paginated PDF',
       group: 'convert',
       icon: <Presentation className="w-5 h-5 text-rose-500" />,
       iconBg: 'bg-rose-500/15',
@@ -177,8 +182,11 @@ export const ToolsTab: React.FC<ToolsTabProps> = ({
     },
     {
       id: 'pdfToXlsx',
-      name: 'PDF to Excel (.XLSX)',
-      desc: 'Extract tables into Excel spreadsheets',
+      name: language === 'bn' ? 'পিডিএফ থেকে এক্সেল (.XLSX)' : 'PDF to Excel (.XLSX)',
+      desc:
+        language === 'bn'
+          ? 'পিডিএফের টেবিল এক্সেল স্প্রেডশিটে নিন'
+          : 'Extract tables into Excel spreadsheets',
       group: 'convert',
       icon: <FileSpreadsheet className="w-5 h-5 text-emerald-500" />,
       iconBg: 'bg-emerald-500/15',
@@ -186,8 +194,11 @@ export const ToolsTab: React.FC<ToolsTabProps> = ({
     },
     {
       id: 'pdfToPptx',
-      name: 'PDF to PowerPoint',
-      desc: 'Convert pages into .PPTX slide decks',
+      name: language === 'bn' ? 'পিডিএফ থেকে পাওয়ারপয়েন্ট' : 'PDF to PowerPoint',
+      desc:
+        language === 'bn'
+          ? 'পৃষ্ঠাগুলো .PPTX স্লাইডে রূপান্তর করুন'
+          : 'Convert pages into .PPTX slide decks',
       group: 'convert',
       icon: <Presentation className="w-5 h-5 text-amber-500" />,
       iconBg: 'bg-amber-500/15',
@@ -294,8 +305,11 @@ export const ToolsTab: React.FC<ToolsTabProps> = ({
     },
     {
       id: 'ocr',
-      name: 'OCR – Image & PDF to text',
-      desc: 'Read text from scans (English & বাংলা)',
+      name: language === 'bn' ? 'ওসিআর – ছবি ও পিডিএফ থেকে টেক্সট' : 'OCR – Image & PDF to text',
+      desc:
+        language === 'bn'
+          ? 'স্ক্যান বা ছবি থেকে লেখা পড়ুন (ইংরেজি ও বাংলা)'
+          : 'Read text from scans (English & বাংলা)',
       group: 'smart',
       icon: <ScanText className="w-5 h-5 text-amber-500" />,
       iconBg: 'bg-amber-500/15',
@@ -312,20 +326,29 @@ export const ToolsTab: React.FC<ToolsTabProps> = ({
   ];
 
   const filteredTools = useMemo(() => {
-    if (!query.trim()) return tools;
-    const q = query.toLowerCase();
-    return tools.filter(
-      (item) =>
-        item.name.toLowerCase().includes(q) || item.desc.toLowerCase().includes(q)
-    );
-  }, [query, language]);
+    return tools.filter((item) => {
+      if (activeCategory !== 'all' && item.group !== activeCategory) return false;
+      if (!query.trim()) return true;
+      const q = query.toLowerCase();
+      return (
+        item.name.toLowerCase().includes(q) ||
+        item.desc.toLowerCase().includes(q) ||
+        item.id.toLowerCase().includes(q)
+      );
+    });
+  }, [query, activeCategory, language]);
 
   return (
-    <div className="space-y-6 pb-8">
+    <div className="space-y-5 pb-8">
       {/* Page Title */}
-      <h1 className="font-display text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white">
-        {language === 'bn' ? 'পিডিএফ টুলস' : 'PDF Tools'}
-      </h1>
+      <div className="flex items-center justify-between gap-2">
+        <h1 className="font-display text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white">
+          {language === 'bn' ? 'পিডিএফ টুলস' : 'PDF Tools'}
+        </h1>
+        <span className="text-xs font-mono-nums font-semibold text-slate-500 dark:text-slate-400">
+          {filteredTools.length} {language === 'bn' ? 'টি টুল' : 'tools'}
+        </span>
+      </div>
 
       {/* Search Pill */}
       <div className="flex items-center gap-2.5 min-h-[46px] px-4 rounded-full bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B]">
@@ -334,46 +357,105 @@ export const ToolsTab: React.FC<ToolsTabProps> = ({
           type="text"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder={language === 'bn' ? 'টুল খুঁজুন' : 'Search tools'}
+          placeholder={language === 'bn' ? 'টুল খুঁজুন (যেমন: মার্জ, ক্রপ, OCR)...' : 'Search tools (e.g. merge, crop, OCR)...'}
           className="flex-1 bg-transparent text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none"
         />
+        {query && (
+          <button
+            type="button"
+            onClick={() => setQuery('')}
+            aria-label={language === 'bn' ? 'সার্চ মুছুন' : 'Clear search'}
+            className="min-h-[32px] min-w-[32px] flex items-center justify-center rounded-full text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
       </div>
 
-      {/* Categorized Sections matching Screenshot */}
-      {groups.map((grp) => {
-        const items = filteredTools.filter((item) => item.group === grp.id);
-        if (items.length === 0) return null;
-        return (
-          <section key={grp.id} className="space-y-3">
-            <h2 className="text-[11px] font-bold tracking-widest uppercase text-slate-500 dark:text-slate-400">
-              {grp.label}
-            </h2>
-            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
-              {items.map((tool) => (
-                <button
-                  key={tool.id}
-                  onClick={tool.onClick}
-                  className="rounded-2xl bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] hover:border-[#3B82F6]/50 p-4 text-left flex flex-col justify-between gap-3 min-h-[136px] active:scale-[0.98] transition-all"
-                >
-                  <div
-                    className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${tool.iconBg}`}
+      {/* Category Quick Filter Strip */}
+      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+        <button
+          type="button"
+          onClick={() => setActiveCategory('all')}
+          className={`min-h-[36px] px-3.5 rounded-full text-xs font-bold whitespace-nowrap shrink-0 border transition-colors ${
+            activeCategory === 'all'
+              ? 'bg-[#2563EB] text-white border-[#2563EB]'
+              : 'bg-white dark:bg-[#121929] border-slate-200 dark:border-[#1E293B] text-slate-600 dark:text-slate-300'
+          }`}
+        >
+          {language === 'bn' ? 'সবগুলো' : 'All Tools'}
+        </button>
+        {groups.map((grp) => (
+          <button
+            key={grp.id}
+            type="button"
+            onClick={() => setActiveCategory(grp.id)}
+            className={`min-h-[36px] px-3.5 rounded-full text-xs font-bold whitespace-nowrap shrink-0 border transition-colors ${
+              activeCategory === grp.id
+                ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                : 'bg-white dark:bg-[#121929] border-slate-200 dark:border-[#1E293B] text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            {grp.label}
+          </button>
+        ))}
+      </div>
+
+      {filteredTools.length === 0 ? (
+        <div className="rounded-2xl bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] py-12 px-5 text-center space-y-3">
+          <Search className="w-8 h-8 text-slate-400 mx-auto" />
+          <p className="text-sm font-semibold text-slate-600 dark:text-slate-300">
+            {language === 'bn'
+              ? 'আপনার খোঁজা টুলটি পাওয়া যায়নি।'
+              : 'No matching PDF tools found.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setQuery('');
+              setActiveCategory('all');
+            }}
+            className="min-h-[38px] px-4 rounded-xl bg-[#2563EB] text-white text-xs font-semibold"
+          >
+            {language === 'bn' ? 'সব টুল দেখুন' : 'Show All Tools'}
+          </button>
+        </div>
+      ) : (
+        groups.map((grp) => {
+          const items = filteredTools.filter((item) => item.group === grp.id);
+          if (items.length === 0) return null;
+          return (
+            <section key={grp.id} className="space-y-3">
+              <h2 className="text-[11px] font-bold tracking-widest uppercase text-slate-500 dark:text-slate-400">
+                {grp.label}
+              </h2>
+              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
+                {items.map((tool) => (
+                  <button
+                    key={tool.id}
+                    onClick={tool.onClick}
+                    className="rounded-2xl bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] hover:border-[#3B82F6]/50 p-4 text-left flex flex-col justify-between gap-3 min-h-[136px] active:scale-[0.98] transition-all"
                   >
-                    {tool.icon}
-                  </div>
-                  <div className="min-w-0">
-                    <p className="text-sm font-bold text-slate-900 dark:text-white leading-snug">
-                      {tool.name}
-                    </p>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 line-clamp-2 mt-1 leading-relaxed">
-                      {tool.desc}
-                    </p>
-                  </div>
-                </button>
-              ))}
-            </div>
-          </section>
-        );
-      })}
+                    <div
+                      className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${tool.iconBg}`}
+                    >
+                      {tool.icon}
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-slate-900 dark:text-white leading-snug">
+                        {tool.name}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 line-clamp-2 mt-1 leading-relaxed">
+                        {tool.desc}
+                      </p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </section>
+          );
+        })
+      )}
     </div>
   );
 };

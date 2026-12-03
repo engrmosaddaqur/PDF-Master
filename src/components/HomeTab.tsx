@@ -7,6 +7,7 @@ import {
   Edit3,
   FilePlus2,
   FileText,
+  FileUp,
   Folder,
   Image as ImageIcon,
   LayoutGrid,
@@ -19,6 +20,7 @@ import {
   Search,
   ShieldCheck,
   Star,
+  X,
 } from 'lucide-react';
 import type {
   ActiveWorkspace,
@@ -233,6 +235,16 @@ export const HomeTab: React.FC<HomeTabProps> = ({
             }
             className="flex-1 bg-transparent text-sm text-white placeholder:text-slate-400 focus:outline-none"
           />
+          {search && (
+            <button
+              type="button"
+              onClick={() => setSearch('')}
+              aria-label={language === 'bn' ? 'সার্চ মুছুন' : 'Clear search'}
+              className="min-h-[30px] min-w-[30px] flex items-center justify-center rounded-full text-slate-300 hover:text-white hover:bg-white/10"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </section>
 
@@ -324,8 +336,34 @@ export const HomeTab: React.FC<HomeTabProps> = ({
         </div>
 
         {filteredDocs.length === 0 ? (
-          <div className="rounded-2xl bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] p-6 text-center text-sm text-slate-500 dark:text-slate-400">
-            {t.home.noDocs}
+          <div className="rounded-2xl bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] p-6 text-center space-y-3">
+            <p className="text-sm text-slate-500 dark:text-slate-400">
+              {search.trim()
+                ? language === 'bn'
+                  ? `"${search.trim()}" নামে কোনো ডকুমেন্ট পাওয়া যায়নি`
+                  : `No documents matching "${search.trim()}"`
+                : t.home.noDocs}
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {search.trim() ? (
+                <button
+                  type="button"
+                  onClick={() => setSearch('')}
+                  className="min-h-[38px] px-4 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200"
+                >
+                  {language === 'bn' ? 'সার্চ মুছুন' : 'Clear Search'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onImportPdf}
+                  className="min-h-[38px] px-4 rounded-xl bg-[#2563EB] text-white text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <FileUp className="w-3.5 h-3.5" />
+                  <span>{t.home.importPdf}</span>
+                </button>
+              )}
+            </div>
           </div>
         ) : (
           <div className="flex gap-3 overflow-x-auto no-scrollbar pb-1 md:grid md:grid-cols-4 lg:grid-cols-5">

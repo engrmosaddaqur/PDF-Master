@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
+  ChevronRight,
   Copy,
   Download,
   FileText,
@@ -10,6 +11,7 @@ import {
   Loader2,
   ScanText,
   Search,
+  X,
 } from 'lucide-react';
 import type { AppLanguage, DocumentRecord } from '../types';
 import { getT } from '../i18n/translations';
@@ -73,6 +75,7 @@ export const OcrView: React.FC<OcrViewProps> = ({
   const [offlineStatus, setOfflineStatus] = useState<OfflineOcrStatus>(() => getOfflineOcrStatus());
   const [downloadingPack, setDownloadingPack] = useState(false);
   const [packProgress, setPackProgress] = useState(0);
+  const [matchCursor, setMatchCursor] = useState(0);
   const ocrTextAreaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const vaultDocs = docs.filter((d) => !d.isTrashed && !d.isVaultLocked);
@@ -109,7 +112,13 @@ export const OcrView: React.FC<OcrViewProps> = ({
         }
       } catch (err) {
         if (active) {
-          setErrorMsg(err instanceof Error ? err.message : 'Unable to read PDF pages for OCR.');
+          setErrorMsg(
+            err instanceof Error
+              ? err.message
+              : language === 'bn'
+              ? 'OCR-এর জন্য পিডিএফ পৃষ্ঠা পড়া যায়নি।'
+              : 'Unable to read PDF pages for OCR.'
+          );
           setPageImages([]);
         }
       } finally {
@@ -133,7 +142,11 @@ export const OcrView: React.FC<OcrViewProps> = ({
       setExtractedPages([]);
       setCombinedText('');
     } catch {
-      setErrorMsg('Failed to read selected PDF file.');
+      setErrorMsg(
+        language === 'bn'
+          ? 'নির্বাচিত পিডিএফ ফাইলটি পড়া যায়নি।'
+          : 'Failed to read selected PDF file.'
+      );
     }
   };
 
@@ -155,7 +168,11 @@ export const OcrView: React.FC<OcrViewProps> = ({
       (f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp|gif)$/i.test(f.name)
     );
     if (!imageFiles.length) {
-      setErrorMsg('Please select valid image files (PNG, JPG, WEBP) or switch to PDF OCR.');
+      setErrorMsg(
+        language === 'bn'
+          ? 'সঠিক ছবি (PNG, JPG, WEBP) নির্বাচন করুন অথবা পিডিএফ মোডে যান।'
+          : 'Please select valid image files (PNG, JPG, WEBP) or switch to PDF OCR.'
+      );
       return;
     }
 
@@ -175,12 +192,16 @@ export const OcrView: React.FC<OcrViewProps> = ({
     );
     const validUrls = urls.filter((u): u is string => Boolean(u));
     if (!validUrls.length) {
-      setErrorMsg('Selected image could not be decoded.');
+      setErrorMsg(
+        language === 'bn'
+          ? 'নির্বাচিত ছবিটি ডিকোড করা যায়নি।'
+          : 'Selected image could not be decoded.'
+      );
       return;
     }
     setSourceType('image');
     setUploadedPdf(null);
-    setPageImages(validUrls);
+    setPageImages((prev) => [...prev, ...validUrls]);
     setExtractedPages([]);
     setCombinedText('');
   };
@@ -191,13 +212,21 @@ export const OcrView: React.FC<OcrViewProps> = ({
     setRunning(true);
     setErrorMsg(null);
     setProgress(0);
-    setStatusText(`Preparing offline OCR (${pageImages.length} page${pageImages.length > 1 ? 's' : ''})...`);
+    setStatusText(
+      language === 'bn'
+        ? `অফলাইন OCR প্রস্তুত হচ্ছে (${pageImages.length} পৃষ্ঠা)...`
+        : `Preparing offline OCR (${pageImages.length} page${pageImages.length > 1 ? 's' : ''})...`
+    );
 
     try {
       const texts = await runOnDeviceOcrBatch(pageImages, ocrLang, (pageIdx, pct, st) => {
         const overall = Math.round(((pageIdx + pct / 100) / pageImages.length) * 100);
         setProgress(overall);
-        setStatusText(`Page ${pageIdx + 1}/${pageImages.length}: ${st}`);
+        setStatusText(
+          language === 'bn'
+            ? `পৃষ্ঠা ${pageIdx + 1}/${pageImages.length}: ${st}`
+            : `Page ${pageIdx + 1}/${pageImages.length}: ${st}`
+        );
       });
 
       const outPages = pageImages.map((imageDataUrl, idx) => ({
@@ -211,9 +240,15 @@ export const OcrView: React.FC<OcrViewProps> = ({
           .join('\n\n')
       );
       setProgress(100);
-      setStatusText('OCR completed');
+      setStatusText(language === 'bn' ? 'OCR সম্পন্ন হয়েছে' : 'OCR completed');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'OCR processing failed');
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : language === 'bn'
+          ? 'OCR প্রসেসিং ব্যর্থ হয়েছে।'
+          : 'OCR processing failed'
+      );
     } finally {
       setRunning(false);
     }
@@ -314,7 +349,11 @@ export const OcrView: React.FC<OcrViewProps> = ({
             <h1 className="font-display text-sm font-bold text-[#142B4A] dark:text-white">
               {t.ocr.title}
             </h1>
-            <p className="text-[11px] text-slate-500">English &amp; বাংলা Recognition</p>
+            <p className="text-[11px] text-slate-500">
+              {language === 'bn'
+                ? 'ইংরেজি ও বাংলা লেখা শনাক্তকরণ'
+                : 'English & বাংলা Recognition'}
+            </p>
           </div>
         </div>
       </header>
@@ -336,7 +375,7 @@ export const OcrView: React.FC<OcrViewProps> = ({
                   : 'text-slate-500'
               }`}
             >
-              PDF File (Upload or Vault)
+              {language === 'bn' ? 'পিডিএফ (ডিভাইস বা ভল্ট)' : 'PDF File (Upload or Vault)'}
             </button>
             <button
               onClick={() => {
@@ -354,7 +393,7 @@ export const OcrView: React.FC<OcrViewProps> = ({
                   : 'text-slate-500'
               }`}
             >
-              Image / Photo
+              {language === 'bn' ? 'ছবি / ফটো' : 'Image / Photo'}
             </button>
           </div>
 
@@ -380,14 +419,20 @@ export const OcrView: React.FC<OcrViewProps> = ({
               {loadingPdfPages && (
                 <div className="flex items-center gap-2 text-xs text-[#2563EB]">
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Rendering PDF pages for OCR...</span>
+                  <span>
+                    {language === 'bn'
+                      ? 'OCR-এর জন্য পিডিএফ পৃষ্ঠা প্রস্তুত হচ্ছে...'
+                      : 'Rendering PDF pages for OCR...'}
+                  </span>
                 </div>
               )}
 
               {!loadingPdfPages && pdfPageTotal > 0 && (
                 <div className="flex items-center justify-between text-[11px] text-slate-500">
                   <span>
-                    Ready: {pageImages.length} of {pdfPageTotal} page(s) loaded
+                    {language === 'bn'
+                      ? `প্রস্তুত: ${pdfPageTotal}টির মধ্যে ${pageImages.length}টি পৃষ্ঠা লোড হয়েছে`
+                      : `Ready: ${pageImages.length} of ${pdfPageTotal} page(s) loaded`}
                   </span>
                   {pdfPageTotal > pageImages.length && (
                     <div className="flex items-center gap-2.5">
@@ -396,7 +441,7 @@ export const OcrView: React.FC<OcrViewProps> = ({
                         onClick={() => setPdfRenderLimit((n) => Math.min(pdfPageTotal, n + 10))}
                         className="text-[#2563EB] font-semibold hover:underline"
                       >
-                        Load more (+10)
+                        {language === 'bn' ? 'আরও (+১০)' : 'Load more (+10)'}
                       </button>
                       <button
                         type="button"
@@ -477,6 +522,16 @@ export const OcrView: React.FC<OcrViewProps> = ({
                     }}
                     className="h-24 w-auto block"
                   />
+                  {sourceType === 'image' && (
+                    <button
+                      type="button"
+                      onClick={() => setPageImages((prev) => prev.filter((_, idx) => idx !== i))}
+                      aria-label={language === 'bn' ? 'ছবি সরান' : 'Remove image'}
+                      className="absolute top-1 right-1 w-5 h-5 rounded-full bg-slate-900/80 text-white flex items-center justify-center hover:bg-rose-600"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
                   <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-slate-900/75 text-white text-[10px] font-mono-nums">
                     P{i + 1}
                   </span>
@@ -575,9 +630,9 @@ export const OcrView: React.FC<OcrViewProps> = ({
           <button
             onClick={handleRunOcr}
             disabled={running || loadingPdfPages || pageImages.length === 0}
-            className="w-full min-h-[48px] rounded-xl bg-[#2563EB] disabled:opacity-40 text-white text-sm font-semibold flex items-center justify-center gap-2"
+            className="w-full min-h-[48px] rounded-xl bg-[#2563EB] hover:bg-blue-600 disabled:opacity-40 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
           >
-            <ScanText className="w-4 h-4" />
+            {running ? <Loader2 className="w-4 h-4 animate-spin" /> : <ScanText className="w-4 h-4" />}
             <span>{running ? `${statusText} (${progress}%)` : t.ocr.startOcr}</span>
           </button>
 
@@ -598,20 +653,56 @@ export const OcrView: React.FC<OcrViewProps> = ({
         {/* Recognized Text Output */}
         {combinedText && (
           <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 flex-1 bg-slate-100 dark:bg-slate-800 rounded-xl px-3 min-h-[40px]">
-                <Search className="w-4 h-4 text-slate-400" />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 flex-1 min-w-[180px] bg-slate-100 dark:bg-slate-800 rounded-xl px-3 min-h-[40px]">
+                <Search className="w-4 h-4 text-slate-400 shrink-0" />
                 <input
                   type="text"
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search recognized text..."
-                  className="bg-transparent text-xs flex-1 focus:outline-none"
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setMatchCursor(0);
+                  }}
+                  placeholder={language === 'bn' ? 'শনাক্তকৃত লেখা খুঁজুন...' : 'Search recognized text...'}
+                  className="bg-transparent text-xs flex-1 min-w-0 focus:outline-none"
                 />
                 {searchQuery && (
-                  <span className="text-[11px] font-mono-nums text-[#2563EB]">
-                    {matchCount} hits
-                  </span>
+                  <>
+                    <span className="text-[11px] font-mono-nums text-[#2563EB] shrink-0">
+                      {matchCount} {language === 'bn' ? 'বার' : 'hits'}
+                    </span>
+                    {matchCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const q = searchQuery.trim().toLowerCase();
+                          const lower = combinedText.toLowerCase();
+                          let foundIdx = lower.indexOf(q, matchCursor);
+                          if (foundIdx === -1) foundIdx = lower.indexOf(q, 0);
+                          if (foundIdx !== -1 && ocrTextAreaRef.current) {
+                            ocrTextAreaRef.current.focus();
+                            ocrTextAreaRef.current.setSelectionRange(foundIdx, foundIdx + q.length);
+                            setMatchCursor(foundIdx + q.length);
+                          }
+                        }}
+                        title={language === 'bn' ? 'পরবর্তী মিল দেখুন' : 'Jump to next match'}
+                        className="p-1 rounded-lg bg-[#2563EB]/15 text-[#2563EB] hover:bg-[#2563EB]/25 shrink-0"
+                      >
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchQuery('');
+                        setMatchCursor(0);
+                      }}
+                      aria-label={language === 'bn' ? 'সার্চ মুছুন' : 'Clear search'}
+                      className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </>
                 )}
               </div>
               <button
@@ -633,7 +724,7 @@ export const OcrView: React.FC<OcrViewProps> = ({
                 className="min-h-[40px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <Copy className="w-3.5 h-3.5" />
-                {copied ? 'Copied' : t.ocr.copyAll}
+                {copied ? (language === 'bn' ? 'কপি হয়েছে' : 'Copied') : t.ocr.copyAll}
               </button>
             </div>
 
@@ -685,7 +776,13 @@ export const OcrView: React.FC<OcrViewProps> = ({
                 ) : (
                   <ScanText className="w-4 h-4" />
                 )}
-                <span>{savingSearchable ? 'Saving...' : t.ocr.makeSearchablePdf}</span>
+                <span>
+                  {savingSearchable
+                    ? language === 'bn'
+                      ? 'সেভ হচ্ছে...'
+                      : 'Saving...'
+                    : t.ocr.makeSearchablePdf}
+                </span>
               </button>
             </div>
           </div>

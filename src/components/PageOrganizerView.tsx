@@ -8,6 +8,7 @@ import {
   CopyPlus,
   FilePlus2,
   FolderPlus,
+  Loader2,
   RotateCw,
   Save,
   Scissors,
@@ -23,6 +24,7 @@ import {
   organizePdfPages,
   renderPageThumbnail,
 } from '../services/pdfEngine';
+import { emitAppToast } from '../services/deviceFileActions';
 import { PdfSourcePicker } from './PdfSourcePicker';
 
 interface PageOrganizerViewProps {
@@ -268,6 +270,13 @@ export const PageOrganizerView: React.FC<PageOrganizerViewProps> = ({
           },
         ],
       });
+      emitAppToast({
+        message:
+          language === 'bn'
+            ? `${selectedTiles.length}টি পৃষ্ঠা আলাদা করে ভল্টে সেভ হয়েছে`
+            : `Extracted ${selectedTiles.length} page(s) as a new PDF`,
+        variant: 'success',
+      });
       onClose();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to extract selected pages.');
@@ -308,6 +317,13 @@ export const PageOrganizerView: React.FC<PageOrganizerViewProps> = ({
           },
           ...doc.versions,
         ],
+      });
+      emitAppToast({
+        message:
+          language === 'bn'
+            ? `সাজানো পৃষ্ঠা (${tiles.length}p) সেভ হয়েছে`
+            : `Saved updated page layout (${tiles.length} pages)`,
+        variant: 'success',
       });
       onClose();
     } catch (err) {
@@ -384,15 +400,45 @@ export const PageOrganizerView: React.FC<PageOrganizerViewProps> = ({
           <button
             onClick={handleSaveOrder}
             disabled={saving || tiles.length === 0}
-            className="min-h-[44px] px-4 rounded-xl bg-[#2563EB] disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5"
+            className="min-h-[44px] px-4 rounded-xl bg-[#2563EB] hover:bg-blue-600 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5"
           >
-            <Save className="w-4 h-4" />
+            {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
             <span>{saving ? t.organizer.applying : t.organizer.saveChanges}</span>
           </button>
         </div>
       </header>
 
       <div className="flex-1 overflow-y-auto p-4">
+        {!loading && tiles.length > 0 && (
+          <div className="max-w-6xl mx-auto mb-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+            <span>
+              {selectedIndices.length === 0
+                ? language === 'bn'
+                  ? 'রোটেট, ডুপ্লিকেট বা ডিলিট করতে পৃষ্ঠায় ট্যাপ করে নির্বাচন করুন · ড্র্যাগ বা তীর দিয়ে ক্রম বদলান'
+                  : 'Tap pages to select for Rotate, Duplicate, Extract, or Delete · Drag or use arrows to reorder'
+                : language === 'bn'
+                ? `${selectedIndices.length}টি পৃষ্ঠা নির্বাচিত`
+                : `${selectedIndices.length} page(s) selected`}
+            </span>
+            <div className="flex sm:hidden items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => selectOddOrEven('odd')}
+                className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200"
+              >
+                {language === 'bn' ? 'বিজোড়' : 'Odd'}
+              </button>
+              <button
+                type="button"
+                onClick={() => selectOddOrEven('even')}
+                disabled={tiles.length < 2}
+                className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-40"
+              >
+                {language === 'bn' ? 'জোড়' : 'Even'}
+              </button>
+            </div>
+          </div>
+        )}
         {errorMsg && (
           <div className="max-w-6xl mx-auto mb-3 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-200 flex items-center justify-between gap-2">
             <span>{errorMsg}</span>

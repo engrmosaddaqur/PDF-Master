@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  ArrowUpDown,
   Check,
   Clock,
   Crop,
@@ -11,8 +12,10 @@ import {
   Eye,
   EyeOff,
   FolderOpen,
+  Info,
   Loader2,
   Lock,
+  Play,
   Plus,
   RotateCcw,
   Search,
@@ -324,6 +327,19 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
   ].includes(toolId);
 
   const [recentExternalDocId, setRecentExternalDocId] = useState<string>('');
+  const [uploadedImageUrls, setUploadedImageUrls] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (toolId !== 'imagesToPdf' || uploadedFiles.length === 0) {
+      setUploadedImageUrls([]);
+      return;
+    }
+    const urls = uploadedFiles.slice(0, 24).map((f) => URL.createObjectURL(f));
+    setUploadedImageUrls(urls);
+    return () => {
+      urls.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [toolId, uploadedFiles]);
 
   const handleImportMergePdfs = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
@@ -343,7 +359,11 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           source: 'device',
         });
       } catch {
-        setErrorMsg(`Could not read ${file.name} as a PDF.`);
+        setErrorMsg(
+          language === 'bn'
+            ? `${file.name} ফাইলটি PDF হিসেবে পড়া যায়নি।`
+            : `Could not read ${file.name} as a PDF.`
+        );
       }
     }
     if (added.length > 0) {
@@ -616,7 +636,9 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             : `Cropped ${targetPages ? `${targetPages.length} page(s)` : 'all pages'} and saved as new PDF.`
         );
       } else if (toolId === 'pageSetup') {
-        if (!primaryDoc) throw new Error('Select a PDF to resize.');
+        if (!primaryDoc) {
+          throw new Error(language === 'bn' ? 'রিসাইজ করতে একটি পিডিএফ বাছুন।' : 'Select a PDF to resize.');
+        }
         const out = await resizePdfPages(
           primaryDoc.pdfBytes,
           targetPaperSize,
@@ -630,11 +652,22 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           'edited',
           `Changed page size to ${targetPaperSize} (${targetOrientation})`
         );
-        setResultMsg(`Saved resized PDF (${targetPaperSize} · ${targetOrientation}).`);
+        setResultMsg(
+          language === 'bn'
+            ? `পেজ সাইজ ${targetPaperSize} (${targetOrientation}) হিসেবে সেভ হয়েছে।`
+            : `Saved resized PDF (${targetPaperSize} · ${targetOrientation}).`
+        );
       } else if (toolId === 'watermark') {
-        if (!primaryDoc) throw new Error('Select a PDF.');
+        if (!primaryDoc) {
+          throw new Error(language === 'bn' ? 'একটি পিডিএফ নির্বাচন করুন।' : 'Select a PDF.');
+        }
+        if (!watermarkText.trim()) {
+          throw new Error(
+            language === 'bn' ? 'ওয়াটারমার্ক টেক্সট লিখুন।' : 'Enter watermark text before applying.'
+          );
+        }
         const out = await addWatermarkToPdf(primaryDoc.pdfBytes, {
-          text: watermarkText,
+          text: watermarkText.trim(),
           opacity: watermarkOpacity,
           fontSize: watermarkFontSize,
           color: watermarkColor,
@@ -647,7 +680,9 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             : 'Watermark applied and saved as new PDF.'
         );
       } else if (toolId === 'pageNumbers') {
-        if (!primaryDoc) throw new Error('Select a PDF.');
+        if (!primaryDoc) {
+          throw new Error(language === 'bn' ? 'একটি পিডিএফ নির্বাচন করুন।' : 'Select a PDF.');
+        }
         const out = await addPageNumbersToPdf(primaryDoc.pdfBytes, pageNumPos, pageNumFormat, {
           startNumber: pageNumStart,
           skipFirstPage: pageNumSkipFirst,
@@ -660,7 +695,16 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             : 'Page numbers added and saved.'
         );
       } else if (toolId === 'headerFooter') {
-        if (!primaryDoc) throw new Error('Select a PDF.');
+        if (!primaryDoc) {
+          throw new Error(language === 'bn' ? 'একটি পিডিএফ নির্বাচন করুন।' : 'Select a PDF.');
+        }
+        if (!headerTxt.trim() && !footerTxt.trim()) {
+          throw new Error(
+            language === 'bn'
+              ? 'কমপক্ষে হেডার অথবা ফুটারের লেখা দিন।'
+              : 'Enter header text, footer text, or both.'
+          );
+        }
         const out = await addHeaderFooterToPdf(primaryDoc.pdfBytes, headerTxt, footerTxt, {
           align: headerFooterAlign,
           fontSize: headerFooterFontSize,
@@ -741,7 +785,12 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           'edited',
           'Unlocked password PDF'
         );
-        setResultMsg('Unlocked PDF saved to your Document Vault.');
+        setPasswordInput('');
+        setResultMsg(
+          language === 'bn'
+            ? 'পাসওয়ার্ড মুক্ত পিডিএফ ডকুমেন্ট ভল্টে সেভ হয়েছে।'
+            : 'Unlocked PDF saved to your Document Vault.'
+        );
       } else if (toolId === 'extractImages') {
         if (!primaryDoc) {
           throw new Error(language === 'bn' ? 'একটি পিডিএফ নির্বাচন করুন।' : 'Select a PDF.');
@@ -767,7 +816,9 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             : `Exported ${previewImages.length} ${fmtLabel} page image(s) at ${exportDpi} DPI as ZIP.`
         );
       } else if (toolId === 'extractText') {
-        if (!primaryDoc) throw new Error('Select a PDF.');
+        if (!primaryDoc) {
+          throw new Error(language === 'bn' ? 'একটি পিডিএফ নির্বাচন করুন।' : 'Select a PDF.');
+        }
         const pages = await extractDocumentPagesText(primaryDoc.pdfBytes);
         const totalChars = pages.reduce((sum, p) => sum + p.text.trim().length, 0);
         const fullText = pages
@@ -781,11 +832,17 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         );
         setResultMsg(
           totalChars === 0
-            ? `Exported .TXT (${pages.length} page(s)), but no selectable text was found. Use the OCR Text tool for scanned pages.`
-            : `Extracted text from ${pages.length} page(s).`
+            ? language === 'bn'
+              ? `.TXT ফাইল সেভ হয়েছে (${pages.length} পৃষ্ঠা), তবে স্ক্যান ছবি হওয়ায় লেখা পাওয়া যায়নি। OCR টুল ব্যবহার করুন।`
+              : `Exported .TXT (${pages.length} page(s)), but no selectable text was found. Use the OCR Text tool for scanned pages.`
+            : language === 'bn'
+            ? `${pages.length}টি পৃষ্ঠা থেকে টেক্সট .TXT ফাইলে সংরক্ষিত হয়েছে।`
+            : `Extracted text from ${pages.length} page(s) to .TXT.`
         );
       } else if (toolId === 'editMetadata') {
-        if (!primaryDoc) throw new Error('Select a PDF.');
+        if (!primaryDoc) {
+          throw new Error(language === 'bn' ? 'একটি পিডিএফ নির্বাচন করুন।' : 'Select a PDF.');
+        }
         const out = await updatePdfMetadata(primaryDoc.pdfBytes, {
           title: metaTitle,
           author: metaAuthor,
@@ -800,20 +857,38 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           sizeBytes: out.byteLength,
           updatedAt: Date.now(),
         });
-        setResultMsg('PDF metadata updated.');
+        setResultMsg(
+          language === 'bn' ? 'পিডিএফ মেটাডাটা সফলভাবে আপডেট হয়েছে।' : 'PDF metadata updated cleanly.'
+        );
       } else if (toolId === 'repairPdf') {
-        if (!primaryDoc) throw new Error('Select a PDF.');
+        if (!primaryDoc) {
+          throw new Error(language === 'bn' ? 'একটি পিডিএফ নির্বাচন করুন।' : 'Select a PDF.');
+        }
         const out = await repairPdfBytes(primaryDoc.pdfBytes);
         await saveNewPdf(out, primaryDoc.name.replace(/\.pdf$/i, '_repaired.pdf'), 'edited', 'Rebuilt PDF structure');
-        setResultMsg('PDF structure & cross-reference table rebuilt cleanly.');
+        setResultMsg(
+          language === 'bn'
+            ? 'ক্ষতিগ্রস্ত পিডিএফ কাঠামো মেরামত করে নতুন ফাইল সেভ হয়েছে।'
+            : 'PDF structure & cross-reference table rebuilt cleanly.'
+        );
       } else if (toolId === 'imagesToPdf') {
         if (uploadedFiles.length > 0) {
           const pdfBytes = await imagesToPdf(uploadedFiles, { fitMode: imageFitMode });
           await saveNewPdf(pdfBytes, `Images_${Date.now().toString().slice(-4)}.pdf`, 'converted', 'Converted from images');
-          setResultMsg(`Converted ${uploadedFiles.length} image(s) into a PDF.`);
+          setResultMsg(
+            language === 'bn'
+              ? `${uploadedFiles.length}টি ছবি দিয়ে পিডিএফ তৈরি ও সেভ হয়েছে।`
+              : `Converted ${uploadedFiles.length} image(s) into a PDF.`
+          );
         } else if (recentExternalDocId) {
           const rDoc = available.find((d) => d.id === recentExternalDocId);
-          if (!rDoc) throw new Error('Select images from Device Storage or a Recent file.');
+          if (!rDoc) {
+            throw new Error(
+              language === 'bn'
+                ? 'ডিভাইস স্টোরেজ থেকে ছবি বা রিসেন্ট ফাইল বাছুন।'
+                : 'Select images from Device Storage or a Recent file.'
+            );
+          }
           const maxP = Math.min(rDoc.pageCount, 20);
           const imgFiles: File[] = [];
           for (let p = 1; p <= maxP; p++) {
@@ -828,9 +903,17 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             'converted',
             `Converted ${imgFiles.length} pages to image PDF`
           );
-          setResultMsg(`Created PDF from ${imgFiles.length} page image(s) of ${rDoc.name}.`);
+          setResultMsg(
+            language === 'bn'
+              ? `${rDoc.name}-এর ${imgFiles.length}টি পৃষ্ঠা থেকে ছবির পিডিএফ তৈরি হয়েছে।`
+              : `Created PDF from ${imgFiles.length} page image(s) of ${rDoc.name}.`
+          );
         } else {
-          throw new Error('Select image(s) from Device Storage or choose a Recent file.');
+          throw new Error(
+            language === 'bn'
+              ? 'পিডিএফ বানাতে ডিভাইস স্টোরেজ থেকে ছবি অথবা রিসেন্ট ফাইল বাছুন।'
+              : 'Select image(s) from Device Storage or choose a Recent file.'
+          );
         }
       } else if (toolId === 'pdfToDocx') {
         if (!primaryDoc) throw new Error(language === 'bn' ? 'একটি পিডিএফ বাছুন।' : 'Select a PDF.');
@@ -906,7 +989,13 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         const file = uploadedFiles[0];
         if (!file && recentExternalDocId) {
           const rDoc = available.find((d) => d.id === recentExternalDocId);
-          if (!rDoc) throw new Error('Select a .DOCX, .XLSX, or .PPTX file.');
+          if (!rDoc) {
+            throw new Error(
+              language === 'bn'
+                ? 'একটি .DOCX, .XLSX, বা .PPTX ফাইল নির্বাচন করুন।'
+                : 'Select a .DOCX, .XLSX, or .PPTX file.'
+            );
+          }
           const escapeHtml = (s: string) =>
             s
               .replace(/&/g, '&amp;')
@@ -928,7 +1017,9 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
               .join('<hr class="pdf-page-break"/>');
             if (!blocks) {
               throw new Error(
-                'Selected file has no editable Word HTML or selectable text layer. Use OCR Text first or pick a .DOCX file.'
+                language === 'bn'
+                  ? 'নির্বাচিত ফাইলে কোনো এডিটেবল টেক্সট পাওয়া যায়নি। আগে OCR চালান অথবা ডিভাইস থেকে .DOCX ফাইল নিন।'
+                  : 'Selected file has no editable Word HTML or selectable text layer. Use OCR Text first or pick a .DOCX file.'
               );
             }
             htmlToRender = blocks;
@@ -958,17 +1049,35 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             'converted',
             'Converted from Recent Document'
           );
-          setResultMsg(`Converted ${rDoc.name} to PDF and saved to Vault.`);
+          setResultMsg(
+            language === 'bn'
+              ? `${rDoc.name} সফলভাবে পিডিএফে রূপান্তর ও ভল্টে সেভ হয়েছে।`
+              : `Converted ${rDoc.name} to PDF and saved to Vault.`
+          );
         } else {
-          if (!file) throw new Error('Select a .DOCX, .XLSX, or .PPTX file.');
+          if (!file) {
+            throw new Error(
+              language === 'bn'
+                ? 'ডিভাইস থেকে একটি .DOCX, .XLSX, বা .PPTX ফাইল নির্বাচন করুন।'
+                : 'Select a .DOCX, .XLSX, or .PPTX file from Device Storage.'
+            );
+          }
           if (/\.(xlsx?|csv)$/i.test(file.name)) {
             const pdfBytes = await xlsxFileToPdf(file);
             await saveNewPdf(pdfBytes, file.name.replace(/\.(xlsx?|csv)$/i, '.pdf'), 'converted', 'Converted from Excel');
-            setResultMsg('Converted Excel spreadsheet to PDF and saved to Vault.');
+            setResultMsg(
+              language === 'bn'
+                ? 'এক্সেল স্প্রেডশিট সফলভাবে পিডিএফে রূপান্তর ও সেভ হয়েছে।'
+                : 'Converted Excel spreadsheet to PDF and saved to Vault.'
+            );
           } else if (/\.pptx?$/i.test(file.name)) {
             const pdfBytes = await pptxFileToPdf(file);
             await saveNewPdf(pdfBytes, file.name.replace(/\.pptx?$/i, '.pdf'), 'converted', 'Converted from PowerPoint');
-            setResultMsg('Converted PowerPoint presentation to PDF and saved to Vault.');
+            setResultMsg(
+              language === 'bn'
+                ? 'পাওয়ারপয়েন্ট প্রেজেন্টেশন সফলভাবে পিডিএফে রূপান্তর ও সেভ হয়েছে।'
+                : 'Converted PowerPoint presentation to PDF and saved to Vault.'
+            );
           } else {
             const { pdfBytes, html } = await docxFileToPdf(file);
             const thumb = await renderPageThumbnail(pdfBytes, 1, 200).catch(() => undefined);
@@ -1002,24 +1111,46 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             };
             await onSaveResultDoc(record);
             setResultDoc(record);
-            setResultMsg('Converted Word document to PDF and saved to Vault.');
+            setResultMsg(
+              language === 'bn'
+                ? 'ওয়ার্ড ডকুমেন্ট (.DOCX) সফলভাবে পিডিএফে রূপান্তর ও সেভ হয়েছে।'
+                : 'Converted Word document to PDF and saved to Vault.'
+            );
           }
         }
       } else if (toolId === 'excelToPdf') {
         const file = uploadedFiles[0];
-        if (!file) throw new Error('Select an .XLSX or .CSV file.');
+        if (!file) {
+          throw new Error(language === 'bn' ? 'একটি .XLSX বা .CSV ফাইল বাছুন।' : 'Select an .XLSX or .CSV file.');
+        }
         const pdfBytes = await xlsxFileToPdf(file);
         await saveNewPdf(pdfBytes, file.name.replace(/\.(xlsx?|csv)$/i, '.pdf'), 'converted', 'Converted from Excel');
-        setResultMsg('Converted Excel spreadsheet to PDF.');
+        setResultMsg(
+          language === 'bn'
+            ? 'এক্সেল স্প্রেডশিট সফলভাবে পিডিএফে রূপান্তর হয়েছে।'
+            : 'Converted Excel spreadsheet to PDF.'
+        );
       } else if (toolId === 'pptToPdf') {
         const file = uploadedFiles[0];
-        if (!file) throw new Error('Select a .PPTX file.');
+        if (!file) {
+          throw new Error(language === 'bn' ? 'একটি .PPTX ফাইল বাছুন।' : 'Select a .PPTX file.');
+        }
         const pdfBytes = await pptxFileToPdf(file);
         await saveNewPdf(pdfBytes, file.name.replace(/\.pptx?$/i, '.pdf'), 'converted', 'Converted from PowerPoint');
-        setResultMsg('Converted PowerPoint presentation to PDF.');
+        setResultMsg(
+          language === 'bn'
+            ? 'পাওয়ারপয়েন্ট প্রেজেন্টেশন সফলভাবে পিডিএফে রূপান্তর হয়েছে।'
+            : 'Converted PowerPoint presentation to PDF.'
+        );
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Operation failed.');
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : language === 'bn'
+          ? 'কাজটি সম্পন্ন করা যায়নি।'
+          : 'Operation failed.'
+      );
     } finally {
       setRunning(false);
     }
@@ -1048,7 +1179,9 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                 <FolderOpen className="w-6 h-6 text-[#2563EB]" />
                 <span className="text-sm font-bold text-[#142B4A] dark:text-white">
                   {uploadedFiles.length > 0
-                    ? `${uploadedFiles.length} file(s) selected from Device`
+                    ? language === 'bn'
+                      ? `ডিভাইস থেকে ${uploadedFiles.length}টি ফাইল নির্বাচিত`
+                      : `${uploadedFiles.length} file(s) selected from Device`
                     : language === 'bn'
                     ? 'ডিভাইস স্টোরেজ থেকে ফাইল ইমপোর্ট করুন'
                     : 'Import from Device Storage'}
@@ -1089,15 +1222,24 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
               </label>
 
               {uploadedFiles.length > 0 && (
-                <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                <div className="space-y-1.5 max-h-48 overflow-y-auto">
                   {uploadedFiles.map((f, idx) => (
                     <div
                       key={`${f.name}_${idx}`}
-                      className="px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-between gap-2 text-xs"
+                      className="px-2.5 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-between gap-2 text-xs"
                     >
-                      <span className="truncate font-medium">
-                        {idx + 1}. {f.name} ({formatBytes(f.size)})
-                      </span>
+                      <div className="flex items-center gap-2 min-w-0">
+                        {toolId === 'imagesToPdf' && uploadedImageUrls[idx] && (
+                          <img
+                            src={uploadedImageUrls[idx]}
+                            alt={f.name}
+                            className="w-8 h-8 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                          />
+                        )}
+                        <span className="truncate font-medium">
+                          {idx + 1}. {f.name} ({formatBytes(f.size)})
+                        </span>
+                      </div>
                       <div className="flex items-center gap-1 shrink-0">
                         {toolId === 'imagesToPdf' && uploadedFiles.length > 1 && (
                           <>
@@ -1243,13 +1385,25 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                       : `Merge Order (${mergeQueue.length} selected)`}
                   </span>
                   {mergeQueue.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setMergeQueue([])}
-                      className="text-[11px] font-semibold text-rose-500 hover:underline"
-                    >
-                      {language === 'bn' ? 'সব মুছুন' : 'Clear all'}
-                    </button>
+                    <div className="flex items-center gap-3">
+                      {mergeQueue.length >= 2 && (
+                        <button
+                          type="button"
+                          onClick={() => setMergeQueue((prev) => [...prev].reverse())}
+                          className="text-[11px] font-semibold text-[#2563EB] hover:underline flex items-center gap-1"
+                        >
+                          <ArrowUpDown className="w-3 h-3" />
+                          <span>{language === 'bn' ? 'ক্রম উল্টান' : 'Reverse'}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setMergeQueue([])}
+                        className="text-[11px] font-semibold text-rose-500 hover:underline"
+                      >
+                        {language === 'bn' ? 'সব মুছুন' : 'Clear all'}
+                      </button>
+                    </div>
                   )}
                 </div>
 
@@ -1276,7 +1430,13 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                             </p>
                             <p className="text-[10.5px] font-mono-nums text-slate-500">
                               {item.pageCount}p · {formatBytes(item.sizeBytes)} ·{' '}
-                              {item.source === 'device' ? 'Device' : 'Recent'}
+                              {item.source === 'device'
+                                ? language === 'bn'
+                                  ? 'ডিভাইস'
+                                  : 'Device'
+                                : language === 'bn'
+                                ? 'রিসেন্ট'
+                                : 'Recent'}
                             </p>
                           </div>
                         </div>
@@ -1375,7 +1535,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                       ) : null;
                     })()}
                   </div>
-                  <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 flex-1 max-w-[180px]">
+                  <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 flex-1 max-w-[190px]">
                     <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     <input
                       type="text"
@@ -1384,6 +1544,16 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                       placeholder={language === 'bn' ? 'খুঁজুন...' : 'Filter recent...'}
                       className="w-full bg-transparent text-xs focus:outline-none"
                     />
+                    {mergeSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setMergeSearch('')}
+                        aria-label={language === 'bn' ? 'সার্চ মুছুন' : 'Clear filter'}
+                        className="text-slate-400 hover:text-slate-700 dark:hover:text-white shrink-0"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1411,7 +1581,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                             <p className="truncate font-semibold">{d.name}</p>
                             <p className="text-[10.5px] font-mono-nums text-slate-500">
                               {d.pageCount}p · {formatBytes(d.sizeBytes)} ·{' '}
-                              {formatRelativeTime(d.lastOpenedAt || d.updatedAt)}
+                              {formatRelativeTime(d.lastOpenedAt || d.updatedAt, language)}
                             </p>
                           </div>
                           <span
@@ -2582,12 +2752,35 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             </div>
           )}
 
+          {(() => {
+            const missingHint =
+              toolId === 'merge' && mergeQueue.length < 2
+                ? language === 'bn'
+                  ? `মার্জ শুরু করতে কমপক্ষে ২টি পিডিএফ যোগ করুন (বর্তমানে ${mergeQueue.length}টি)।`
+                  : `Add at least 2 PDFs above to enable Merge (${mergeQueue.length}/2 added).`
+                : needsExternalFile && uploadedFiles.length === 0 && !recentExternalDocId
+                ? language === 'bn'
+                  ? 'শুরু করতে ডিভাইস স্টোরেজ থেকে ফাইল বা নিচ থেকে রিসেন্ট ডকুমেন্ট বাছুন।'
+                  : 'Pick a file from Device Storage or choose a Recent File above to continue.'
+                : !needsExternalFile && toolId !== 'merge' && !primaryDoc && !(toolId === 'unlockPdf' && uploadedFiles[0])
+                ? language === 'bn'
+                  ? 'উপরে থেকে একটি পিডিএফ ফাইল নির্বাচন বা ইমপোর্ট করুন।'
+                  : 'Import or select a PDF document above to get started.'
+                : null;
+            return missingHint ? (
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 px-1">
+                <Info className="w-3.5 h-3.5 text-[#06B6D4] shrink-0" />
+                <span>{missingHint}</span>
+              </p>
+            ) : null;
+          })()}
+
           <button
             onClick={handleRun}
             disabled={running}
-            className="w-full min-h-[48px] rounded-xl bg-[#2563EB] disabled:opacity-40 text-white text-sm font-semibold flex items-center justify-center gap-2"
+            className="w-full min-h-[48px] rounded-xl bg-[#2563EB] hover:bg-blue-600 disabled:opacity-50 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
           >
-            <Download className="w-4 h-4" />
+            {running ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
             <span>
               {running
                 ? language === 'bn'

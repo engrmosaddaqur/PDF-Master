@@ -7,6 +7,8 @@ import {
   Copy,
   Download,
   Edit3,
+  Eye,
+  EyeOff,
   FileText,
   FileUp,
   Folder,
@@ -89,6 +91,7 @@ export const FilesTab: React.FC<FilesTabProps> = ({
   const [infoDoc, setInfoDoc] = useState<DocumentRecord | null>(null);
   const [unlockTarget, setUnlockTarget] = useState<DocumentRecord | null>(null);
   const [unlockPass, setUnlockPass] = useState('');
+  const [showUnlockPass, setShowUnlockPass] = useState(false);
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [renameTarget, setRenameTarget] = useState<DocumentRecord | null>(null);
   const [renameValue, setRenameValue] = useState('');
@@ -389,6 +392,16 @@ export const FilesTab: React.FC<FilesTabProps> = ({
             }
             className="flex-1 bg-transparent text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none"
           />
+          {query && (
+            <button
+              type="button"
+              onClick={() => setQuery('')}
+              aria-label={language === 'bn' ? 'সার্চ মুছুন' : 'Clear search'}
+              className="min-h-[30px] min-w-[30px] flex items-center justify-center rounded-full text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-[#1A243B]"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
         </div>
         <button
           onClick={() => {
@@ -573,11 +586,39 @@ export const FilesTab: React.FC<FilesTabProps> = ({
 
       {/* Documents List */}
       {filteredDocs.length === 0 ? (
-        <div className="rounded-2xl bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] py-14 px-6 text-center">
-          <FileText className="w-10 h-10 text-slate-300 dark:text-slate-700 mx-auto mb-2" />
+        <div className="rounded-2xl bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] py-12 px-6 text-center space-y-3">
+          <FileText className="w-10 h-10 text-slate-300 dark:text-slate-700 mx-auto" />
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            {t.files.emptyCategory}
+            {query.trim() || activeFolderId
+              ? language === 'bn'
+                ? 'এই ফিল্টার বা সার্চে কোনো ডকুমেন্ট পাওয়া যায়নি।'
+                : 'No documents match your current search or folder.'
+              : t.files.emptyCategory}
           </p>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {(query.trim() || activeFolderId) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setQuery('');
+                  setActiveFolderId(null);
+                }}
+                className="min-h-[38px] px-4 rounded-xl bg-slate-100 dark:bg-[#1A243B] text-xs font-semibold text-slate-700 dark:text-slate-200"
+              >
+                {language === 'bn' ? 'ফিল্টার রিসেট' : 'Clear Filter'}
+              </button>
+            )}
+            {category !== 'trash' && (
+              <button
+                type="button"
+                onClick={onImportPdf}
+                className="min-h-[38px] px-4 rounded-xl bg-[#2563EB] text-white text-xs font-semibold flex items-center gap-1.5"
+              >
+                <FileUp className="w-3.5 h-3.5" />
+                <span>{t.home.importPdf}</span>
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -879,20 +920,34 @@ export const FilesTab: React.FC<FilesTabProps> = ({
               <h3 className="font-display text-base font-bold">{t.files.unlockVault}</h3>
             </div>
             <p className="text-xs text-slate-500 truncate">{unlockTarget.name}</p>
-            <input
-              type="password"
-              value={unlockPass}
-              onChange={(e) => setUnlockPass(e.target.value)}
-              placeholder={language === 'bn' ? 'ভল্ট পাসওয়ার্ড দিন' : 'Enter Vault password'}
-              autoFocus
-              className="w-full min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0D1322] text-sm"
-            />
+            <div className="relative">
+              <input
+                type={showUnlockPass ? 'text' : 'password'}
+                value={unlockPass}
+                onChange={(e) => setUnlockPass(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleUnlockSubmit();
+                }}
+                placeholder={language === 'bn' ? 'ভল্ট পাসওয়ার্ড দিন' : 'Enter Vault password'}
+                autoFocus
+                className="w-full min-h-[44px] pl-3 pr-11 rounded-xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0D1322] text-sm"
+              />
+              <button
+                type="button"
+                onClick={() => setShowUnlockPass((v) => !v)}
+                aria-label={showUnlockPass ? 'Hide password' : 'Show password'}
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white"
+              >
+                {showUnlockPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
             {unlockError && <p className="text-xs text-rose-500">{unlockError}</p>}
             <div className="grid grid-cols-2 gap-2">
               <button
                 onClick={() => {
                   setUnlockTarget(null);
                   setUnlockPass('');
+                  setShowUnlockPass(false);
                   setUnlockError(null);
                 }}
                 className="min-h-[44px] rounded-xl bg-slate-100 dark:bg-[#1A243B] text-xs font-semibold"

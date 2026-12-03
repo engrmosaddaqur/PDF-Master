@@ -36,20 +36,29 @@ interface CreateTabProps {
 const TEMPLATES = [
   {
     id: 'proposal',
-    title: 'Business Proposal',
-    desc: 'A4 executive summary, milestones & pricing table',
+    title: { en: 'Business Proposal', bn: 'ব্যবসায়িক প্রস্তাবনা' },
+    desc: {
+      en: 'A4 executive summary, milestones & pricing table',
+      bn: 'A4 সারসংক্ষেপ, ধাপ ও মূল্য তালিকাসহ টেবিল',
+    },
     html: `<h1>Business Proposal 2026</h1><p><strong>Prepared For:</strong> Client Operations</p><h2>1. Executive Overview</h2><p>Outline your project scope, deliverables, and timeline here.</p><h2>2. Investment Breakdown</h2><table style="width:100%;border-collapse:collapse;"><tr><th style="border:1px solid #cbd5e1;padding:6px;background:#eff6ff;">Phase</th><th style="border:1px solid #cbd5e1;padding:6px;background:#eff6ff;">Timeline</th><th style="border:1px solid #cbd5e1;padding:6px;background:#eff6ff;">Amount</th></tr><tr><td style="border:1px solid #cbd5e1;padding:6px;">Discovery &amp; Design</td><td style="border:1px solid #cbd5e1;padding:6px;">2 Weeks</td><td style="border:1px solid #cbd5e1;padding:6px;">$2,400</td></tr><tr><td style="border:1px solid #cbd5e1;padding:6px;">Delivery</td><td style="border:1px solid #cbd5e1;padding:6px;">4 Weeks</td><td style="border:1px solid #cbd5e1;padding:6px;">$4,800</td></tr></table>`,
   },
   {
     id: 'bengali_letter',
-    title: 'বাংলা আবেদনপত্র / Notice',
-    desc: 'Formal Bengali Unicode template ready for A4 PDF',
+    title: { en: 'বাংলা Notice / Letter', bn: 'বাংলা আবেদনপত্র / নোটিশ' },
+    desc: {
+      en: 'Formal Bengali Unicode template ready for A4 PDF',
+      bn: 'A4 প্রিন্টের উপযোগী প্রাতিষ্ঠানিক বাংলা আবেদনপত্র',
+    },
     html: `<h1>দাপ্তরিক আবেদনপত্র</h1><p>তারিখ: ১৪ নভেম্বর ২০২৬</p><p>বরাবর,<br/>প্রধান নির্বাহী কর্মকর্তা<br/>প্রতিষ্ঠানের নাম</p><p><strong>বিষয়: প্রয়োজনীয় নথিপত্র অনুমোদনের আবেদন।</strong></p><p>মহোদয়,<br/>সবিনয় নিবেদন এই যে, আমাদের চলমান প্রকল্পের কাজের জন্য প্রয়োজনীয় দলিলপত্র পর্যালোচনা ও স্বাক্ষরের জন্য সংযুক্ত করা হলো।</p><p>বিনীত,<br/>আপনার নাম ও পদবি</p>`,
   },
   {
     id: 'report',
-    title: 'Academic / Field Report',
-    desc: 'Structured headings, findings & bulleted takeaways',
+    title: { en: 'Academic / Field Report', bn: 'একাডেমিক / ফিল্ড রিপোর্ট' },
+    desc: {
+      en: 'Structured headings, findings & bulleted takeaways',
+      bn: 'শিরোনাম, পর্যবেক্ষণ ও সুপারিশসহ সুশৃঙ্খল ফরম্যাট',
+    },
     html: `<h1>Field Inspection Report</h1><p>Date: November 2026 · Location: Regional Facility</p><h2>Key Findings</h2><ul><li>Primary equipment calibration verified within tolerance.</li><li>Safety compliance checklist completed across all stations.</li></ul><h2>Recommendations</h2><p>Schedule follow-up review in 30 days.</p>`,
   },
 ];
@@ -260,13 +269,21 @@ export const CreateTab: React.FC<CreateTabProps> = ({
             <span className="text-xs font-semibold text-slate-600 dark:text-slate-300 block">
               {language === 'bn' ? 'ফাইলের নাম' : 'File name'}
             </span>
-            <input
-              type="text"
-              value={fileName}
-              onChange={(e) => setFileName(e.target.value)}
-              placeholder="Untitled"
-              className="w-full min-h-[46px] px-4 rounded-full border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0D1322] text-sm text-slate-900 dark:text-white focus:outline-none focus:border-[#3B82F6]"
-            />
+            <div className="relative">
+              <input
+                type="text"
+                value={fileName}
+                onChange={(e) => setFileName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !creating) void handleBlankSubmit();
+                }}
+                placeholder="Untitled"
+                className="w-full min-h-[46px] pl-4 pr-12 rounded-full border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0D1322] text-sm text-slate-900 dark:text-white focus:outline-none focus:border-[#3B82F6]"
+              />
+              <span className="absolute right-4 top-1/2 -translate-y-1/2 text-xs font-mono-nums text-slate-400 pointer-events-none">
+                .pdf
+              </span>
+            </div>
           </label>
         </div>
       </section>
@@ -306,9 +323,9 @@ export const CreateTab: React.FC<CreateTabProps> = ({
               className="p-4 rounded-2xl bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] hover:border-[#3B82F6]/50 text-left space-y-1.5 active:scale-[0.99]"
             >
               <p className="text-sm font-bold text-slate-900 dark:text-white">
-                {tpl.title}
+                {tpl.title[language]}
               </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400">{tpl.desc}</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">{tpl.desc[language]}</p>
             </button>
           ))}
         </div>
@@ -338,7 +355,7 @@ export const CreateTab: React.FC<CreateTabProps> = ({
                   </div>
                 </div>
                 <span className="text-xs font-semibold text-[#3B82F6] shrink-0 ml-2">
-                  Edit Draft
+                  {language === 'bn' ? 'ড্রাফট এডিট' : 'Edit Draft'}
                 </span>
               </button>
             ))}
