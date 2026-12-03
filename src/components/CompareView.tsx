@@ -16,7 +16,12 @@ import {
 } from 'lucide-react';
 import type { AppLanguage, DocumentRecord } from '../types';
 import { getT } from '../i18n/translations';
-import { extractDocumentPagesText, renderPageToDataUrl } from '../services/pdfEngine';
+import {
+  extractDocumentPagesText,
+  renderPageToCanvas,
+  renderPageToDataUrl,
+} from '../services/pdfEngine';
+import { createOcrWorkerSession } from '../services/ocrService';
 import {
   comparePdfPagesText,
   formatDiffReportText,
@@ -69,6 +74,8 @@ export const CompareView: React.FC<CompareViewProps> = ({
   const [comparedPair, setComparedPair] = useState<{ a: DocumentRecord; b: DocumentRecord } | null>(
     null
   );
+  const [runningOcrCompare, setRunningOcrCompare] = useState(false);
+  const [usedOcrCompare, setUsedOcrCompare] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [sideScale, setSideScale] = useState(1.0);
   const sideRootRef = useRef<HTMLDivElement | null>(null);
@@ -119,6 +126,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
     if (!docA || !docB) return;
     setPickerSlot(null);
     setRunning(true);
+    setUsedOcrCompare(false);
     setErrorMsg(null);
     try {
       const [pagesA, pagesB] = await Promise.all([
@@ -136,6 +144,42 @@ export const CompareView: React.FC<CompareViewProps> = ({
       setErrorMsg(err instanceof Error ? err.message : 'Failed to compare selected PDFs.');
     } finally {
       setRunning(false);
+    }
+  };
+
+  const handleRunOcrComparison = async () => {
+    if (!comparedPair || runningOcrCompare) return;
+    setRunningOcrCompare(true);
+    setErrorMsg(null);
+    let ocrSession: Awaited<ReturnType<typeof createOcrWorkerSession>> | null = null;
+    try {
+      ocrSession = await createOcrWorkerSession('eng+ben');
+      const extractViaOcr = async (pdfBytes: ArrayBuffer, pageCount: number) => {
+        const limit = Math.min(12, pageCount);
+        const pages: Array<{ pageNumber: number; text: string }> = [];
+        for (let p = 1; p <= limit; p++) {
+          const canvas = document.createElement('canvas');
+          try {
+            await renderPageToCanvas(pdfBytes, p, canvas, 1.8);
+            const ocrText = await ocrSession!.recognize(canvas);
+            pages.push({ pageNumber: p, text: ocrText });
+          } finally {
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+        }
+        return pages;
+      };
+      const pagesA = await extractViaOcr(comparedPair.a.pdfBytes, comparedPair.a.pageCount);
+      const pagesB = await extractViaOcr(comparedPair.b.pdfBytes, comparedPair.b.pageCount);
+      const result = comparePdfPagesText(pagesA, pagesB);
+      setSummary(result);
+      setUsedOcrCompare(true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'OCR comparison failed.');
+    } finally {
+      await ocrSession?.terminate();
+      setRunningOcrCompare(false);
     }
   };
 
@@ -436,6 +480,47 @@ export const CompareView: React.FC<CompareViewProps> = ({
                     {language === 'bn' ? 'শুধু পরিবর্তিত পৃষ্ঠা' : 'Changed Pages Only'}
                   </button>
                 </div>
+
+                {summary.totalAdded === 0 &&
+                  summary.totalDeleted === 0 &&
+                  summary.totalUnchanged === 0 &&
+                  !usedOcrCompare && (
+                    <div className="rounded-2xl bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800 p-4 space-y-2.5 text-xs">
+                      <p className="font-semibold text-amber-900 dark:text-amber-200">
+                        {language === 'bn'
+                          ? 'এই পিডিএফগুলোতে কোনো সিলেক্টেবল টেক্সট পাওয়া যায়নি (সম্ভবত স্ক্যান করা ছবি)।'
+                          : 'No selectable text layer was found (these look like scanned image PDFs).'}
+                      </p>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={runningOcrCompare}
+                          onClick={() => void handleRunOcrComparison()}
+                          className="min-h-[38px] px-3 rounded-xl bg-[#2563EB] disabled:opacity-50 text-white font-semibold flex items-center gap-1.5"
+                        >
+                          {runningOcrCompare && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          <span>
+                            {runningOcrCompare
+                              ? language === 'bn'
+                                ? 'OCR চলছে...'
+                                : 'Running OCR...'
+                              : language === 'bn'
+                              ? 'OCR চালিয়ে টেক্সট তুলনা করুন'
+                              : 'Run OCR Text Compare'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setMode('sideBySide')}
+                          className="min-h-[38px] px-3 rounded-xl bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 font-semibold"
+                        >
+                          {language === 'bn'
+                            ? 'পাশাপাশি ভিজ্যুয়াল তুলনায় যান'
+                            : 'Switch to Side-by-Side'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                 {visibleDiffPages.length === 0 ? (
                   <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 text-center text-xs text-slate-500">

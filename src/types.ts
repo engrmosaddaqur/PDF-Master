@@ -122,6 +122,8 @@ export interface AppSettings {
   scannerDefaultFilter: 'docPro' | 'cleanNotes' | 'color' | 'magic' | 'grayscale' | 'bw';
   exportQuality: 'standard' | 'high' | 'maximum';
   localOnlyMode: boolean;
+  autoBackupIntervalDays?: 0 | 1 | 7;
+  lastBackupAt?: number;
 }
 
 export interface ExtractedTextRun {
@@ -259,6 +261,7 @@ export interface AnnotationOverlay {
     | 'circle'
     | 'arrow'
     | 'whiteout'
+    | 'redact'
     | 'sticky'
     | 'signature'
     | 'stamp';

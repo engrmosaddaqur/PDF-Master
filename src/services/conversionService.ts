@@ -22,16 +22,18 @@ import * as pdfjsLib from 'pdfjs-dist';
 import type { PdfFontFamily, WordPageSettings } from '../types';
 import {
   PAPER_DIMENSIONS,
+  assertPdfNotEncrypted,
+  canUseNotoBengaliVector,
   cloneBuffer,
+  embedBengaliVectorFonts,
   getSharedPdfDocument,
   hasNonWinAnsiChars,
   hexToRgb,
   renderPageToCanvas,
   renderPageToDataUrl,
   renderUnicodeTextPng,
-  splitPdfByRanges,
 } from './pdfEngine';
-import { runOnDeviceOcr } from './ocrService';
+import { createOcrWorkerSession, type OcrWorkerSession } from './ocrService';
 
 export type ImageToPdfFitMode = 'a4-fit' | 'a4-fill' | 'auto';
 
@@ -73,15 +75,23 @@ export async function imagesToPdf(
       img.src = dataUrl;
     });
 
+    const rawW = imgEl.naturalWidth || 800;
+    const rawH = imgEl.naturalHeight || 1000;
+    const maxDim = 2800;
+    const downScale = Math.max(rawW, rawH) > maxDim ? maxDim / Math.max(rawW, rawH) : 1;
+
     const canvas = document.createElement('canvas');
-    canvas.width = imgEl.naturalWidth || 800;
-    canvas.height = imgEl.naturalHeight || 1000;
+    canvas.width = Math.max(1, Math.round(rawW * downScale));
+    canvas.height = Math.max(1, Math.round(rawH * downScale));
     const ctx = canvas.getContext('2d')!;
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(imgEl, 0, 0);
+    ctx.drawImage(imgEl, 0, 0, canvas.width, canvas.height);
 
     const jpgUrl = canvas.toDataURL('image/jpeg', 0.92);
+    canvas.width = 0;
+    canvas.height = 0;
+
     const bin = atob(jpgUrl.split(',')[1]);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -148,11 +158,22 @@ export async function splitPdfPagesAsZip(
   pageNumbers1Based: number[],
   baseName: string
 ): Promise<ArrayBuffer> {
+  const src = await PDFDocument.load(cloneBuffer(pdfBytes), { ignoreEncryption: true });
+  assertPdfNotEncrypted(src);
+  const totalPages = src.getPageCount();
   const zip = new JSZip();
   const cleanBase = baseName.replace(/\.pdf$/i, '') || 'document';
+
   for (const pageNum of pageNumbers1Based) {
-    const single = await splitPdfByRanges(pdfBytes, [pageNum]);
-    zip.file(`${cleanBase}_page_${String(pageNum).padStart(3, '0')}.pdf`, new Uint8Array(single));
+    if (pageNum < 1 || pageNum > totalPages) continue;
+    const singleDoc = await PDFDocument.create();
+    const [copied] = await singleDoc.copyPages(src, [pageNum - 1]);
+    singleDoc.addPage(copied);
+    const out = await singleDoc.save();
+    zip.file(
+      `${cleanBase}_page_${String(pageNum).padStart(3, '0')}.pdf`,
+      out
+    );
   }
   return zip.generateAsync({ type: 'arraybuffer' });
 }
@@ -735,47 +756,55 @@ export async function pdfToDocxBytes(
 
   const children: Array<Paragraph | Table> = [];
   const cleanDocTitle = title.replace(/\.pdf$/i, '');
+  let ocrSession: OcrWorkerSession | null = null;
 
-  for (let pageIdx = 0; pageIdx < pages.length; pageIdx++) {
-    const page = pages[pageIdx];
-    if (pageIdx > 0 && preservePageBreaks) {
-      children.push(new Paragraph({ children: [new PageBreak()] }));
-    }
-
-    const rows = clusterSpansIntoRows(page.spans, page.width);
-    if (rows.length === 0) {
-      // Scanned or image-only PDF page: embed high-res visual image + optional OCR text
-      if (useOcr) {
-        try {
-          const canvas = document.createElement('canvas');
-          await renderPageToCanvas(pdfBytes, page.pageNumber, canvas, 2);
-          const ocrText = await runOnDeviceOcr(canvas, 'eng+ben');
-          if (ocrText.trim()) {
-            ocrUsed = true;
-            extractedChars += ocrText.trim().length;
-            ocrText
-              .split(/\r?\n/)
-              .map((l) => l.trim())
-              .filter(Boolean)
-              .forEach((line) => {
-                children.push(
-                  new Paragraph({
-                    spacing: { after: 120, line: 276 },
-                    children: [
-                      new TextRun({
-                        text: line,
-                        font: 'Calibri',
-                        size: 22,
-                      }),
-                    ],
-                  })
-                );
-              });
-          }
-        } catch {
-          // ignore OCR error on page
-        }
+  try {
+    for (let pageIdx = 0; pageIdx < pages.length; pageIdx++) {
+      const page = pages[pageIdx];
+      if (pageIdx > 0 && preservePageBreaks) {
+        children.push(new Paragraph({ children: [new PageBreak()] }));
       }
+
+      const rows = clusterSpansIntoRows(page.spans, page.width);
+      if (rows.length === 0) {
+        // Scanned or image-only PDF page: embed high-res visual image + optional OCR text
+        if (useOcr) {
+          const canvas = document.createElement('canvas');
+          try {
+            if (!ocrSession) {
+              ocrSession = await createOcrWorkerSession('eng+ben');
+            }
+            await renderPageToCanvas(pdfBytes, page.pageNumber, canvas, 2);
+            const ocrText = await ocrSession.recognize(canvas);
+            if (ocrText.trim()) {
+              ocrUsed = true;
+              extractedChars += ocrText.trim().length;
+              ocrText
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .filter(Boolean)
+                .forEach((line) => {
+                  children.push(
+                    new Paragraph({
+                      spacing: { after: 120, line: 276 },
+                      children: [
+                        new TextRun({
+                          text: line,
+                          font: 'Calibri',
+                          size: 22,
+                        }),
+                      ],
+                    })
+                  );
+                });
+            }
+          } catch {
+            // ignore OCR error on page
+          } finally {
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+        }
 
       if (includeVisualOnScanned) {
         try {
@@ -978,6 +1007,9 @@ export async function pdfToDocxBytes(
       }
     }
   }
+  } finally {
+    await ocrSession?.terminate().catch(() => {});
+  }
 
   const docx = new Document({
     title: cleanDocTitle,
@@ -1114,88 +1146,99 @@ export async function pdfToXlsxBytes(
   let ocrUsed = false;
 
   const combinedRows: Array<Array<ParsedExcelCell>> = [];
+  let ocrSession: OcrWorkerSession | null = null;
 
-  for (const page of pages) {
-    const rows = clusterSpansIntoRows(page.spans, page.width);
-    let pageParsedRows: Array<Array<ParsedExcelCell>> = [];
+  try {
+    for (const page of pages) {
+      const rows = clusterSpansIntoRows(page.spans, page.width);
+      let pageParsedRows: Array<Array<ParsedExcelCell>> = [];
 
-    if (rows.length > 0) {
-      rows.forEach((r) =>
-        r.cells.forEach((c) => {
-          extractedChars += c.text.length;
-        })
-      );
-
-      // Build stable column intervals ONLY from multi-cell rows so centered titles/headers never shift columns
-      const multiCellRows = rows.filter((r) => r.cells.length >= 2).map((r) => r.cells);
-      const colIntervals = buildColumnIntervals(multiCellRows);
-
-      pageParsedRows = rows.map((row) => {
-        if (colIntervals.length <= 1 || row.cells.length === 1) {
-          if (row.cells.length === 1 && colIntervals.length > 1) {
-            const ci = matchCellToColumn(row.cells[0], colIntervals);
-            const arr: ParsedExcelCell[] = Array.from({ length: ci + 1 }, () => ({ value: '' }));
-            // Place wide full-width headings at column 0; place aligned single values in their matched column
-            const targetIdx =
-              row.cells[0].right - row.cells[0].x > page.width * 0.45 ? 0 : ci;
-            arr[targetIdx] = parseExcelCellValue(row.cells[0].text);
-            return arr;
-          }
-          return row.cells.map((c) => parseExcelCellValue(c.text));
-        }
-
-        const rowArr: Array<{ raw: string }> = Array.from(
-          { length: colIntervals.length },
-          () => ({ raw: '' })
+      if (rows.length > 0) {
+        rows.forEach((r) =>
+          r.cells.forEach((c) => {
+            extractedChars += c.text.length;
+          })
         );
-        for (const cell of row.cells) {
-          const ci = matchCellToColumn(cell, colIntervals);
-          rowArr[ci].raw = rowArr[ci].raw ? `${rowArr[ci].raw} ${cell.text}` : cell.text;
-        }
-        const parsed = rowArr.map((c) => parseExcelCellValue(c.raw));
-        while (parsed.length > 1 && parsed[parsed.length - 1].value === '') {
-          parsed.pop();
-        }
-        return parsed;
-      });
-    } else if (useOcr) {
-      // Scanned page fallback via on-device OCR splitting multi-space gaps into columns
-      try {
-        const canvas = document.createElement('canvas');
-        await renderPageToCanvas(pdfBytes, page.pageNumber, canvas, 2);
-        const ocrText = await runOnDeviceOcr(canvas, 'eng+ben');
-        if (ocrText.trim()) {
-          ocrUsed = true;
-          extractedChars += ocrText.trim().length;
-          pageParsedRows = ocrText
-            .split(/\r?\n/)
-            .map((line) => line.trim())
-            .filter(Boolean)
-            .map((line) =>
-              line
-                .split(/\s{2,}|\t+/)
-                .map((col) => parseExcelCellValue(col))
-            );
-        }
-      } catch {
-        // leave empty fallback message
-      }
-    }
 
-    if (mergeSheets) {
-      if (pages.length > 1) {
-        combinedRows.push([{ value: `--- Page ${page.pageNumber} ---` }]);
+        // Build stable column intervals ONLY from multi-cell rows so centered titles/headers never shift columns
+        const multiCellRows = rows.filter((r) => r.cells.length >= 2).map((r) => r.cells);
+        const colIntervals = buildColumnIntervals(multiCellRows);
+
+        pageParsedRows = rows.map((row) => {
+          if (colIntervals.length <= 1 || row.cells.length === 1) {
+            if (row.cells.length === 1 && colIntervals.length > 1) {
+              const ci = matchCellToColumn(row.cells[0], colIntervals);
+              const arr: ParsedExcelCell[] = Array.from({ length: ci + 1 }, () => ({ value: '' }));
+              // Place wide full-width headings at column 0; place aligned single values in their matched column
+              const targetIdx =
+                row.cells[0].right - row.cells[0].x > page.width * 0.45 ? 0 : ci;
+              arr[targetIdx] = parseExcelCellValue(row.cells[0].text);
+              return arr;
+            }
+            return row.cells.map((c) => parseExcelCellValue(c.text));
+          }
+
+          const rowArr: Array<{ raw: string }> = Array.from(
+            { length: colIntervals.length },
+            () => ({ raw: '' })
+          );
+          for (const cell of row.cells) {
+            const ci = matchCellToColumn(cell, colIntervals);
+            rowArr[ci].raw = rowArr[ci].raw ? `${rowArr[ci].raw} ${cell.text}` : cell.text;
+          }
+          const parsed = rowArr.map((c) => parseExcelCellValue(c.raw));
+          while (parsed.length > 1 && parsed[parsed.length - 1].value === '') {
+            parsed.pop();
+          }
+          return parsed;
+        });
+      } else if (useOcr) {
+        // Scanned page fallback via on-device OCR splitting multi-space gaps into columns
+        const canvas = document.createElement('canvas');
+        try {
+          if (!ocrSession) {
+            ocrSession = await createOcrWorkerSession('eng+ben');
+          }
+          await renderPageToCanvas(pdfBytes, page.pageNumber, canvas, 2);
+          const ocrText = await ocrSession.recognize(canvas);
+          if (ocrText.trim()) {
+            ocrUsed = true;
+            extractedChars += ocrText.trim().length;
+            pageParsedRows = ocrText
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter(Boolean)
+              .map((line) =>
+                line
+                  .split(/\s{2,}|\t+/)
+                  .map((col) => parseExcelCellValue(col))
+              );
+          }
+        } catch {
+          // leave empty fallback message
+        } finally {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
       }
-      if (pageParsedRows.length > 0) {
-        combinedRows.push(...pageParsedRows);
+
+      if (mergeSheets) {
+        if (pages.length > 1) {
+          combinedRows.push([{ value: `--- Page ${page.pageNumber} ---` }]);
+        }
+        if (pageParsedRows.length > 0) {
+          combinedRows.push(...pageParsedRows);
+        } else {
+          combinedRows.push([{ value: `(Page ${page.pageNumber}: No tabular text detected)` }]);
+        }
+        combinedRows.push([]);
       } else {
-        combinedRows.push([{ value: `(Page ${page.pageNumber}: No tabular text detected)` }]);
+        const ws = buildSheetFromRows(pageParsedRows);
+        XLSX.utils.book_append_sheet(wb, ws, `Page_${page.pageNumber}`.slice(0, 31));
       }
-      combinedRows.push([]);
-    } else {
-      const ws = buildSheetFromRows(pageParsedRows);
-      XLSX.utils.book_append_sheet(wb, ws, `Page_${page.pageNumber}`.slice(0, 31));
     }
+  } finally {
+    await ocrSession?.terminate().catch(() => {});
   }
 
   if (mergeSheets) {
@@ -1364,7 +1407,9 @@ export async function pdfToPptxBytes(
 
   // Editable Slides Mode: real positioned DrawingML text shapes + native PowerPoint tables + scanned visual fallback
   let hasAnyImage = false;
+  let ocrSession: OcrWorkerSession | null = null;
 
+  try {
   for (let pIdx = 0; pIdx < pages.length; pIdx++) {
     const page = pages[pIdx];
     const slideIdx = pIdx + 1;
@@ -1403,10 +1448,13 @@ export async function pdfToPptxBytes(
       </p:pic>`);
 
       if (useOcr) {
+        const canvas = document.createElement('canvas');
         try {
-          const canvas = document.createElement('canvas');
+          if (!ocrSession) {
+            ocrSession = await createOcrWorkerSession('eng+ben');
+          }
           await renderPageToCanvas(pdfBytes, page.pageNumber, canvas, 2);
-          const ocrText = await runOnDeviceOcr(canvas, 'eng+ben');
+          const ocrText = await ocrSession.recognize(canvas);
           if (ocrText.trim()) {
             editableBlocks++;
             const paras = ocrText
@@ -1431,6 +1479,9 @@ export async function pdfToPptxBytes(
           }
         } catch {
           // ignore OCR error
+        } finally {
+          canvas.width = 0;
+          canvas.height = 0;
         }
       }
     } else {
@@ -1553,6 +1604,9 @@ export async function pdfToPptxBytes(
       );
     }
   }
+  } finally {
+    await ocrSession?.terminate().catch(() => {});
+  }
 
   zip.file(
     '[Content_Types].xml',
@@ -1647,7 +1701,7 @@ export async function xlsxFileToPdf(file: File): Promise<ArrayBuffer> {
   for (const sheetName of wb.SheetNames) {
     const sheet = wb.Sheets[sheetName];
     const tableHtml = XLSX.utils.sheet_to_html(sheet);
-    html += `<h2 style="margin:12px 0 6px;font-size:16px;font-weight:700;color:#142B4A;">${sheetName}</h2>${tableHtml}`;
+    html += `<h2 style="margin:12px 0 6px;font-size:16px;font-weight:700;color:#142B4A;">${escapeHtmlText(sheetName)}</h2>${tableHtml}`;
   }
   return htmlDocumentToPdf(html, {
     paperSize: 'A4',
@@ -1790,9 +1844,19 @@ export async function htmlDocumentToPdf(
   const parsed = parser.parseFromString(`<div>${htmlContent}</div>`, 'text/html');
   const rootEl = parsed.body.firstElementChild || parsed.body;
 
+  interface InlineSegment {
+    text: string;
+    bold: boolean;
+    italic: boolean;
+    underline: boolean;
+    color: string;
+    fontTone: 'sans' | 'serif' | 'mono';
+  }
+
   interface RenderBlock {
     kind: 'heading' | 'paragraph' | 'list-item' | 'table' | 'image' | 'page-break';
     text?: string;
+    segments?: InlineSegment[];
     fontSize?: number;
     fontTone?: 'sans' | 'serif' | 'mono';
     bold?: boolean;
@@ -1811,11 +1875,82 @@ export async function htmlDocumentToPdf(
     const fontMatch = styleAttr.match(/font-family:\s*([^;]+)/i);
     const colorMatch = styleAttr.match(/(?:^|;)\s*color:\s*([^;]+)/i);
     const attrColor = node.getAttribute('color');
+    const fwMatch = styleAttr.match(/font-weight:\s*(bold|[6-9]00)/i);
+    const fsMatch = styleAttr.match(/font-style:\s*italic/i);
+    const tdMatch = styleAttr.match(/text-decoration[^:]*:\s*[^;]*underline/i);
     return {
       align: (alignMatch?.[1]?.toLowerCase() as 'left' | 'center' | 'right') || 'left',
-      fontTone: inferFontFamilyFromStyle(fontMatch?.[1] || styleAttr),
+      fontTone: fontMatch?.[1] || styleAttr ? inferFontFamilyFromStyle(fontMatch?.[1] || styleAttr) : undefined,
       color: normalizeCssColorToHex(colorMatch?.[1] || attrColor || ''),
+      bold: Boolean(fwMatch),
+      italic: Boolean(fsMatch),
+      underline: Boolean(tdMatch),
     };
+  };
+
+  interface InlineStyleCtx {
+    bold: boolean;
+    italic: boolean;
+    underline: boolean;
+    color: string;
+    fontTone: 'sans' | 'serif' | 'mono';
+  }
+
+  const extractInlineLineSegments = (rootNode: Node, baseStyle: InlineStyleCtx): InlineSegment[][] => {
+    const lines: InlineSegment[][] = [[]];
+    const appendText = (rawText: string, ctx: InlineStyleCtx) => {
+      const cleaned = rawText.replace(/\s+/g, ' ');
+      if (!cleaned) return;
+      const curLine = lines[lines.length - 1];
+      const prev = curLine[curLine.length - 1];
+      if (
+        prev &&
+        prev.bold === ctx.bold &&
+        prev.italic === ctx.italic &&
+        prev.underline === ctx.underline &&
+        prev.color === ctx.color &&
+        prev.fontTone === ctx.fontTone
+      ) {
+        prev.text += cleaned;
+      } else {
+        curLine.push({ text: cleaned, ...ctx });
+      }
+    };
+
+    const traverse = (n: Node, ctx: InlineStyleCtx) => {
+      if (n.nodeType === Node.TEXT_NODE) {
+        appendText(n.textContent || '', ctx);
+        return;
+      }
+      if (n.nodeType !== Node.ELEMENT_NODE) return;
+      const el = n as Element;
+      const t = el.tagName.toLowerCase();
+      if (t === 'br') {
+        lines.push([]);
+        return;
+      }
+      const meta = extractMetaFromEl(el);
+      const nextCtx: InlineStyleCtx = {
+        bold: ctx.bold || t === 'b' || t === 'strong' || meta.bold,
+        italic: ctx.italic || t === 'i' || t === 'em' || meta.italic,
+        underline: ctx.underline || t === 'u' || meta.underline,
+        color: meta.color || ctx.color,
+        fontTone: meta.fontTone || ctx.fontTone,
+      };
+      el.childNodes.forEach((c) => traverse(c, nextCtx));
+    };
+
+    rootNode.childNodes.forEach((c) => traverse(c, baseStyle));
+    return lines
+      .map((segList) => {
+        const cloned = segList.map((s) => ({ ...s }));
+        if (cloned.length > 0) {
+          cloned[0].text = cloned[0].text.replace(/^\s+/, '');
+          cloned[cloned.length - 1].text = cloned[cloned.length - 1].text.replace(/\s+$/, '');
+        }
+        return cloned.filter((s) => s.text.length > 0);
+      })
+      .filter((segList) => segList.length > 0);
   };
 
   const walkChildNodes = (parent: Node) => {
@@ -1857,41 +1992,77 @@ export async function htmlDocumentToPdf(
     if (tag === 'ul' || tag === 'ol') {
       const items = Array.from(node.children).filter((c) => c.tagName.toLowerCase() === 'li');
       items.forEach((li, idx) => {
-        const txt = (li.textContent || '').replace(/\s+/g, ' ').trim();
-        if (!txt) return;
         const prefix = tag === 'ol' ? `${idx + 1}. ` : '• ';
         const meta = extractMetaFromEl(li);
-        blocks.push({
-          kind: 'list-item',
-          text: `${prefix}${txt}`,
-          fontSize: 11.5,
-          fontTone: meta.fontTone,
-          color: meta.color,
-          bold: Boolean(li.querySelector('b,strong')),
-          italic: Boolean(li.querySelector('i,em')),
+        const segLines = extractInlineLineSegments(li, {
+          bold: meta.bold,
+          italic: meta.italic,
+          underline: meta.underline,
+          color: meta.color || '#1E293B',
+          fontTone: meta.fontTone || 'sans',
+        });
+        segLines.forEach((segs, lIdx) => {
+          const withPrefix =
+            lIdx === 0
+              ? [{ ...segs[0], text: `${prefix}${segs[0].text}` }, ...segs.slice(1)]
+              : segs;
+          blocks.push({
+            kind: 'list-item',
+            text: withPrefix.map((s) => s.text).join(''),
+            segments: withPrefix,
+            fontSize: 11.5,
+            fontTone: meta.fontTone || 'sans',
+            color: meta.color,
+            align: meta.align,
+            bold: withPrefix.every((s) => s.bold),
+            italic: withPrefix.every((s) => s.italic),
+          });
         });
       });
       return;
     }
     if (tag === 'li') {
-      const txt = (node.textContent || '').replace(/\s+/g, ' ').trim();
-      if (txt) blocks.push({ kind: 'list-item', text: `• ${txt}`, fontSize: 11.5 });
+      const meta = extractMetaFromEl(node);
+      const segLines = extractInlineLineSegments(node, {
+        bold: meta.bold,
+        italic: meta.italic,
+        underline: meta.underline,
+        color: meta.color || '#1E293B',
+        fontTone: meta.fontTone || 'sans',
+      });
+      segLines.forEach((segs, lIdx) => {
+        const withPrefix =
+          lIdx === 0 ? [{ ...segs[0], text: `• ${segs[0].text}` }, ...segs.slice(1)] : segs;
+        blocks.push({
+          kind: 'list-item',
+          text: withPrefix.map((s) => s.text).join(''),
+          segments: withPrefix,
+          fontSize: 11.5,
+        });
+      });
       return;
     }
     if (tag === 'h1' || tag === 'h2' || tag === 'h3') {
-      const txt = (node.textContent || '').replace(/\s+/g, ' ').trim();
-      if (txt) {
-        const meta = extractMetaFromEl(node);
+      const meta = extractMetaFromEl(node);
+      const segLines = extractInlineLineSegments(node, {
+        bold: true,
+        italic: meta.italic,
+        underline: meta.underline,
+        color: meta.color || '#142B4A',
+        fontTone: meta.fontTone || 'sans',
+      });
+      segLines.forEach((segs) => {
         blocks.push({
           kind: 'heading',
-          text: txt,
+          text: segs.map((s) => s.text).join(''),
+          segments: segs,
           fontSize: tag === 'h1' ? 20 : tag === 'h2' ? 15.5 : 13.5,
-          fontTone: meta.fontTone,
+          fontTone: meta.fontTone || 'sans',
           bold: true,
           color: meta.color || '#142B4A',
           align: meta.align,
         });
-      }
+      });
       return;
     }
     if (tag === 'p' || tag === 'div' || tag === 'blockquote') {
@@ -1903,27 +2074,25 @@ export async function htmlDocumentToPdf(
       if (hasBlocks) {
         walkChildNodes(node);
       } else {
-        const lines = (node.innerHTML || '')
-          .split(/<br\s*\/?>/i)
-          .map((frag) => {
-            const tmp = parser.parseFromString(`<span>${frag}</span>`, 'text/html');
-            return (tmp.body.textContent || '').replace(/\s+/g, ' ').trim();
-          })
-          .filter(Boolean);
         const meta = extractMetaFromEl(node);
-        const bold = Boolean(node.querySelector('b,strong'));
-        const italic = Boolean(node.querySelector('i,em'));
-        const underline = Boolean(node.querySelector('u'));
-        for (const txt of lines) {
+        const segLines = extractInlineLineSegments(node, {
+          bold: meta.bold,
+          italic: meta.italic,
+          underline: meta.underline,
+          color: meta.color || '#1E293B',
+          fontTone: meta.fontTone || 'sans',
+        });
+        for (const segs of segLines) {
           blocks.push({
             kind: 'paragraph',
-            text: txt,
+            text: segs.map((s) => s.text).join(''),
+            segments: segs,
             fontSize: 11.5,
-            fontTone: meta.fontTone,
+            fontTone: meta.fontTone || 'sans',
             color: meta.color,
-            bold,
-            italic,
-            underline,
+            bold: segs.every((s) => s.bold),
+            italic: segs.every((s) => s.italic),
+            underline: segs.every((s) => s.underline),
             align: meta.align,
           });
         }
@@ -1931,18 +2100,27 @@ export async function htmlDocumentToPdf(
       return;
     }
     if (['span', 'b', 'strong', 'i', 'em', 'u', 'a', 'font', 'sub', 'sup'].includes(tag)) {
-      const txt = (node.textContent || '').replace(/\s+/g, ' ').trim();
-      if (txt) {
-        const meta = extractMetaFromEl(node);
+      const meta = extractMetaFromEl(node);
+      const wrapDiv = parser.parseFromString(`<div></div>`, 'text/html').body.firstElementChild!;
+      wrapDiv.appendChild(node.cloneNode(true));
+      const segLines = extractInlineLineSegments(wrapDiv, {
+        bold: meta.bold,
+        italic: meta.italic,
+        underline: meta.underline,
+        color: meta.color || '#1E293B',
+        fontTone: meta.fontTone || 'sans',
+      });
+      for (const segs of segLines) {
         blocks.push({
           kind: 'paragraph',
-          text: txt,
+          text: segs.map((s) => s.text).join(''),
+          segments: segs,
           fontSize: 11.5,
-          fontTone: meta.fontTone,
+          fontTone: meta.fontTone || 'sans',
           color: meta.color,
-          bold: tag === 'b' || tag === 'strong' || Boolean(node.querySelector('b,strong')),
-          italic: tag === 'i' || tag === 'em' || Boolean(node.querySelector('i,em')),
-          underline: tag === 'u' || Boolean(node.querySelector('u')),
+          bold: segs.every((s) => s.bold),
+          italic: segs.every((s) => s.italic),
+          underline: segs.every((s) => s.underline),
         });
       }
       return;
@@ -1977,6 +2155,16 @@ export async function htmlDocumentToPdf(
     },
   };
 
+  let bnBundlePromise: Promise<{ regular: PDFFont; bold: PDFFont } | null> | null = null;
+  const getBengaliFont = async (bold: boolean): Promise<PDFFont | null> => {
+    if (!bnBundlePromise) {
+      bnBundlePromise = embedBengaliVectorFonts(pdfDoc);
+    }
+    const b = await bnBundlePromise;
+    if (!b) return null;
+    return bold ? b.bold : b.regular;
+  };
+
   const pickFont = (
     tone: 'sans' | 'serif' | 'mono' = 'sans',
     bold?: boolean,
@@ -1999,19 +2187,41 @@ export async function htmlDocumentToPdf(
     }
   };
 
+  const tryPickVectorFontForText = async (
+    text: string,
+    tone: 'sans' | 'serif' | 'mono',
+    bold?: boolean,
+    italic?: boolean
+  ): Promise<PDFFont | null> => {
+    const std = pickFont(tone, bold, italic);
+    if (isWinAnsiSafe(std, text)) return std;
+    if (canUseNotoBengaliVector(text)) {
+      const bn = await getBengaliFont(Boolean(bold));
+      if (bn) {
+        try {
+          bn.widthOfTextAtSize(text, 12);
+          return bn;
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  };
+
   const measureCanvas = document.createElement('canvas');
   const mCtx = measureCanvas.getContext('2d')!;
 
-  const measureWidth = (
+  const measureTextWithFallback = async (
     text: string,
-    font: PDFFont,
     fontSize: number,
     tone: 'sans' | 'serif' | 'mono',
     bold?: boolean,
     italic?: boolean
-  ) => {
-    if (isWinAnsiSafe(font, text)) {
-      return font.widthOfTextAtSize(text, fontSize);
+  ): Promise<number> => {
+    const vec = await tryPickVectorFontForText(text, tone, bold, italic);
+    if (vec) {
+      return vec.widthOfTextAtSize(text, fontSize);
     }
     const familyCss =
       tone === 'serif'
@@ -2023,24 +2233,23 @@ export async function htmlDocumentToPdf(
     return mCtx.measureText(text).width;
   };
 
-  const wrapWordsToWidth = (
+  const wrapWordsToWidth = async (
     text: string,
     maxW: number,
-    font: PDFFont,
     fontSize: number,
     tone: 'sans' | 'serif' | 'mono',
     bold?: boolean,
     italic?: boolean
-  ): string[] => {
+  ): Promise<string[]> => {
     const out: string[] = [];
     const words = text.split(/\s+/).filter(Boolean);
     let cur = '';
 
-    const pushTokenChars = (tok: string) => {
+    const pushTokenChars = async (tok: string) => {
       let chunk = '';
       for (const ch of tok) {
         const test = chunk + ch;
-        if (measureWidth(test, font, fontSize, tone, bold, italic) > maxW && chunk) {
+        if ((await measureTextWithFallback(test, fontSize, tone, bold, italic)) > maxW && chunk) {
           out.push(chunk);
           chunk = ch;
         } else {
@@ -2052,13 +2261,13 @@ export async function htmlDocumentToPdf(
 
     for (const w of words) {
       const test = cur ? `${cur} ${w}` : w;
-      if (measureWidth(test, font, fontSize, tone, bold, italic) > maxW) {
+      if ((await measureTextWithFallback(test, fontSize, tone, bold, italic)) > maxW) {
         if (cur) {
           out.push(cur);
           cur = '';
         }
-        if (measureWidth(w, font, fontSize, tone, bold, italic) > maxW) {
-          pushTokenChars(w);
+        if ((await measureTextWithFallback(w, fontSize, tone, bold, italic)) > maxW) {
+          await pushTokenChars(w);
         } else {
           cur = w;
         }
@@ -2068,6 +2277,97 @@ export async function htmlDocumentToPdf(
     }
     if (cur) out.push(cur);
     return out.length ? out : [''];
+  };
+
+  interface WrappedSegmentRun {
+    text: string;
+    bold: boolean;
+    italic: boolean;
+    underline: boolean;
+    color: string;
+    fontTone: 'sans' | 'serif' | 'mono';
+    width: number;
+    font: PDFFont;
+  }
+
+  const wrapSegmentsVectorLines = async (
+    segments: InlineSegment[],
+    maxW: number,
+    fontSize: number
+  ): Promise<WrappedSegmentRun[][] | null> => {
+    // Tokenize segments by whitespace while keeping spaces attached smoothly
+    const tokens: Array<{
+      text: string;
+      bold: boolean;
+      italic: boolean;
+      underline: boolean;
+      color: string;
+      fontTone: 'sans' | 'serif' | 'mono';
+      font: PDFFont;
+      width: number;
+    }> = [];
+
+    for (const seg of segments) {
+      const vec = await tryPickVectorFontForText(seg.text, seg.fontTone, seg.bold, seg.italic);
+      if (!vec) return null; // Fall back to line-level Unicode/PNG handler if emoji/unsupported char exists
+      const parts = seg.text.match(/\S+\s*|\s+/g) || [];
+      for (const p of parts) {
+        tokens.push({
+          text: p,
+          bold: seg.bold,
+          italic: seg.italic,
+          underline: seg.underline,
+          color: seg.color,
+          fontTone: seg.fontTone,
+          font: vec,
+          width: vec.widthOfTextAtSize(p, fontSize),
+        });
+      }
+    }
+
+    const lines: WrappedSegmentRun[][] = [[]];
+    let curW = 0;
+
+    for (const tok of tokens) {
+      const curLine = lines[lines.length - 1];
+      if (curLine.length === 0 && !tok.text.trim()) continue;
+      if (curLine.length > 0 && curW + tok.width > maxW && tok.text.trim()) {
+        // Trim trailing whitespace on previous run of line
+        const lastRun = curLine[curLine.length - 1];
+        lastRun.text = lastRun.text.replace(/\s+$/, '');
+        lastRun.width = lastRun.font.widthOfTextAtSize(lastRun.text, fontSize);
+        lines.push([]);
+        curW = 0;
+      }
+
+      const targetLine = lines[lines.length - 1];
+      const prevRun = targetLine[targetLine.length - 1];
+      if (
+        prevRun &&
+        prevRun.font === tok.font &&
+        prevRun.color === tok.color &&
+        prevRun.underline === tok.underline
+      ) {
+        prevRun.text += tok.text;
+        prevRun.width = prevRun.font.widthOfTextAtSize(prevRun.text, fontSize);
+      } else {
+        targetLine.push({ ...tok });
+      }
+      curW += tok.width;
+    }
+
+    const cleaned = lines
+      .map((lineRuns) => {
+        if (lineRuns.length > 0) {
+          const last = lineRuns[lineRuns.length - 1];
+          last.text = last.text.replace(/\s+$/, '');
+          last.width = last.font.widthOfTextAtSize(last.text, fontSize);
+        }
+        return lineRuns.filter((r) => r.text.length > 0);
+      })
+      .filter((lineRuns) => lineRuns.length > 0);
+
+    return cleaned.length > 0 ? cleaned : [];
   };
 
   const createdPages: ReturnType<typeof pdfDoc.addPage>[] = [];
@@ -2109,6 +2409,7 @@ export async function htmlDocumentToPdf(
     }
 
     if (blk.kind === 'image' && blk.imgSrc) {
+      const c = document.createElement('canvas');
       try {
         const imgEl = await new Promise<HTMLImageElement>((resolve, reject) => {
           const el = new Image();
@@ -2116,11 +2417,12 @@ export async function htmlDocumentToPdf(
           el.onerror = reject;
           el.src = blk.imgSrc!;
         });
-        const c = document.createElement('canvas');
         c.width = imgEl.naturalWidth || 400;
         c.height = imgEl.naturalHeight || 300;
         c.getContext('2d')!.drawImage(imgEl, 0, 0);
         const pngData = c.toDataURL('image/png').split(',')[1];
+        c.width = 0;
+        c.height = 0;
         const bin = atob(pngData);
         const bytes = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -2137,7 +2439,8 @@ export async function htmlDocumentToPdf(
         });
         cursorTopOffset += drawH + 10;
       } catch {
-        // skip invalid inline image
+        c.width = 0;
+        c.height = 0;
       }
       continue;
     }
@@ -2152,9 +2455,8 @@ export async function htmlDocumentToPdf(
       for (let rIdx = 0; rIdx < blk.rows.length; rIdx++) {
         const row = blk.rows[rIdx];
         const isHeader = rIdx === 0;
-        const cellFont = pickFont('sans', isHeader, false);
-        const wrappedCells = row.map((rawCell) =>
-          wrapWordsToWidth(rawCell, innerCellW, cellFont, cellFs, 'sans', isHeader, false)
+        const wrappedCells = await Promise.all(
+          row.map((rawCell) => wrapWordsToWidth(rawCell, innerCellW, cellFs, 'sans', isHeader, false))
         );
         const maxLines = Math.max(...wrappedCells.map((lines) => lines.length), 1);
         const rowH = Math.max(22, maxLines * cellLineH + 10);
@@ -2185,7 +2487,8 @@ export async function htmlDocumentToPdf(
           const cellX = mLeftPt + cIdx * colW + 5;
           if (!cellText) continue;
 
-          if (isWinAnsiSafe(cellFont, cellText)) {
+          const vecCellFont = await tryPickVectorFontForText(cellText, 'sans', isHeader, false);
+          if (vecCellFont) {
             wrappedCells[cIdx].forEach((lineStr, lIdx) => {
               if (!lineStr) return;
               const y = rowBottomY + rowH - 5 - cellFs * 0.85 - lIdx * cellLineH;
@@ -2193,7 +2496,7 @@ export async function htmlDocumentToPdf(
                 x: cellX,
                 y,
                 size: cellFs,
-                font: cellFont,
+                font: vecCellFont,
                 color: hexToRgb('#1E293B'),
               });
             });
@@ -2232,74 +2535,121 @@ export async function htmlDocumentToPdf(
     const fontSize = blk.fontSize || 11.5;
     const tone = blk.fontTone || 'sans';
     const lineH = fontSize * 1.48;
-    const font = pickFont(tone, blk.bold, blk.italic);
-    const lines = wrapWordsToWidth(
-      blk.text || '',
-      contentW,
-      font,
-      fontSize,
-      tone,
-      blk.bold,
-      blk.italic
-    );
 
     if (blk.kind === 'heading') cursorTopOffset += 6;
 
-    const unicodeFontFamily: PdfFontFamily =
-      tone === 'serif' ? 'times' : tone === 'mono' ? 'courier' : 'arial';
+    const segs = blk.segments && blk.segments.length > 0
+      ? blk.segments
+      : [
+          {
+            text: blk.text || '',
+            bold: Boolean(blk.bold),
+            italic: Boolean(blk.italic),
+            underline: Boolean(blk.underline),
+            color: blk.color || '#1E293B',
+            fontTone: tone,
+          },
+        ];
 
-    for (const line of lines) {
-      ensureSpace(lineH);
-      const colorHex = blk.color || '#1E293B';
-      if (isWinAnsiSafe(font, line)) {
-        const lw = font.widthOfTextAtSize(line, fontSize);
-        let x = mLeftPt;
-        if (blk.align === 'center') x = mLeftPt + Math.max(0, (contentW - lw) / 2);
-        if (blk.align === 'right') x = mLeftPt + Math.max(0, contentW - lw);
+    const vectorSegLines = await wrapSegmentsVectorLines(segs, contentW, fontSize);
+    if (vectorSegLines !== null) {
+      for (const lineRuns of vectorSegLines) {
+        ensureSpace(lineH);
+        const totalLineW = lineRuns.reduce((s, r) => s + r.width, 0);
+        let runX = mLeftPt;
+        if (blk.align === 'center') runX = mLeftPt + Math.max(0, (contentW - totalLineW) / 2);
+        if (blk.align === 'right') runX = mLeftPt + Math.max(0, contentW - totalLineW);
         const baselineY = pageHeightPt - cursorTopOffset - fontSize * 0.9;
-        currentPage.drawText(line, {
-          x,
-          y: baselineY,
-          size: fontSize,
-          font,
-          color: hexToRgb(colorHex),
-        });
-        if (blk.underline && lw > 0) {
-          currentPage.drawLine({
-            start: { x, y: baselineY - 2 },
-            end: { x: x + lw, y: baselineY - 2 },
-            thickness: Math.max(0.7, fontSize * 0.06),
+
+        for (const run of lineRuns) {
+          currentPage.drawText(run.text, {
+            x: runX,
+            y: baselineY,
+            size: fontSize,
+            font: run.font,
+            color: hexToRgb(run.color),
+          });
+          if (run.underline && run.width > 0) {
+            currentPage.drawLine({
+              start: { x: runX, y: baselineY - 2 },
+              end: { x: runX + run.width, y: baselineY - 2 },
+              thickness: Math.max(0.7, fontSize * 0.06),
+              color: hexToRgb(run.color),
+            });
+          }
+          runX += run.width;
+        }
+        cursorTopOffset += lineH;
+      }
+    } else {
+      const lines = await wrapWordsToWidth(
+        blk.text || '',
+        contentW,
+        fontSize,
+        tone,
+        blk.bold,
+        blk.italic
+      );
+      const unicodeFontFamily: PdfFontFamily =
+        tone === 'serif' ? 'times' : tone === 'mono' ? 'courier' : 'arial';
+
+      for (const line of lines) {
+        ensureSpace(lineH);
+        const colorHex = blk.color || '#1E293B';
+        const vecFont = await tryPickVectorFontForText(line, tone, blk.bold, blk.italic);
+        if (vecFont) {
+          const lw = vecFont.widthOfTextAtSize(line, fontSize);
+          let x = mLeftPt;
+          if (blk.align === 'center') x = mLeftPt + Math.max(0, (contentW - lw) / 2);
+          if (blk.align === 'right') x = mLeftPt + Math.max(0, contentW - lw);
+          const baselineY = pageHeightPt - cursorTopOffset - fontSize * 0.9;
+          currentPage.drawText(line, {
+            x,
+            y: baselineY,
+            size: fontSize,
+            font: vecFont,
             color: hexToRgb(colorHex),
           });
+          if (blk.underline && lw > 0) {
+            currentPage.drawLine({
+              start: { x, y: baselineY - 2 },
+              end: { x: x + lw, y: baselineY - 2 },
+              thickness: Math.max(0.7, fontSize * 0.06),
+              color: hexToRgb(colorHex),
+            });
+          }
+        } else {
+          const rendered = await renderUnicodeTextPng({
+            text: line,
+            fontSize,
+            fontFamily: unicodeFontFamily,
+            color: colorHex,
+            bold: Boolean(blk.bold),
+            italic: Boolean(blk.italic),
+            underline: Boolean(blk.underline),
+            align: blk.align || 'left',
+            maxWidth: contentW,
+          });
+          const img = await pdfDoc.embedPng(rendered.pngBytes);
+          let x = mLeftPt - 4;
+          if (blk.align === 'center') x = mLeftPt + Math.max(0, (contentW - rendered.widthPt) / 2);
+          if (blk.align === 'right') x = mLeftPt + Math.max(0, contentW - rendered.widthPt);
+          currentPage.drawImage(img, {
+            x,
+            y: pageHeightPt - cursorTopOffset - rendered.heightPt + 2,
+            width: rendered.widthPt,
+            height: rendered.heightPt,
+          });
         }
-      } else {
-        const rendered = await renderUnicodeTextPng({
-          text: line,
-          fontSize,
-          fontFamily: unicodeFontFamily,
-          color: colorHex,
-          bold: Boolean(blk.bold),
-          italic: Boolean(blk.italic),
-          underline: Boolean(blk.underline),
-          align: blk.align || 'left',
-          maxWidth: contentW,
-        });
-        const img = await pdfDoc.embedPng(rendered.pngBytes);
-        let x = mLeftPt - 4;
-        if (blk.align === 'center') x = mLeftPt + Math.max(0, (contentW - rendered.widthPt) / 2);
-        if (blk.align === 'right') x = mLeftPt + Math.max(0, contentW - rendered.widthPt);
-        currentPage.drawImage(img, {
-          x,
-          y: pageHeightPt - cursorTopOffset - rendered.heightPt + 2,
-          width: rendered.widthPt,
-          height: rendered.heightPt,
-        });
+        cursorTopOffset += lineH;
       }
-      cursorTopOffset += lineH;
     }
 
     cursorTopOffset += blk.kind === 'heading' ? 8 : 6;
   }
+
+  measureCanvas.width = 0;
+  measureCanvas.height = 0;
 
   // Draw Header, Footer & Page Numbers
   const totalPages = createdPages.length;
@@ -2310,12 +2660,13 @@ export async function htmlDocumentToPdf(
     const footerStr = settings.footerText.trim();
 
     if (headerStr) {
-      if (isWinAnsiSafe(fontReg, headerStr)) {
+      const vecHeader = await tryPickVectorFontForText(headerStr, 'sans', false, false);
+      if (vecHeader) {
         page.drawText(headerStr, {
           x: mLeftPt,
           y: pageHeightPt - mTopPt * 0.55,
           size: 9,
-          font: fontReg,
+          font: vecHeader,
           color: rgb(0.39, 0.45, 0.55),
         });
       } else {
@@ -2341,12 +2692,13 @@ export async function htmlDocumentToPdf(
     }
 
     if (footerStr) {
-      if (isWinAnsiSafe(fontReg, footerStr)) {
+      const vecFooter = await tryPickVectorFontForText(footerStr, 'sans', false, false);
+      if (vecFooter) {
         page.drawText(footerStr, {
           x: mLeftPt,
           y: mBotPt * 0.5,
           size: 9,
-          font: fontReg,
+          font: vecFooter,
           color: rgb(0.39, 0.45, 0.55),
         });
       } else {

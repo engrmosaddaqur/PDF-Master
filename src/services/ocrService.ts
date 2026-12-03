@@ -14,6 +14,26 @@ export async function runOnDeviceOcr(
   return results[0] || '';
 }
 
+export interface OcrWorkerSession {
+  recognize: (imageInput: string | HTMLCanvasElement) => Promise<string>;
+  terminate: () => Promise<void>;
+}
+
+export async function createOcrWorkerSession(lang: OcrLanguage): Promise<OcrWorkerSession> {
+  const worker = await createWorker(lang, 1);
+  return {
+    recognize: async (imageInput: string | HTMLCanvasElement) => {
+      const {
+        data: { text },
+      } = await worker.recognize(imageInput);
+      return text.trim();
+    },
+    terminate: async () => {
+      await worker.terminate();
+    },
+  };
+}
+
 export async function runOnDeviceOcrBatch(
   imageInputs: Array<string | HTMLCanvasElement>,
   lang: OcrLanguage,
@@ -107,3 +127,70 @@ export async function detectOcrLineRuns(
     await worker.terminate();
   }
 }
+
+const OFFLINE_OCR_STORAGE_KEY = 'pm_ocr_offline_langs_v1';
+
+export interface OfflineOcrStatus {
+  eng: boolean;
+  ben: boolean;
+  updatedAt?: number;
+}
+
+export function getOfflineOcrStatus(): OfflineOcrStatus {
+  try {
+    const raw = localStorage.getItem(OFFLINE_OCR_STORAGE_KEY);
+    if (!raw) return { eng: false, ben: false };
+    const parsed = JSON.parse(raw) as Partial<OfflineOcrStatus>;
+    return {
+      eng: Boolean(parsed.eng),
+      ben: Boolean(parsed.ben),
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : undefined,
+    };
+  } catch {
+    return { eng: false, ben: false };
+  }
+}
+
+function saveOfflineOcrStatus(langs: OcrLanguage): OfflineOcrStatus {
+  const prev = getOfflineOcrStatus();
+  const next: OfflineOcrStatus = {
+    eng: prev.eng || langs === 'eng' || langs === 'eng+ben',
+    ben: prev.ben || langs === 'ben' || langs === 'eng+ben',
+    updatedAt: Date.now(),
+  };
+  try {
+    localStorage.setItem(OFFLINE_OCR_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return next;
+}
+
+export async function warmOfflineOcrPack(
+  lang: OcrLanguage = 'eng+ben',
+  onProgress?: (pct: number, status: string) => void
+): Promise<OfflineOcrStatus> {
+  const worker = await createWorker(lang, 1, {
+    logger: (m) => {
+      if (onProgress && typeof m.progress === 'number') {
+        onProgress(Math.round(m.progress * 100), m.status || 'Downloading OCR pack...');
+      }
+    },
+  });
+  try {
+    // Warm up with a tiny blank canvas so both core WASM & traineddata are cached persistently
+    const c = document.createElement('canvas');
+    c.width = 48;
+    c.height = 24;
+    const ctx = c.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, c.width, c.height);
+    }
+    await worker.recognize(c).catch(() => {});
+    return saveOfflineOcrStatus(lang);
+  } finally {
+    await worker.terminate();
+  }
+}
+

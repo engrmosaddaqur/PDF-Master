@@ -3,18 +3,21 @@ import {
   Camera,
   ChevronRight,
   Combine,
+  Download,
   Edit3,
   FilePlus2,
   FileText,
   Folder,
   Image as ImageIcon,
   LayoutGrid,
+  Loader2,
   Minimize2,
   RefreshCw,
   RotateCw,
   ScanText,
   Scissors,
   Search,
+  ShieldCheck,
   Star,
 } from 'lucide-react';
 import type {
@@ -30,6 +33,9 @@ import { PdfMasterLogo } from './Logo';
 interface HomeTabProps {
   language: AppLanguage;
   docs: DocumentRecord[];
+  backupDue?: boolean;
+  onBackupNow?: () => Promise<void>;
+  onSnoozeBackup?: () => void;
   onImportPdf: () => void;
   onOpenWorkspace: (ws: ActiveWorkspace) => void;
   onPickDocForWorkspace: (mode: 'editor' | 'organizer') => void;
@@ -40,6 +46,9 @@ interface HomeTabProps {
 export const HomeTab: React.FC<HomeTabProps> = ({
   language,
   docs,
+  backupDue = false,
+  onBackupNow,
+  onSnoozeBackup,
   onImportPdf,
   onOpenWorkspace,
   onPickDocForWorkspace,
@@ -48,6 +57,7 @@ export const HomeTab: React.FC<HomeTabProps> = ({
 }) => {
   const t = getT(language);
   const [search, setSearch] = useState('');
+  const [backingUp, setBackingUp] = useState(false);
 
   const activeDocs = useMemo(
     () => docs.filter((d) => !d.isTrashed).sort((a, b) => b.lastOpenedAt - a.lastOpenedAt),
@@ -225,6 +235,53 @@ export const HomeTab: React.FC<HomeTabProps> = ({
           />
         </div>
       </section>
+
+      {backupDue && onBackupNow && (
+        <section className="rounded-2xl bg-amber-500/10 border border-amber-500/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <ShieldCheck className="w-5 h-5 text-amber-500 shrink-0" />
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-slate-900 dark:text-white">
+                {language === 'bn'
+                  ? 'আপনার PDF ভল্টের ব্যাকআপ নেওয়ার সময় হয়েছে'
+                  : 'Time to back up your PDF Vault'}
+              </p>
+              <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                {language === 'bn'
+                  ? `${docs.length}টি ফাইল একটি সুরক্ষিত .ZIP ফাইলে সেভ করে রাখুন।`
+                  : `Save all ${docs.length} document(s) into a portable .ZIP snapshot.`}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {onSnoozeBackup && (
+              <button
+                type="button"
+                onClick={onSnoozeBackup}
+                className="min-h-[34px] px-3 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10"
+              >
+                {language === 'bn' ? 'পরে' : 'Later'}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={backingUp}
+              onClick={async () => {
+                setBackingUp(true);
+                try {
+                  await onBackupNow();
+                } finally {
+                  setBackingUp(false);
+                }
+              }}
+              className="min-h-[34px] px-3.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
+            >
+              {backingUp ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+              <span>{language === 'bn' ? 'এখনই ব্যাকআপ' : 'Backup Now'}</span>
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* Quick Actions 4x2 Circular Grid */}
       <section className="space-y-3">

@@ -1,9 +1,15 @@
 import './pdfPolyfills';
+import 'regenerator-runtime/runtime';
+import fontkit from '@pdf-lib/fontkit';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from './pdfWorkerEntry.ts?worker&url';
 import {
   PDFArray,
+  PDFDict,
   PDFDocument,
+  PDFName,
+  PDFNumber,
+  PDFRawStream,
   StandardFonts,
   rgb,
   degrees,
@@ -14,6 +20,7 @@ import {
   PDFDropdown,
   PDFOptionList,
   PDFRadioGroup,
+  type PDFFont,
 } from 'pdf-lib';
 import type {
   AddedImageOverlay,
@@ -27,6 +34,7 @@ import type {
   TextReplacementEdit,
 } from '../types';
 import { resolveScanPageDimensions, type ScanCompileOptions } from './imageProcessing';
+export { encryptPdfWithPassword } from './pdfSecurity';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -72,6 +80,83 @@ export function hasNonWinAnsiChars(text: string): boolean {
     if (code > 255) return true;
   }
   return false;
+}
+
+let bengaliFontBytesPromise: Promise<{ regular: Uint8Array; bold: Uint8Array } | null> | null = null;
+
+async function loadBengaliFontBuffers(): Promise<{ regular: Uint8Array; bold: Uint8Array } | null> {
+  if (typeof fetch !== 'function') return null;
+  if (!bengaliFontBytesPromise) {
+    bengaliFontBytesPromise = (async () => {
+      try {
+        const base =
+          (typeof import.meta !== 'undefined' &&
+            (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL) ||
+          '/';
+        const prefix = base.endsWith('/') ? base : `${base}/`;
+        const [regRes, boldRes] = await Promise.all([
+          fetch(`${prefix}fonts/NotoSansBengali-Regular.ttf`),
+          fetch(`${prefix}fonts/NotoSansBengali-Bold.ttf`),
+        ]);
+        if (!regRes.ok || !boldRes.ok) return null;
+        const [regBuf, boldBuf] = await Promise.all([regRes.arrayBuffer(), boldRes.arrayBuffer()]);
+        if (regBuf.byteLength < 10000 || boldBuf.byteLength < 10000) return null;
+        return {
+          regular: new Uint8Array(regBuf),
+          bold: new Uint8Array(boldBuf),
+        };
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return bengaliFontBytesPromise;
+}
+
+export function canUseNotoBengaliVector(text: string, fontFamily?: PdfFontFamily): boolean {
+  const hasBengali = /[\u0980-\u09FF]/.test(text);
+  if (!hasBengali && fontFamily !== 'bengali') return false;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp <= 0x7e || ch === '\n' || ch === '\r' || ch === '\t') continue;
+    if (cp >= 0x0980 && cp <= 0x09ff) continue;
+    if (cp === 0x0964 || cp === 0x0965 || cp === 0x200c || cp === 0x200d) continue;
+    if (cp === 0x2013 || cp === 0x2014 || cp === 0x2018 || cp === 0x2019 || cp === 0x201c || cp === 0x201d || cp === 0x2026) continue;
+    return false;
+  }
+  return true;
+}
+
+export async function embedBengaliVectorFonts(
+  doc: PDFDocument
+): Promise<{ regular: PDFFont; bold: PDFFont } | null> {
+  const bufs = await loadBengaliFontBuffers();
+  if (!bufs) return null;
+  try {
+    doc.registerFontkit(fontkit);
+    const regular = await doc.embedFont(bufs.regular, { subset: true });
+    const bold = await doc.embedFont(bufs.bold, { subset: true });
+    return { regular, bold };
+  } catch {
+    return null;
+  }
+}
+
+export function isPdfPasswordError(err: unknown): boolean {
+  const name = (err as { name?: string })?.name || '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return (
+    name === 'PasswordException' ||
+    /passwordexception|password required|incorrect password|need a password/i.test(msg)
+  );
+}
+
+export function assertPdfNotEncrypted(doc: PDFDocument): void {
+  if (doc.isEncrypted) {
+    throw new Error(
+      'This PDF is password-protected. Please unlock it first using the Remove Password tool.'
+    );
+  }
 }
 
 export interface StickyArrowGeometry {
@@ -990,6 +1075,7 @@ export async function applyPdfFormFieldValues(
   flatten = false
 ): Promise<ArrayBuffer> {
   const doc = await PDFDocument.load(cloneBuffer(pdfBytes), { ignoreEncryption: true });
+  assertPdfNotEncrypted(doc);
   const form = doc.getForm();
   for (const field of form.getFields()) {
     const entry = values[field.getName()];
@@ -1044,6 +1130,7 @@ export async function applyPdfEditsToBytes(
   }
 ): Promise<ArrayBuffer> {
   const doc = await PDFDocument.load(cloneBuffer(originalBytes), { ignoreEncryption: true });
+  assertPdfNotEncrypted(doc);
   const fontHelv = await doc.embedFont(StandardFonts.Helvetica);
   const fontHelvBold = await doc.embedFont(StandardFonts.HelveticaBold);
   const fontHelvItalic = await doc.embedFont(StandardFonts.HelveticaOblique);
@@ -1056,6 +1143,16 @@ export async function applyPdfEditsToBytes(
   const fontCourierBold = await doc.embedFont(StandardFonts.CourierBold);
   const fontCourierItalic = await doc.embedFont(StandardFonts.CourierOblique);
   const fontCourierBoldItalic = await doc.embedFont(StandardFonts.CourierBoldOblique);
+
+  let bengaliFontsPromise: Promise<{ regular: PDFFont; bold: PDFFont } | null> | null = null;
+  const getBengaliFont = async (bold: boolean): Promise<PDFFont | null> => {
+    if (!bengaliFontsPromise) {
+      bengaliFontsPromise = embedBengaliVectorFonts(doc);
+    }
+    const bundle = await bengaliFontsPromise;
+    if (!bundle) return null;
+    return bold ? bundle.bold : bundle.regular;
+  };
 
   const isCustomDesktopFont = (family: PdfFontFamily) =>
     family === 'calibri' ||
@@ -1281,63 +1378,108 @@ export async function applyPdfEditsToBytes(
     });
 
     if (!rep.deleted && rep.newText.trim()) {
+      let drewVectorBengali = false;
       if (
-        hasNonWinAnsiChars(rep.newText) ||
-        (rep.letterSpacing || 0) !== 0 ||
-        rep.newText.includes('\n') ||
-        isCustomDesktopFont(rep.fontFamily)
+        canUseNotoBengaliVector(rep.newText, rep.fontFamily) &&
+        (rep.letterSpacing || 0) === 0 &&
+        !rep.italic &&
+        !rep.newText.includes('\n')
       ) {
-        const availableW = rep.newText.includes('\n')
-          ? Math.max(rep.width + 24, 320)
-          : Math.max(rep.width + 40, vm.visW - rep.x - 12);
-        const rendered = await renderUnicodeTextPng({
-          text: rep.newText,
-          fontSize: rep.fontSize,
-          fontFamily: rep.fontFamily,
-          color: rep.color,
-          bold: rep.bold,
-          italic: rep.italic,
-          underline: rep.underline,
-          align: rep.align,
-          letterSpacing: rep.letterSpacing,
-          maxWidth: availableW,
-        });
-        const img = await doc.embedPng(rendered.pngBytes);
-        const imgPt = vm.mapRect(rep.x, rep.y, rendered.widthPt, rendered.heightPt, 0);
-        page.drawImage(img, {
-          x: imgPt.x,
-          y: imgPt.y,
-          width: rendered.widthPt,
-          height: rendered.heightPt,
-          ...(imgPt.angleDeg !== 0 ? { rotate: degrees(imgPt.angleDeg) } : {}),
-        });
-      } else {
-        const font = pickStandardFont(rep.fontFamily, rep.bold, rep.italic);
-        const col = hexToRgb(rep.color);
-        const tw = font.widthOfTextAtSize(rep.newText, rep.fontSize);
-        const boxW = Math.max(rep.width, tw);
-        let drawX = rep.x;
-        if (rep.align === 'center') drawX = rep.x + (boxW - tw) / 2;
-        if (rep.align === 'right') drawX = rep.x + boxW - tw;
-        const baselineTop = rep.y + rep.fontSize * 0.9;
-        const txtPt = vm.mapBaselineText(drawX, baselineTop, 0);
-        page.drawText(rep.newText, {
-          x: txtPt.x,
-          y: txtPt.y,
-          size: rep.fontSize,
-          font,
-          color: col,
-          ...(txtPt.angleDeg !== 0 ? { rotate: degrees(txtPt.angleDeg) } : {}),
-        });
-        if (rep.underline && tw > 0) {
-          const u1 = vm.mapPoint(drawX, baselineTop + 2);
-          const u2 = vm.mapPoint(drawX + tw, baselineTop + 2);
-          page.drawLine({
-            start: { x: u1.x, y: u1.y },
-            end: { x: u2.x, y: u2.y },
-            thickness: Math.max(0.8, rep.fontSize * 0.07),
-            color: col,
+        const bnFont = await getBengaliFont(rep.bold);
+        if (bnFont) {
+          try {
+            const col = hexToRgb(rep.color);
+            const tw = bnFont.widthOfTextAtSize(rep.newText, rep.fontSize);
+            const boxW = Math.max(rep.width, tw);
+            let drawX = rep.x;
+            if (rep.align === 'center') drawX = rep.x + (boxW - tw) / 2;
+            if (rep.align === 'right') drawX = rep.x + boxW - tw;
+            const baselineTop = rep.y + rep.fontSize * 0.9;
+            const txtPt = vm.mapBaselineText(drawX, baselineTop, 0);
+            page.drawText(rep.newText, {
+              x: txtPt.x,
+              y: txtPt.y,
+              size: rep.fontSize,
+              font: bnFont,
+              color: col,
+              ...(txtPt.angleDeg !== 0 ? { rotate: degrees(txtPt.angleDeg) } : {}),
+            });
+            if (rep.underline && tw > 0) {
+              const u1 = vm.mapPoint(drawX, baselineTop + 2);
+              const u2 = vm.mapPoint(drawX + tw, baselineTop + 2);
+              page.drawLine({
+                start: { x: u1.x, y: u1.y },
+                end: { x: u2.x, y: u2.y },
+                thickness: Math.max(0.8, rep.fontSize * 0.07),
+                color: col,
+              });
+            }
+            drewVectorBengali = true;
+          } catch {
+            drewVectorBengali = false;
+          }
+        }
+      }
+
+      if (!drewVectorBengali) {
+        if (
+          hasNonWinAnsiChars(rep.newText) ||
+          (rep.letterSpacing || 0) !== 0 ||
+          rep.newText.includes('\n') ||
+          isCustomDesktopFont(rep.fontFamily)
+        ) {
+          const availableW = rep.newText.includes('\n')
+            ? Math.max(rep.width + 24, 320)
+            : Math.max(rep.width + 40, vm.visW - rep.x - 12);
+          const rendered = await renderUnicodeTextPng({
+            text: rep.newText,
+            fontSize: rep.fontSize,
+            fontFamily: rep.fontFamily,
+            color: rep.color,
+            bold: rep.bold,
+            italic: rep.italic,
+            underline: rep.underline,
+            align: rep.align,
+            letterSpacing: rep.letterSpacing,
+            maxWidth: availableW,
           });
+          const img = await doc.embedPng(rendered.pngBytes);
+          const imgPt = vm.mapRect(rep.x, rep.y, rendered.widthPt, rendered.heightPt, 0);
+          page.drawImage(img, {
+            x: imgPt.x,
+            y: imgPt.y,
+            width: rendered.widthPt,
+            height: rendered.heightPt,
+            ...(imgPt.angleDeg !== 0 ? { rotate: degrees(imgPt.angleDeg) } : {}),
+          });
+        } else {
+          const font = pickStandardFont(rep.fontFamily, rep.bold, rep.italic);
+          const col = hexToRgb(rep.color);
+          const tw = font.widthOfTextAtSize(rep.newText, rep.fontSize);
+          const boxW = Math.max(rep.width, tw);
+          let drawX = rep.x;
+          if (rep.align === 'center') drawX = rep.x + (boxW - tw) / 2;
+          if (rep.align === 'right') drawX = rep.x + boxW - tw;
+          const baselineTop = rep.y + rep.fontSize * 0.9;
+          const txtPt = vm.mapBaselineText(drawX, baselineTop, 0);
+          page.drawText(rep.newText, {
+            x: txtPt.x,
+            y: txtPt.y,
+            size: rep.fontSize,
+            font,
+            color: col,
+            ...(txtPt.angleDeg !== 0 ? { rotate: degrees(txtPt.angleDeg) } : {}),
+          });
+          if (rep.underline && tw > 0) {
+            const u1 = vm.mapPoint(drawX, baselineTop + 2);
+            const u2 = vm.mapPoint(drawX + tw, baselineTop + 2);
+            page.drawLine({
+              start: { x: u1.x, y: u1.y },
+              end: { x: u2.x, y: u2.y },
+              thickness: Math.max(0.8, rep.fontSize * 0.07),
+              color: col,
+            });
+          }
         }
       }
     }
@@ -1347,6 +1489,106 @@ export async function applyPdfEditsToBytes(
     if (!tb.text.trim()) return;
     const boxW = Math.max(80, tb.width || 260);
     const rotCw = tb.rotation || 0;
+
+    let drewVectorBengali = false;
+    if (
+      canUseNotoBengaliVector(tb.text, tb.fontFamily) &&
+      (tb.letterSpacing || 0) === 0 &&
+      !tb.italic
+    ) {
+      const bnFont = await getBengaliFont(tb.bold);
+      if (bnFont) {
+        try {
+          const col = hexToRgb(tb.color);
+          const lineStep = tb.fontSize * 1.38;
+          const outLines: string[] = [];
+
+          for (const rawLine of tb.text.split('\n')) {
+            if (!rawLine.trim()) {
+              outLines.push('');
+              continue;
+            }
+            const words = rawLine.split(/\s+/);
+            let cur = '';
+            for (const w of words) {
+              const test = cur ? `${cur} ${w}` : w;
+              if (bnFont.widthOfTextAtSize(test, tb.fontSize) > boxW - 8 && cur) {
+                outLines.push(cur);
+                cur = w;
+              } else {
+                cur = test;
+              }
+            }
+            if (cur) outLines.push(cur);
+          }
+
+          const boxH = Math.max(tb.fontSize * 1.6 + 6, outLines.length * lineStep + 8);
+          const centerX = tb.x + boxW / 2;
+          const centerYTop = tb.y + boxH / 2;
+
+          if ((tb.backgroundColor && tb.backgroundColor !== 'transparent') || tb.borderColor) {
+            const bgPt = vm.mapRect(tb.x, tb.y, boxW, boxH, rotCw);
+            page.drawRectangle({
+              x: bgPt.x,
+              y: bgPt.y,
+              width: boxW,
+              height: boxH,
+              ...(tb.backgroundColor && tb.backgroundColor !== 'transparent'
+                ? { color: hexToRgb(tb.backgroundColor), opacity: 0.96 }
+                : {}),
+              ...(tb.borderColor
+                ? { borderColor: hexToRgb(tb.borderColor), borderWidth: 1 }
+                : {}),
+              ...(bgPt.angleDeg !== 0 ? { rotate: degrees(bgPt.angleDeg) } : {}),
+            });
+          }
+
+          const vRad = (rotCw * Math.PI) / 180;
+          const rotScreenPt = (px: number, py: number) =>
+            rotCw === 0
+              ? { x: px, y: py }
+              : {
+                  x: centerX + (px - centerX) * Math.cos(vRad) - (py - centerYTop) * Math.sin(vRad),
+                  y: centerYTop + (px - centerX) * Math.sin(vRad) + (py - centerYTop) * Math.cos(vRad),
+                };
+
+          outLines.forEach((line, idx) => {
+            if (!line) return;
+            const tw = bnFont.widthOfTextAtSize(line, tb.fontSize);
+            let drawX = tb.x + 4;
+            if (tb.align === 'center') drawX = tb.x + Math.max(4, (boxW - tw) / 2);
+            if (tb.align === 'right') drawX = tb.x + Math.max(4, boxW - tw - 4);
+            const baselineTop = tb.y + tb.fontSize + 3 + idx * lineStep;
+            const txtPt = vm.mapBaselineText(drawX, baselineTop, rotCw, centerX, centerYTop);
+            page.drawText(line, {
+              x: txtPt.x,
+              y: txtPt.y,
+              size: tb.fontSize,
+              font: bnFont,
+              color: col,
+              ...(txtPt.angleDeg !== 0 ? { rotate: degrees(txtPt.angleDeg) } : {}),
+            });
+            if (tb.underline && tw > 0) {
+              const s1 = rotScreenPt(drawX, baselineTop + 2);
+              const s2 = rotScreenPt(drawX + tw, baselineTop + 2);
+              const u1 = vm.mapPoint(s1.x, s1.y);
+              const u2 = vm.mapPoint(s2.x, s2.y);
+              page.drawLine({
+                start: { x: u1.x, y: u1.y },
+                end: { x: u2.x, y: u2.y },
+                thickness: Math.max(0.8, tb.fontSize * 0.07),
+                color: col,
+              });
+            }
+          });
+          drewVectorBengali = true;
+        } catch {
+          drewVectorBengali = false;
+        }
+      }
+    }
+
+    if (drewVectorBengali) return;
 
     if (
       hasNonWinAnsiChars(tb.text) ||
@@ -1527,6 +1769,17 @@ export async function applyPdfEditsToBytes(
         height: ann.height,
         color: hexToRgb(ann.fillColor || ann.color || '#FFFFFF'),
         opacity: ann.opacity ?? 1,
+        ...(pt.angleDeg !== 0 ? { rotate: degrees(pt.angleDeg) } : {}),
+      });
+    } else if (ann.kind === 'redact') {
+      const pt = vm.mapRect(ann.x, ann.y, ann.width, ann.height, 0);
+      page.drawRectangle({
+        x: pt.x,
+        y: pt.y,
+        width: ann.width,
+        height: ann.height,
+        color: rgb(0, 0, 0),
+        opacity: 1,
         ...(pt.angleDeg !== 0 ? { rotate: degrees(pt.angleDeg) } : {}),
       });
     } else if (ann.kind === 'underline') {
@@ -1987,6 +2240,48 @@ export async function applyPdfEditsToBytes(
     }
   }
 
+  // Forensic Redaction: Permanently raster-flatten any page containing visible redact bars so hidden text cannot be selected or extracted
+  const redactedPages = new Set<number>(
+    edits.annotations
+      .filter((an) => an.kind === 'redact' && an.visible !== false)
+      .map((an) => an.pageNumber)
+  );
+  if (redactedPages.size > 0) {
+    const preRedactBytes = await doc.save();
+    const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(preRedactBytes) });
+    try {
+      const renderedPdf = await loadingTask.promise;
+      const orderedNums = Array.from(redactedPages).sort((a, b) => a - b);
+      for (const pNum of orderedNums) {
+        if (pNum < 1 || pNum > renderedPdf.numPages) continue;
+        const pdfJsPage = await renderedPdf.getPage(pNum);
+        const vp1 = pdfJsPage.getViewport({ scale: 1 });
+        const maxDim = Math.max(vp1.width, vp1.height, 1);
+        const safeScale = Math.min(2.4, Math.max(1.6, 2200 / maxDim));
+        const vp = pdfJsPage.getViewport({ scale: safeScale });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.floor(vp.width));
+        canvas.height = Math.max(1, Math.floor(vp.height));
+        const ctx = canvas.getContext('2d')!;
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await pdfJsPage.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
+
+        const jpgDataUrl = canvas.toDataURL('image/jpeg', 0.95);
+        const bin = atob(jpgDataUrl.split(',')[1] || '');
+        const jpgBytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) jpgBytes[i] = bin.charCodeAt(i);
+        const embedded = await doc.embedJpg(jpgBytes);
+        const idxZero = pNum - 1;
+        doc.removePage(idxZero);
+        const cleanPage = doc.insertPage(idxZero, [vp1.width, vp1.height]);
+        cleanPage.drawImage(embedded, { x: 0, y: 0, width: vp1.width, height: vp1.height });
+      }
+    } finally {
+      await loadingTask.destroy().catch(() => {});
+    }
+  }
+
   const saved = await doc.save();
   return saved.buffer.slice(saved.byteOffset, saved.byteOffset + saved.byteLength) as ArrayBuffer;
 }
@@ -1999,6 +2294,7 @@ export async function mergePdfs(buffers: ArrayBuffer[]): Promise<ArrayBuffer> {
   const merged = await PDFDocument.create();
   for (const buf of buffers) {
     const src = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
+    assertPdfNotEncrypted(src);
     const copied = await merged.copyPages(src, src.getPageIndices());
     copied.forEach((p) => merged.addPage(p));
   }
@@ -2011,6 +2307,7 @@ export async function splitPdfByRanges(
   pageNumbers1Based: number[]
 ): Promise<ArrayBuffer> {
   const src = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
+  assertPdfNotEncrypted(src);
   const target = await PDFDocument.create();
   const validIndices = pageNumbers1Based
     .map((p) => p - 1)
@@ -2026,6 +2323,7 @@ export async function organizePdfPages(
   plan: Array<{ sourcePageIndex: number | null; rotationDelta: number; insertBlank?: boolean }>
 ): Promise<ArrayBuffer> {
   const src = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
+  assertPdfNotEncrypted(src);
   const outDoc = await PDFDocument.create();
   const defaultSize = src.getPageCount() > 0 ? src.getPage(0).getSize() : { width: 595.28, height: 841.89 };
 
@@ -2051,7 +2349,9 @@ export async function insertPdfIntoDocument(
   atIndex: number
 ): Promise<ArrayBuffer> {
   const base = await PDFDocument.load(cloneBuffer(baseBuf), { ignoreEncryption: true });
+  assertPdfNotEncrypted(base);
   const extra = await PDFDocument.load(cloneBuffer(insertBuf), { ignoreEncryption: true });
+  assertPdfNotEncrypted(extra);
   const copied = await base.copyPages(extra, extra.getPageIndices());
   let pos = Math.max(0, Math.min(atIndex, base.getPageCount()));
   for (const page of copied) {
@@ -2072,6 +2372,7 @@ export async function rotateAllPages(
   pageNumbers1Based?: number[]
 ): Promise<ArrayBuffer> {
   const doc = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
+  assertPdfNotEncrypted(doc);
   const targetSet =
     pageNumbers1Based && pageNumbers1Based.length > 0 ? new Set(pageNumbers1Based) : null;
   doc.getPages().forEach((page, idx) => {
@@ -2103,6 +2404,7 @@ export async function cropPdfPages(
   const remainH = Math.max(0.08, 1 - top - bottom);
 
   const doc = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
+  assertPdfNotEncrypted(doc);
   const targetSet =
     pageNumbers1Based && pageNumbers1Based.length > 0 ? new Set(pageNumbers1Based) : null;
 
@@ -2173,6 +2475,7 @@ export async function resizePdfPages(
   }
 
   const srcDoc = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
+  assertPdfNotEncrypted(srcDoc);
   const outDoc = await PDFDocument.create();
   const srcPages = srcDoc.getPages();
 
@@ -2279,27 +2582,42 @@ export async function addWatermarkToPdf(
   options: { text: string; opacity: number; fontSize: number; color: string; angle: number }
 ): Promise<ArrayBuffer> {
   const doc = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
+  assertPdfNotEncrypted(doc);
   const font = await doc.embedFont(StandardFonts.HelveticaBold);
   const col = hexToRgb(options.color);
   const safeText = options.text.trim() || 'CONFIDENTIAL';
 
+  let vectorBnFont: PDFFont | null = null;
   let cachedUnicodeImg: Awaited<ReturnType<typeof doc.embedPng>> | null = null;
   let unicodeW = 0;
   let unicodeH = 0;
   if (hasNonWinAnsiChars(safeText)) {
-    const rendered = await renderUnicodeTextPng({
-      text: safeText,
-      fontSize: options.fontSize,
-      fontFamily: 'sans',
-      color: options.color,
-      bold: true,
-      italic: false,
-      underline: false,
-      align: 'center',
-    });
-    cachedUnicodeImg = await doc.embedPng(rendered.pngBytes);
-    unicodeW = rendered.widthPt;
-    unicodeH = rendered.heightPt;
+    if (canUseNotoBengaliVector(safeText)) {
+      const bn = await embedBengaliVectorFonts(doc);
+      if (bn) {
+        try {
+          bn.bold.widthOfTextAtSize(safeText, options.fontSize);
+          vectorBnFont = bn.bold;
+        } catch {
+          vectorBnFont = null;
+        }
+      }
+    }
+    if (!vectorBnFont) {
+      const rendered = await renderUnicodeTextPng({
+        text: safeText,
+        fontSize: options.fontSize,
+        fontFamily: 'sans',
+        color: options.color,
+        bold: true,
+        italic: false,
+        underline: false,
+        align: 'center',
+      });
+      cachedUnicodeImg = await doc.embedPng(rendered.pngBytes);
+      unicodeW = rendered.widthPt;
+      unicodeH = rendered.heightPt;
+    }
   }
 
   for (const page of doc.getPages()) {
@@ -2321,7 +2639,8 @@ export async function addWatermarkToPdf(
         rotate: degrees(pt.angleDeg),
       });
     } else {
-      const tw = font.widthOfTextAtSize(safeText, options.fontSize);
+      const activeFont = vectorBnFont || font;
+      const tw = activeFont.widthOfTextAtSize(safeText, options.fontSize);
       const th = options.fontSize * 0.72;
       const ox = (tw / 2) * Math.cos(vRad) - (th / 2) * Math.sin(vRad);
       const oy = (tw / 2) * Math.sin(vRad) + (th / 2) * Math.cos(vRad);
@@ -2330,7 +2649,7 @@ export async function addWatermarkToPdf(
         x: pt.x,
         y: pt.y,
         size: options.fontSize,
-        font,
+        font: activeFont,
         color: col,
         opacity: options.opacity,
         rotate: degrees(pt.angleDeg),
@@ -2356,6 +2675,7 @@ export async function addPageNumbersToPdf(
   options?: { startNumber?: number; skipFirstPage?: boolean; fontSize?: number; color?: string }
 ): Promise<ArrayBuffer> {
   const doc = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
+  assertPdfNotEncrypted(doc);
   const font = await doc.embedFont(StandardFonts.Helvetica);
   const pages = doc.getPages();
   const total = pages.length;
@@ -2408,6 +2728,7 @@ export async function addHeaderFooterToPdf(
   options?: { align?: 'left' | 'center' | 'right'; fontSize?: number; color?: string }
 ): Promise<ArrayBuffer> {
   const doc = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
+  assertPdfNotEncrypted(doc);
   const font = await doc.embedFont(StandardFonts.Helvetica);
   const align = options?.align || 'left';
   const fontSize = Math.max(7, Math.min(18, options?.fontSize ?? 9.5));
@@ -2541,6 +2862,8 @@ async function rasterCompressPdf(
       await page.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
 
       const jpgDataUrl = canvas.toDataURL('image/jpeg', quality);
+      canvas.width = 0;
+      canvas.height = 0;
       const bin = atob(jpgDataUrl.split(',')[1]);
       const jpgBytes = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) jpgBytes[i] = bin.charCodeAt(i);
@@ -2556,12 +2879,107 @@ async function rasterCompressPdf(
   }
 }
 
+async function smartImageCompressPdf(buf: ArrayBuffer): Promise<ArrayBuffer> {
+  const doc = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
+  assertPdfNotEncrypted(doc);
+  const objects = doc.context.enumerateIndirectObjects();
+
+  for (const [ref, obj] of objects) {
+    if (!(obj instanceof PDFRawStream)) continue;
+    const subtype = obj.dict.lookup(PDFName.of('Subtype'));
+    if (subtype !== PDFName.of('Image')) continue;
+
+    // Skip images with alpha soft-masks or non-JPEG filters so transparency & sharp line-art stay crisp
+    if (obj.dict.lookup(PDFName.of('SMask')) || obj.dict.lookup(PDFName.of('Mask'))) continue;
+    const filter = obj.dict.lookup(PDFName.of('Filter'));
+    const isJpeg =
+      filter === PDFName.of('DCTDecode') ||
+      (filter instanceof PDFArray && filter.size() === 1 && filter.get(0) === PDFName.of('DCTDecode'));
+    if (!isJpeg || obj.contents.length < 48 * 1024) continue;
+
+    try {
+      const blob = new Blob([new Uint8Array(obj.contents)], { type: 'image/jpeg' });
+      let drawSrc: CanvasImageSource;
+      let natW = 0;
+      let natH = 0;
+      let cleanup: (() => void) | null = null;
+
+      if (typeof createImageBitmap === 'function') {
+        const bmp = await createImageBitmap(blob);
+        drawSrc = bmp;
+        natW = bmp.width;
+        natH = bmp.height;
+        cleanup = () => bmp.close?.();
+      } else {
+        const url = URL.createObjectURL(blob);
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error('Decode failed'));
+          el.src = url;
+        }).finally(() => URL.revokeObjectURL(url));
+        drawSrc = img;
+        natW = img.naturalWidth;
+        natH = img.naturalHeight;
+      }
+
+      if (natW < 1 || natH < 1) {
+        cleanup?.();
+        continue;
+      }
+
+      const maxDim = 1500;
+      let targetW = natW;
+      let targetH = natH;
+      if (Math.max(natW, natH) > maxDim) {
+        const s = maxDim / Math.max(natW, natH);
+        targetW = Math.max(1, Math.round(natW * s));
+        targetH = Math.max(1, Math.round(natH * s));
+      }
+
+      const c = document.createElement('canvas');
+      c.width = targetW;
+      c.height = targetH;
+      const ctx = c.getContext('2d')!;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, targetW, targetH);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(drawSrc, 0, 0, targetW, targetH);
+      cleanup?.();
+
+      const jpgDataUrl = c.toDataURL('image/jpeg', 0.68);
+      const bin = atob(jpgDataUrl.split(',')[1] || '');
+      if (bin.length > 0 && bin.length < obj.contents.length * 0.92) {
+        const nextBytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) nextBytes[i] = bin.charCodeAt(i);
+        const nextDict = PDFDict.withContext(doc.context);
+        nextDict.set(PDFName.of('Type'), PDFName.of('XObject'));
+        nextDict.set(PDFName.of('Subtype'), PDFName.of('Image'));
+        nextDict.set(PDFName.of('Width'), PDFNumber.of(targetW));
+        nextDict.set(PDFName.of('Height'), PDFNumber.of(targetH));
+        nextDict.set(PDFName.of('ColorSpace'), PDFName.of('DeviceRGB'));
+        nextDict.set(PDFName.of('BitsPerComponent'), PDFNumber.of(8));
+        nextDict.set(PDFName.of('Filter'), PDFName.of('DCTDecode'));
+        nextDict.set(PDFName.of('Length'), PDFNumber.of(nextBytes.length));
+        doc.context.assign(ref, PDFRawStream.of(nextDict, nextBytes));
+      }
+    } catch {
+      // Leave image untouched if browser cannot decode its color encoding
+    }
+  }
+
+  const out = await doc.save({ useObjectStreams: true });
+  return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+}
+
 export async function compressPdfWithReport(
   buf: ArrayBuffer,
-  mode: 'object-streams' | 'raster-medium' | 'raster-compact' | 'target-size',
+  mode: 'object-streams' | 'smart-images' | 'raster-medium' | 'raster-compact' | 'target-size',
   targetBytes?: number
 ): Promise<{ bytes: ArrayBuffer; achievedTarget: boolean }> {
   const doc = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
+  assertPdfNotEncrypted(doc);
   const losslessOut = await doc.save({ useObjectStreams: true });
   const losslessBuf = losslessOut.buffer.slice(
     losslessOut.byteOffset,
@@ -2575,11 +2993,27 @@ export async function compressPdfWithReport(
     return { bytes: smallestLosslessOrOrig, achievedTarget: true };
   }
 
+  if (mode === 'smart-images') {
+    const smartBuf = await smartImageCompressPdf(buf);
+    const bytes =
+      smartBuf.byteLength <= smallestLosslessOrOrig.byteLength
+        ? smartBuf
+        : smallestLosslessOrOrig;
+    return { bytes, achievedTarget: true };
+  }
+
   if (mode === 'target-size' && targetBytes && targetBytes > 0) {
     if (smallestLosslessOrOrig.byteLength <= targetBytes) {
       return { bytes: smallestLosslessOrOrig, achievedTarget: true };
     }
-    let bestBytes = smallestLosslessOrOrig;
+    const smartBuf = await smartImageCompressPdf(buf);
+    if (smartBuf.byteLength <= targetBytes) {
+      return { bytes: smartBuf, achievedTarget: true };
+    }
+    let bestBytes =
+      smartBuf.byteLength < smallestLosslessOrOrig.byteLength
+        ? smartBuf
+        : smallestLosslessOrOrig;
     const presets: Array<{ scale: number; quality: number }> = [
       { scale: 1.35, quality: 0.78 },
       { scale: 1.15, quality: 0.65 },
@@ -2613,7 +3047,7 @@ export async function compressPdfWithReport(
 
 export async function compressPdfBytes(
   buf: ArrayBuffer,
-  mode: 'object-streams' | 'raster-medium' | 'raster-compact' | 'target-size',
+  mode: 'object-streams' | 'smart-images' | 'raster-medium' | 'raster-compact' | 'target-size',
   targetBytes?: number
 ): Promise<ArrayBuffer> {
   const res = await compressPdfWithReport(buf, mode, targetBytes);
@@ -2625,6 +3059,7 @@ export async function repairPdfBytes(buf: ArrayBuffer): Promise<ArrayBuffer> {
     ignoreEncryption: true,
     updateMetadata: true,
   });
+  assertPdfNotEncrypted(doc);
   const out = await doc.save({ useObjectStreams: true });
   return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
 }
@@ -2634,6 +3069,7 @@ export async function updatePdfMetadata(
   meta: { title?: string; author?: string; subject?: string; keywords?: string }
 ): Promise<ArrayBuffer> {
   const doc = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
+  assertPdfNotEncrypted(doc);
   if (meta.title !== undefined) doc.setTitle(meta.title);
   if (meta.author !== undefined) doc.setAuthor(meta.author);
   if (meta.subject !== undefined) doc.setSubject(meta.subject);
@@ -2677,6 +3113,8 @@ export async function unlockPasswordProtectedPdf(
       await page.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
 
       const jpgDataUrl = canvas.toDataURL('image/jpeg', 0.94);
+      canvas.width = 0;
+      canvas.height = 0;
       const bin = atob(jpgDataUrl.split(',')[1]);
       const jpgBytes = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) jpgBytes[i] = bin.charCodeAt(i);
@@ -2708,6 +3146,8 @@ export async function createSearchablePdfFromOcr(
 ): Promise<ArrayBuffer> {
   const doc = await PDFDocument.create();
   const font = await doc.embedFont(StandardFonts.Helvetica);
+  const hasAnyBengaliOcr = pages.some((p) => /[\u0980-\u09FF]/.test(p.ocrText));
+  const bnFonts = hasAnyBengaliOcr ? await embedBengaliVectorFonts(doc) : null;
   const totalPages = pages.length;
 
   for (let pIdx = 0; pIdx < totalPages; pIdx++) {
@@ -2734,20 +3174,25 @@ export async function createSearchablePdfFromOcr(
       });
     }
 
-    // Filter to characters encodable by WinAnsi Helvetica so stray symbols never throw
+    const useBnOcrFont = bnFonts && canUseNotoBengaliVector(p.ocrText);
     let safeText = '';
-    for (const ch of p.ocrText) {
-      if (ch === '\n' || ch === ' ') {
-        safeText += ch;
-        continue;
-      }
-      const code = ch.charCodeAt(0);
-      if (code >= 32 && code <= 255) {
-        try {
-          font.encodeText(ch);
+    if (useBnOcrFont) {
+      safeText = p.ocrText;
+    } else {
+      // Filter to characters encodable by WinAnsi Helvetica so stray symbols never throw
+      for (const ch of p.ocrText) {
+        if (ch === '\n' || ch === ' ') {
           safeText += ch;
-        } catch {
-          safeText += ' ';
+          continue;
+        }
+        const code = ch.charCodeAt(0);
+        if (code >= 32 && code <= 255) {
+          try {
+            font.encodeText(ch);
+            safeText += ch;
+          } catch {
+            safeText += ' ';
+          }
         }
       }
     }
@@ -2762,19 +3207,24 @@ export async function createSearchablePdfFromOcr(
       const usableH = Math.max(40, layout.drawH - margin * 2);
       const stepY = Math.min(13, Math.max(7, usableH / lines.length));
       const fontSize = Math.min(9.5, Math.max(5.5, stepY * 0.8));
+      const activeOcrFont = useBnOcrFont && bnFonts ? bnFonts.regular : font;
       lines.forEach((line, idx) => {
         const y = layout.drawY + layout.drawH - margin - fontSize - idx * stepY;
         if (y < layout.drawY + margin) return;
-        page.drawText(line, {
-          x: layout.drawX + margin,
-          y,
-          size: fontSize,
-          font,
-          color: rgb(1, 1, 1),
-          opacity: 0.01,
-          maxWidth: Math.max(40, layout.drawW - margin * 2),
-          lineHeight: stepY,
-        });
+        try {
+          page.drawText(line, {
+            x: layout.drawX + margin,
+            y,
+            size: fontSize,
+            font: activeOcrFont,
+            color: rgb(1, 1, 1),
+            opacity: 0.01,
+            maxWidth: Math.max(40, layout.drawW - margin * 2),
+            lineHeight: stepY,
+          });
+        } catch {
+          // Skip unencodable OCR glyph cleanly without failing PDF export
+        }
       });
     }
 

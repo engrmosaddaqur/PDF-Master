@@ -1,3 +1,4 @@
+import JSZip from 'jszip';
 import type {
   AppSettings,
   DocumentRecord,
@@ -33,10 +34,16 @@ export const DEFAULT_SETTINGS: AppSettings = {
   scannerDefaultFilter: 'docPro',
   exportQuality: 'high',
   localOnlyMode: false,
+  autoBackupIntervalDays: 7,
 };
+
+const FIRST_SEEN_KEY = 'pdf_master_first_seen_v1';
 
 export function loadSettings(): AppSettings {
   try {
+    if (!localStorage.getItem(FIRST_SEEN_KEY)) {
+      localStorage.setItem(FIRST_SEEN_KEY, String(Date.now()));
+    }
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return DEFAULT_SETTINGS;
     return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
@@ -47,6 +54,72 @@ export function loadSettings(): AppSettings {
 
 export function saveSettings(settings: AppSettings): void {
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+}
+
+export function isBackupDue(settings: AppSettings, docsCount: number): boolean {
+  const intervalDays = settings.autoBackupIntervalDays ?? 7;
+  if (intervalDays <= 0 || docsCount === 0) return false;
+  let firstSeen = Date.now();
+  try {
+    const raw = localStorage.getItem(FIRST_SEEN_KEY);
+    if (raw) firstSeen = Number(raw) || Date.now();
+  } catch {
+    firstSeen = Date.now();
+  }
+  const anchor = settings.lastBackupAt || firstSeen;
+  return Date.now() - anchor >= intervalDays * 24 * 60 * 60 * 1000;
+}
+
+export async function exportVaultZipBackup(
+  docs: DocumentRecord[]
+): Promise<{ docCount: number; sizeBytes: number; filename: string }> {
+  const zip = new JSZip();
+  const manifestDocs = docs.map((d) => {
+    const mainPath = `pdfs/${d.id}.pdf`;
+    zip.file(mainPath, d.pdfBytes.slice(0));
+    let basePdfPath: string | undefined;
+    if (d.basePdfBytes) {
+      basePdfPath = `pdfs/${d.id}_base.pdf`;
+      zip.file(basePdfPath, d.basePdfBytes.slice(0));
+    }
+    const versionMetas = (d.versions || []).map((v, i) => {
+      const vPath = `versions/${d.id}_v${i}.pdf`;
+      zip.file(vPath, v.pdfBytes.slice(0));
+      return {
+        id: v.id,
+        timestamp: v.timestamp,
+        note: v.note,
+        sizeBytes: v.sizeBytes,
+        pdfPath: vPath,
+        editorState: v.editorState,
+      };
+    });
+    return {
+      ...d,
+      pdfBytes: undefined,
+      basePdfBytes: undefined,
+      pdfPath: mainPath,
+      basePdfPath,
+      versions: versionMetas,
+    };
+  });
+  zip.file(
+    'manifest.json',
+    JSON.stringify({
+      exportedAt: Date.now(),
+      app: 'PDF MASTER',
+      format: 'zip-v2',
+      documents: manifestDocs,
+    })
+  );
+  const zipBuf = await zip.generateAsync({ type: 'arraybuffer' });
+  const filename = `PDF-Master-Backup-${new Date().toISOString().slice(0, 10)}.zip`;
+  await saveBufferToDeviceStorage(zipBuf, filename, 'application/zip');
+  return {
+    docCount: docs.length,
+    sizeBytes: zipBuf.byteLength,
+    filename,
+  };
 }
 
 function openVaultDB(): Promise<IDBDatabase> {

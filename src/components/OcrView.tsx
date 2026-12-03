@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  CheckCircle2,
   Copy,
   Download,
   FileText,
+  HardDriveDownload,
   ImagePlus,
   Loader2,
   ScanText,
@@ -18,7 +20,13 @@ import {
   renderPageThumbnail,
   renderPageToDataUrl,
 } from '../services/pdfEngine';
-import { runOnDeviceOcrBatch, type OcrLanguage } from '../services/ocrService';
+import {
+  getOfflineOcrStatus,
+  runOnDeviceOcrBatch,
+  warmOfflineOcrPack,
+  type OcrLanguage,
+  type OfflineOcrStatus,
+} from '../services/ocrService';
 import { emitAppToast, saveBufferToDeviceStorage } from '../services/deviceFileActions';
 import { PdfSourcePicker } from './PdfSourcePicker';
 
@@ -62,6 +70,9 @@ export const OcrView: React.FC<OcrViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [offlineStatus, setOfflineStatus] = useState<OfflineOcrStatus>(() => getOfflineOcrStatus());
+  const [downloadingPack, setDownloadingPack] = useState(false);
+  const [packProgress, setPackProgress] = useState(0);
   const ocrTextAreaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const vaultDocs = docs.filter((d) => !d.isTrashed && !d.isVaultLocked);
@@ -379,13 +390,22 @@ export const OcrView: React.FC<OcrViewProps> = ({
                     Ready: {pageImages.length} of {pdfPageTotal} page(s) loaded
                   </span>
                   {pdfPageTotal > pageImages.length && (
-                    <button
-                      type="button"
-                      onClick={() => setPdfRenderLimit((n) => Math.min(pdfPageTotal, n + 10))}
-                      className="text-[#2563EB] font-semibold hover:underline"
-                    >
-                      Load more pages (+10)
-                    </button>
+                    <div className="flex items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setPdfRenderLimit((n) => Math.min(pdfPageTotal, n + 10))}
+                        className="text-[#2563EB] font-semibold hover:underline"
+                      >
+                        Load more (+10)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPdfRenderLimit(pdfPageTotal)}
+                        className="text-cyan-600 dark:text-cyan-400 font-semibold hover:underline"
+                      >
+                        {language === 'bn' ? `সব লোড (${pdfPageTotal})` : `Load All (${pdfPageTotal})`}
+                      </button>
+                    </div>
                   )}
                 </div>
               )}
@@ -495,9 +515,61 @@ export const OcrView: React.FC<OcrViewProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800/70 text-xs text-slate-600 dark:text-slate-300">
-            <ScanText className="w-4 h-4 text-[#2563EB] shrink-0" />
-            <span>{t.ocr.engineDevice}</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800/70 text-xs text-slate-600 dark:text-slate-300">
+            <div className="flex items-center gap-2 min-w-0">
+              <ScanText className="w-4 h-4 text-[#2563EB] shrink-0" />
+              <span className="truncate">{t.ocr.engineDevice}</span>
+            </div>
+            <button
+              type="button"
+              disabled={downloadingPack || running}
+              onClick={async () => {
+                setDownloadingPack(true);
+                setPackProgress(0);
+                setErrorMsg(null);
+                try {
+                  const st = await warmOfflineOcrPack('eng+ben', (pct) => setPackProgress(pct));
+                  setOfflineStatus(st);
+                  emitAppToast({
+                    message:
+                      language === 'bn'
+                        ? 'অফলাইন OCR প্যাক (EN + বাংলা) সংরক্ষিত হয়েছে!'
+                        : 'Offline OCR Pack (EN + বাংলা) cached & ready!',
+                    variant: 'success',
+                  });
+                } catch {
+                  setErrorMsg(
+                    language === 'bn'
+                      ? 'অফলাইন OCR প্যাক ডাউনলোড করা যায়নি।'
+                      : 'Could not download offline OCR language pack.'
+                  );
+                } finally {
+                  setDownloadingPack(false);
+                }
+              }}
+              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1.5 shrink-0 transition-colors ${
+                offlineStatus.eng && offlineStatus.ben
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[#2563EB]'
+              }`}
+            >
+              {downloadingPack ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>{packProgress}%</span>
+                </>
+              ) : offlineStatus.eng && offlineStatus.ben ? (
+                <>
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>{language === 'bn' ? 'অফলাইন প্রস্তুত' : 'Offline Ready'}</span>
+                </>
+              ) : (
+                <>
+                  <HardDriveDownload className="w-3.5 h-3.5" />
+                  <span>{language === 'bn' ? 'অফলাইন প্যাক সেভ' : 'Download Offline Pack'}</span>
+                </>
+              )}
+            </button>
           </div>
 
           <button
@@ -586,9 +658,15 @@ export const OcrView: React.FC<OcrViewProps> = ({
               </button>
               <button
                 onClick={() => {
+                  const escapeHtml = (s: string) =>
+                    s
+                      .replace(/&/g, '&amp;')
+                      .replace(/</g, '&lt;')
+                      .replace(/>/g, '&gt;')
+                      .replace(/"/g, '&quot;');
                   const html = combinedText
                     .split('\n\n')
-                    .map((p) => `<p>${p.replace(/\n/g, '<br/>')}</p>`)
+                    .map((p) => `<p>${escapeHtml(p).replace(/\n/g, '<br/>')}</p>`)
                     .join('');
                   onOpenInWordCreator(html);
                 }}

@@ -26,7 +26,20 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import { Document, Packer, Paragraph, TextRun } from 'docx';
+import {
+  AlignmentType,
+  BorderStyle,
+  Document,
+  HeadingLevel,
+  Packer,
+  PageBreak,
+  Paragraph,
+  Table,
+  TableCell,
+  TableRow,
+  TextRun,
+  WidthType,
+} from 'docx';
 import type {
   AppLanguage,
   DocumentRecord,
@@ -159,15 +172,199 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
     try {
       const rawTitle = docTitle.trim() || 'Untitled Document';
       if (action === 'downloadDocx') {
-        const plainLines = (editorRef.current?.innerText || '').split('\n');
+        const cssColorToHex = (raw: string | null | undefined): string | undefined => {
+          if (!raw) return undefined;
+          const s = raw.trim();
+          const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(s);
+          if (hexMatch) {
+            const h = hexMatch[1];
+            return (h.length === 3 ? h.split('').map((c) => c + c).join('') : h).toUpperCase();
+          }
+          const rgbMatch = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(s);
+          if (rgbMatch) {
+            return [rgbMatch[1], rgbMatch[2], rgbMatch[3]]
+              .map((v) => Math.max(0, Math.min(255, Number(v))).toString(16).padStart(2, '0'))
+              .join('')
+              .toUpperCase();
+          }
+          return undefined;
+        };
+
+        interface RunStyle {
+          bold?: boolean;
+          italics?: boolean;
+          underline?: boolean;
+          color?: string;
+        }
+
+        const collectRuns = (node: Node, style: RunStyle): TextRun[] => {
+          if (node.nodeType === Node.TEXT_NODE) {
+            const text = node.textContent || '';
+            if (!text) return [];
+            return [
+              new TextRun({
+                text,
+                bold: style.bold,
+                italics: style.italics,
+                underline: style.underline ? {} : undefined,
+                color: style.color,
+              }),
+            ];
+          }
+          if (node.nodeType !== Node.ELEMENT_NODE) return [];
+          const el = node as HTMLElement;
+          const tag = el.tagName.toUpperCase();
+          if (tag === 'BR') return [new TextRun({ break: 1 })];
+          const nextStyle: RunStyle = { ...style };
+          if (tag === 'B' || tag === 'STRONG' || tag === 'TH') nextStyle.bold = true;
+          if (tag === 'I' || tag === 'EM') nextStyle.italics = true;
+          if (tag === 'U') nextStyle.underline = true;
+          if (tag === 'FONT' && el.getAttribute('color')) {
+            nextStyle.color = cssColorToHex(el.getAttribute('color')) || nextStyle.color;
+          }
+          if (el.style) {
+            const fw = el.style.fontWeight;
+            if (fw === 'bold' || Number(fw) >= 600) nextStyle.bold = true;
+            if (el.style.fontStyle === 'italic') nextStyle.italics = true;
+            if (el.style.textDecoration.includes('underline')) nextStyle.underline = true;
+            const c = cssColorToHex(el.style.color);
+            if (c) nextStyle.color = c;
+          }
+          const out: TextRun[] = [];
+          el.childNodes.forEach((child) => {
+            out.push(...collectRuns(child, nextStyle));
+          });
+          return out;
+        };
+
+        const resolveAlign = (el: HTMLElement) => {
+          const align = (el.style?.textAlign || el.getAttribute('align') || '').toLowerCase();
+          if (align === 'center') return AlignmentType.CENTER;
+          if (align === 'right') return AlignmentType.RIGHT;
+          if (align === 'justify') return AlignmentType.JUSTIFIED;
+          return AlignmentType.LEFT;
+        };
+
+        const docChildren: Array<Paragraph | Table> = [];
+        const pushNode = (node: Node) => {
+          if (node.nodeType === Node.TEXT_NODE) {
+            const txt = (node.textContent || '').trim();
+            if (txt) {
+              docChildren.push(new Paragraph({ children: [new TextRun(txt)] }));
+            }
+            return;
+          }
+          if (node.nodeType !== Node.ELEMENT_NODE) return;
+          const el = node as HTMLElement;
+          const tag = el.tagName.toUpperCase();
+
+          if (tag === 'HR' && el.classList.contains('pdf-page-break')) {
+            docChildren.push(new Paragraph({ children: [new PageBreak()] }));
+            return;
+          }
+          if (tag === 'H1' || tag === 'H2' || tag === 'H3') {
+            const runs = collectRuns(el, { bold: true });
+            docChildren.push(
+              new Paragraph({
+                heading:
+                  tag === 'H1'
+                    ? HeadingLevel.HEADING_1
+                    : tag === 'H2'
+                    ? HeadingLevel.HEADING_2
+                    : HeadingLevel.HEADING_3,
+                alignment: resolveAlign(el),
+                children: runs.length ? runs : [new TextRun('')],
+              })
+            );
+            return;
+          }
+          if (tag === 'UL' || tag === 'OL') {
+            const items = Array.from(el.children).filter((c) => c.tagName.toUpperCase() === 'LI');
+            items.forEach((li, idx) => {
+              const runs = collectRuns(li, {});
+              if (tag === 'UL') {
+                docChildren.push(
+                  new Paragraph({
+                    bullet: { level: 0 },
+                    children: runs.length ? runs : [new TextRun('')],
+                  })
+                );
+              } else {
+                docChildren.push(
+                  new Paragraph({
+                    indent: { left: 360 },
+                    children: [new TextRun({ text: `${idx + 1}. `, bold: true }), ...runs],
+                  })
+                );
+              }
+            });
+            return;
+          }
+          if (tag === 'TABLE') {
+            const trEls = Array.from(el.querySelectorAll('tr'));
+            if (trEls.length > 0) {
+              const rows = trEls.map(
+                (tr) =>
+                  new TableRow({
+                    children: Array.from(tr.children)
+                      .filter((c) => c.tagName === 'TD' || c.tagName === 'TH')
+                      .map((cell) => {
+                        const isTh = cell.tagName === 'TH';
+                        const runs = collectRuns(cell, { bold: isTh });
+                        return new TableCell({
+                          children: [
+                            new Paragraph({
+                              children: runs.length ? runs : [new TextRun('')],
+                            }),
+                          ],
+                          borders: {
+                            top: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
+                            bottom: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
+                            left: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
+                            right: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
+                          },
+                        });
+                      }),
+                  })
+              );
+              if (rows.length > 0) {
+                docChildren.push(
+                  new Table({
+                    width: { size: 100, type: WidthType.PERCENTAGE },
+                    rows,
+                  })
+                );
+              }
+            }
+            return;
+          }
+
+          const hasNestedBlocks = Array.from(el.children).some((c) =>
+            ['P', 'DIV', 'H1', 'H2', 'H3', 'UL', 'OL', 'TABLE', 'HR'].includes(
+              c.tagName.toUpperCase()
+            )
+          );
+          if (hasNestedBlocks) {
+            el.childNodes.forEach((child) => pushNode(child));
+            return;
+          }
+
+          const runs = collectRuns(el, {});
+          docChildren.push(
+            new Paragraph({
+              alignment: resolveAlign(el),
+              children: runs.length ? runs : [new TextRun('')],
+            })
+          );
+        };
+
+        editorRef.current?.childNodes.forEach((n) => pushNode(n));
+        if (docChildren.length === 0) {
+          docChildren.push(new Paragraph({ children: [new TextRun(editorRef.current?.innerText || '')] }));
+        }
+
         const docx = new Document({
-          sections: [
-            {
-              children: plainLines.map(
-                (line) => new Paragraph({ children: [new TextRun(line)] })
-              ),
-            },
-          ],
+          sections: [{ children: docChildren }],
         });
         const blob = await Packer.toBlob(docx);
         const buf = await blob.arrayBuffer();
@@ -452,10 +649,21 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
                   : 'Add H1 or H2 headings to build an outline.'}
               </p>
             ) : (
-              <ul className="space-y-1.5 text-xs text-slate-700 dark:text-slate-300">
+              <ul className="space-y-1 text-xs text-slate-700 dark:text-slate-300">
                 {headings.map((h, i) => (
-                  <li key={i} className="truncate font-medium">
-                    {h}
+                  <li key={i}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const els = Array.from(
+                          editorRef.current?.querySelectorAll('h1,h2,h3') || []
+                        ).filter((el) => (el.textContent || '').trim().length > 0);
+                        els[i]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                      }}
+                      className="w-full text-left px-2 py-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 truncate font-medium transition-colors"
+                    >
+                      {h}
+                    </button>
                   </li>
                 ))}
               </ul>
@@ -551,17 +759,19 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
         <div className="flex items-center gap-2">
           <button
             onClick={() => handleSaveAndExport('downloadDocx')}
-            className="min-h-[40px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold flex items-center gap-1.5"
+            disabled={saving}
+            className="min-h-[40px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 disabled:opacity-50 text-xs font-semibold flex items-center gap-1.5"
           >
             <Download className="w-3.5 h-3.5" />
             DOCX
           </button>
           <button
             onClick={() => handleSaveAndExport('downloadPdf')}
-            className="min-h-[40px] px-3 rounded-xl bg-[#142B4A] dark:bg-[#2563EB] text-white text-xs font-semibold flex items-center gap-1.5"
+            disabled={saving}
+            className="min-h-[40px] px-3 rounded-xl bg-[#142B4A] dark:bg-[#2563EB] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5"
           >
             <FileDown className="w-3.5 h-3.5" />
-            {t.creator.exportPdf}
+            {saving ? '...' : t.creator.exportPdf}
           </button>
         </div>
       </footer>

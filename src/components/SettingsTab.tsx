@@ -1,10 +1,14 @@
 import React, { useRef, useState } from 'react';
 import JSZip from 'jszip';
 import {
+  BellRing,
+  CheckCircle2,
   Download,
   HardDrive,
+  HardDriveDownload,
   Info,
   Languages,
+  Loader2,
   Monitor,
   Moon,
   Shield,
@@ -17,9 +21,16 @@ import { getT } from '../i18n/translations';
 import { PAPER_DIMENSIONS } from '../services/pdfEngine';
 import {
   base64ToArrayBuffer,
+  exportVaultZipBackup,
   formatBytes,
+  formatRelativeTime,
+  isBackupDue,
 } from '../services/storageService';
-import { saveBufferToDeviceStorage } from '../services/deviceFileActions';
+import {
+  getOfflineOcrStatus,
+  warmOfflineOcrPack,
+  type OfflineOcrStatus,
+} from '../services/ocrService';
 import { PdfMasterLogo } from './Logo';
 
 interface SettingsTabProps {
@@ -56,52 +67,18 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const [backupNotice, setBackupNotice] = useState<string | null>(null);
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  const [ocrPackStatus, setOcrPackStatus] = useState<OfflineOcrStatus>(() => getOfflineOcrStatus());
+  const [downloadingOcr, setDownloadingOcr] = useState(false);
+  const [ocrProgress, setOcrProgress] = useState(0);
 
   const totalBytes = docs.reduce((sum, d) => sum + d.sizeBytes, 0);
   const trashedCount = docs.filter((d) => d.isTrashed).length;
+  const backupDue = isBackupDue(settings, docs.length);
 
   const handleExportBackup = async () => {
     try {
-      const zip = new JSZip();
-      const manifestDocs = docs.map((d) => {
-        const mainPath = `pdfs/${d.id}.pdf`;
-        zip.file(mainPath, d.pdfBytes.slice(0));
-        let basePdfPath: string | undefined;
-        if (d.basePdfBytes) {
-          basePdfPath = `pdfs/${d.id}_base.pdf`;
-          zip.file(basePdfPath, d.basePdfBytes.slice(0));
-        }
-        const versionMetas = (d.versions || []).map((v, i) => {
-          const vPath = `versions/${d.id}_v${i}.pdf`;
-          zip.file(vPath, v.pdfBytes.slice(0));
-          return {
-            id: v.id,
-            timestamp: v.timestamp,
-            note: v.note,
-            sizeBytes: v.sizeBytes,
-            pdfPath: vPath,
-            editorState: v.editorState,
-          };
-        });
-        return {
-          ...d,
-          pdfBytes: undefined,
-          basePdfBytes: undefined,
-          pdfPath: mainPath,
-          basePdfPath,
-          versions: versionMetas,
-        };
-      });
-      zip.file(
-        'manifest.json',
-        JSON.stringify({ exportedAt: Date.now(), app: 'PDF MASTER', format: 'zip-v2', documents: manifestDocs })
-      );
-      const zipBuf = await zip.generateAsync({ type: 'arraybuffer' });
-      await saveBufferToDeviceStorage(
-        zipBuf,
-        `PDF-Master-Backup-${new Date().toISOString().slice(0, 10)}.zip`,
-        'application/zip'
-      );
+      await exportVaultZipBackup(docs);
+      onUpdateSettings({ lastBackupAt: Date.now() });
       setBackupNotice(
         settings.language === 'bn' ? 'ZIP ভল্ট ব্যাকআপ এক্সপোর্ট হয়েছে।' : 'ZIP Vault backup exported.'
       );
@@ -355,14 +332,33 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           {t.settings.storageTitle}
         </h2>
 
-        <div>
-          <p className="text-sm font-bold text-slate-900 dark:text-white font-mono-nums">
-            {docs.length} {settings.language === 'bn' ? 'টি ফাইল সংরক্ষিত' : 'files stored'}
-          </p>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono-nums">
-            {formatBytes(totalBytes)}{' '}
-            {settings.language === 'bn' ? 'এই ডিভাইসে ব্যবহৃত' : 'used on this device'}
-          </p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="text-sm font-bold text-slate-900 dark:text-white font-mono-nums">
+              {docs.length} {settings.language === 'bn' ? 'টি ফাইল সংরক্ষিত' : 'files stored'}
+            </p>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono-nums">
+              {formatBytes(totalBytes)}{' '}
+              {settings.language === 'bn' ? 'এই ডিভাইসে ব্যবহৃত' : 'used on this device'}
+            </p>
+          </div>
+          <div className="text-right">
+            <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+              {settings.language === 'bn' ? 'শেষ ব্যাকআপ:' : 'Last backup:'}{' '}
+              <span className="text-slate-800 dark:text-slate-200">
+                {settings.lastBackupAt
+                  ? formatRelativeTime(settings.lastBackupAt, settings.language)
+                  : settings.language === 'bn'
+                  ? 'এখনো নেওয়া হয়নি'
+                  : 'Never'}
+              </span>
+            </p>
+            {backupDue && (
+              <span className="inline-block mt-0.5 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400 text-[10px] font-bold">
+                {settings.language === 'bn' ? 'ব্যাকআপ নেওয়ার সময় হয়েছে' : 'Backup recommended'}
+              </span>
+            )}
+          </div>
         </div>
 
         {backupNotice && (
@@ -392,6 +388,104 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           onChange={handleImportBackup}
           className="hidden"
         />
+
+        {/* Auto-Backup Reminder Cadence */}
+        <div className="pt-2 border-t border-slate-100 dark:border-[#1E293B]/70 space-y-2">
+          <p className="text-xs font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+            <BellRing className="w-3.5 h-3.5 text-[#3B82F6]" />
+            <span>
+              {settings.language === 'bn' ? 'ব্যাকআপ রিমাইন্ডার' : 'Auto-backup reminder'}
+            </span>
+          </p>
+          <div className="grid grid-cols-3 gap-2">
+            {(
+              [
+                { days: 0 as const, label: settings.language === 'bn' ? 'বন্ধ' : 'Off' },
+                { days: 1 as const, label: settings.language === 'bn' ? 'প্রতিদিন' : 'Daily' },
+                { days: 7 as const, label: settings.language === 'bn' ? 'সাপ্তাহিক' : 'Weekly' },
+              ] as const
+            ).map((opt) => {
+              const active = (settings.autoBackupIntervalDays ?? 7) === opt.days;
+              return (
+                <button
+                  key={opt.days}
+                  type="button"
+                  onClick={() => onUpdateSettings({ autoBackupIntervalDays: opt.days })}
+                  className={`min-h-[38px] rounded-xl border text-xs font-bold transition-all ${
+                    active
+                      ? 'border-[#3B82F6] bg-[#2563EB]/15 text-[#2563EB] dark:text-[#60A5FA]'
+                      : 'border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0D1322] text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Offline OCR Language Pack Pre-Downloader */}
+        <div className="pt-2 border-t border-slate-100 dark:border-[#1E293B]/70 flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-xs font-bold text-slate-800 dark:text-slate-200">
+              {settings.language === 'bn' ? 'অফলাইন OCR ল্যাঙ্গুয়েজ প্যাক' : 'Offline OCR Language Pack'}
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              {settings.language === 'bn'
+                ? 'ইন্টারনেট ছাড়াই English ও বাংলা OCR ব্যবহারের জন্য সেভ করুন'
+                : 'Cache English & বাংলা OCR data locally for 100% offline use'}
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={downloadingOcr}
+            onClick={async () => {
+              setDownloadingOcr(true);
+              setOcrProgress(0);
+              try {
+                const st = await warmOfflineOcrPack('eng+ben', (pct) => setOcrProgress(pct));
+                setOcrPackStatus(st);
+                setBackupNotice(
+                  settings.language === 'bn'
+                    ? 'অফলাইন OCR প্যাক (EN + বাংলা) সংরক্ষিত হয়েছে।'
+                    : 'Offline OCR Pack (EN + বাংলা) cached.'
+                );
+                setTimeout(() => setBackupNotice(null), 2600);
+              } catch {
+                setBackupNotice(
+                  settings.language === 'bn'
+                    ? 'OCR প্যাক ডাউনলোড ব্যর্থ হয়েছে।'
+                    : 'Failed to cache OCR pack.'
+                );
+                setTimeout(() => setBackupNotice(null), 2600);
+              } finally {
+                setDownloadingOcr(false);
+              }
+            }}
+            className={`min-h-[38px] px-3 rounded-xl text-xs font-bold flex items-center gap-1.5 shrink-0 ${
+              ocrPackStatus.eng && ocrPackStatus.ben
+                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30'
+                : 'bg-[#2563EB] text-white'
+            }`}
+          >
+            {downloadingOcr ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>{ocrProgress}%</span>
+              </>
+            ) : ocrPackStatus.eng && ocrPackStatus.ben ? (
+              <>
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>{settings.language === 'bn' ? 'প্রস্তুত' : 'Ready'}</span>
+              </>
+            ) : (
+              <>
+                <HardDriveDownload className="w-3.5 h-3.5" />
+                <span>{settings.language === 'bn' ? 'ডাউনলোড' : 'Download'}</span>
+              </>
+            )}
+          </button>
+        </div>
 
         <div className="flex flex-wrap items-center gap-3 pt-1">
           {docs.length > 0 && (

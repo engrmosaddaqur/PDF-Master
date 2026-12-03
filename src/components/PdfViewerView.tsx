@@ -7,10 +7,13 @@ import {
   CheckSquare,
   ChevronLeft,
   ChevronRight,
+  Columns2,
   Copy,
   Crop,
   Download,
   Edit3,
+  Eye,
+  EyeOff,
   FileCheck2,
   FolderPlus,
   HardDriveDownload,
@@ -18,10 +21,12 @@ import {
   Layers,
   ListTree,
   Loader2,
+  Lock,
   Maximize2,
   Minimize2,
   Moon,
   MoreVertical,
+  Printer,
   RotateCcw,
   RotateCw,
   Search,
@@ -52,11 +57,13 @@ import {
   extractPdfOutline,
   extractSinglePageText,
   getPdfPageDimension,
+  isPdfPasswordError,
   type PdfOutlineEntry,
   renderPageThumbnail,
   renderPageToCanvas,
   renderPageToDataUrl,
   rotateAllPages,
+  unlockPasswordProtectedPdf,
 } from '../services/pdfEngine';
 import {
   emitAppToast,
@@ -161,6 +168,7 @@ const LazyPageCanvas: React.FC<{
   defaultDims: { width: number; height: number };
   shouldRender: boolean;
   registerPageRef: (pageNumber: number, el: HTMLDivElement | null) => void;
+  onPasswordRequired?: () => void;
 }> = React.memo(
   ({
     pdfBytes,
@@ -179,6 +187,7 @@ const LazyPageCanvas: React.FC<{
     defaultDims,
     shouldRender,
     registerPageRef,
+    onPasswordRequired,
   }) => {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const hasRenderedRef = useRef(false);
@@ -255,7 +264,11 @@ const LazyPageCanvas: React.FC<{
           if (!active) return;
           const name = (err as { name?: string })?.name;
           if (name !== 'RenderingCancelledException') {
-            console.error(`Failed to render PDF page ${pageNumber}:`, err);
+            if (isPdfPasswordError(err)) {
+              onPasswordRequired?.();
+            } else {
+              console.error(`Failed to render PDF page ${pageNumber}:`, err);
+            }
             setRenderError(true);
           }
         })
@@ -486,7 +499,8 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
 }) => {
   const t = getT(language);
   const initialPage = Math.max(1, Math.min(doc.pageCount, doc.lastReadPage || 1));
-  const [viewMode, setViewMode] = useState<'continuous' | 'single'>(defaultViewMode);
+  const [viewMode, setViewMode] = useState<'continuous' | 'single' | 'double'>(defaultViewMode);
+  const [printingPdf, setPrintingPdf] = useState(false);
   const [currentPage, setCurrentPage] = useState(initialPage);
   const [pageJumpInput, setPageJumpInput] = useState(String(initialPage));
   const [scale, setScale] = useState<number>(() => {
@@ -525,6 +539,29 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
   const [showFormListModal, setShowFormListModal] = useState(false);
   const [savingForm, setSavingForm] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
+
+  // Password-protected PDF session unlock
+  const [unlockedSession, setUnlockedSession] = useState<{
+    docId: string;
+    bytes: ArrayBuffer;
+  } | null>(null);
+  const [needsPasswordUnlock, setNeedsPasswordUnlock] = useState(false);
+  const [unlockPwdInput, setUnlockPwdInput] = useState('');
+  const [unlockPwdError, setUnlockPwdError] = useState<string | null>(null);
+  const [unlockingPdf, setUnlockingPdf] = useState(false);
+  const [showUnlockPwd, setShowUnlockPwd] = useState(false);
+
+  const effectivePdfBytes =
+    unlockedSession && unlockedSession.docId === doc.id
+      ? unlockedSession.bytes
+      : doc.pdfBytes;
+
+  useEffect(() => {
+    setNeedsPasswordUnlock(false);
+    setUnlockPwdInput('');
+    setUnlockPwdError(null);
+    setUnlockedSession((prev) => (prev && prev.docId === doc.id ? prev : null));
+  }, [doc.id]);
 
   // Interactive PDF Page Crop modal
   const [showCropModal, setShowCropModal] = useState(false);
@@ -677,13 +714,20 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     setPageTexts([]);
     setOutlineLoaded(false);
     setOutlineEntries([]);
-    getPdfPageDimension(doc.pdfBytes, 1, extraRotation)
+    getPdfPageDimension(effectivePdfBytes, 1, extraRotation)
       .then((dims) => {
-        if (active) setDefaultPageDims(dims);
+        if (active) {
+          setDefaultPageDims(dims);
+          setNeedsPasswordUnlock(false);
+        }
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (active && isPdfPasswordError(err)) {
+          setNeedsPasswordUnlock(true);
+        }
+      });
 
-    extractPdfFormFields(doc.pdfBytes, extraRotation)
+    extractPdfFormFields(effectivePdfBytes, extraRotation)
       .then((fields) => {
         if (!active) return;
         setFormFields(fields);
@@ -700,13 +744,13 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     return () => {
       active = false;
     };
-  }, [doc.id, doc.pdfBytes, extraRotation]);
+  }, [doc.id, effectivePdfBytes, extraRotation]);
 
   // Lazy-load PDF Outline when navigation drawer opens
   useEffect(() => {
     if (!showNavDrawer || outlineLoaded) return;
     let active = true;
-    extractPdfOutline(doc.pdfBytes)
+    extractPdfOutline(effectivePdfBytes)
       .then((entries) => {
         if (active) {
           setOutlineEntries(entries);
@@ -719,14 +763,14 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     return () => {
       active = false;
     };
-  }, [showNavDrawer, outlineLoaded, doc.pdfBytes]);
+  }, [showNavDrawer, outlineLoaded, effectivePdfBytes]);
 
   // Lazy-extract all page texts only when user opens search
   useEffect(() => {
     if (!showSearch || pageTexts.length > 0) return;
     let active = true;
     setIndexingSearch(true);
-    extractDocumentPagesText(doc.pdfBytes)
+    extractDocumentPagesText(effectivePdfBytes)
       .then((texts) => {
         if (active) setPageTexts(texts);
       })
@@ -737,7 +781,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     return () => {
       active = false;
     };
-  }, [showSearch, pageTexts.length, doc.pdfBytes]);
+  }, [showSearch, pageTexts.length, effectivePdfBytes]);
 
   // Extract current page text on demand when Copy Text modal opens
   useEffect(() => {
@@ -748,7 +792,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
       setCurrentPageText(cached);
       return;
     }
-    extractSinglePageText(doc.pdfBytes, currentPage)
+    extractSinglePageText(effectivePdfBytes, currentPage)
       .then((txt) => {
         if (active) setCurrentPageText(txt);
       })
@@ -758,7 +802,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     return () => {
       active = false;
     };
-  }, [showTextModal, currentPage, doc.pdfBytes, pageTexts]);
+  }, [showTextModal, currentPage, effectivePdfBytes, pageTexts]);
 
   const jumpToPage = useCallback(
     (targetPage: number) => {
@@ -777,7 +821,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     if (!showCropModal) return;
     let active = true;
     setCropLoadingPreview(true);
-    renderPageToDataUrl(doc.pdfBytes, cropPageNum, 1.5, 'image/jpeg')
+    renderPageToDataUrl(effectivePdfBytes, cropPageNum, 1.5, 'image/jpeg')
       .then((url) => {
         if (active) setCropPreviewUrl(url);
       })
@@ -790,12 +834,124 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     return () => {
       active = false;
     };
-  }, [showCropModal, cropPageNum, doc.pdfBytes]);
+  }, [showCropModal, cropPageNum, effectivePdfBytes]);
 
-  // Keyboard arrow / PageUp / PageDown / Home / End navigation
+  const handlePrintPdf = useCallback(async () => {
+    if (printingPdf) return;
+    setPrintingPdf(true);
+    try {
+      const pageUrls: string[] = [];
+      const total = doc.pageCount;
+      const printScale = total > 25 ? 1.4 : 1.75;
+      for (let p = 1; p <= total; p++) {
+        const url = await renderPageToDataUrl(effectivePdfBytes, p, printScale, 'image/jpeg');
+        pageUrls.push(url);
+        if (p % 6 === 0) await new Promise((r) => setTimeout(r, 0));
+      }
+
+      const imgsHtml = pageUrls
+        .map(
+          (src, idx) =>
+            `<div class="sheet"><img src="${src}" alt="Page ${idx + 1}" /></div>`
+        )
+        .join('');
+      const safeTitle = doc.name.replace(/[<>&"]/g, '');
+      const printHtml = `<!DOCTYPE html><html><head><title>${safeTitle}</title><style>
+        @page { margin: 0; size: auto; }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { background: #fff; }
+        .sheet { page-break-after: always; break-after: page; display: flex; align-items: center; justify-content: center; width: 100%; min-height: 100vh; }
+        .sheet:last-child { page-break-after: auto; break-after: auto; }
+        img { max-width: 100%; max-height: 100vh; width: auto; height: auto; display: block; object-fit: contain; }
+      </style></head><body>${imgsHtml}</body></html>`;
+
+      const iframe = document.createElement('iframe');
+      iframe.style.position = 'fixed';
+      iframe.style.right = '0';
+      iframe.style.bottom = '0';
+      iframe.style.width = '1px';
+      iframe.style.height = '1px';
+      iframe.style.opacity = '0';
+      iframe.style.pointerEvents = 'none';
+      iframe.setAttribute('aria-hidden', 'true');
+      document.body.appendChild(iframe);
+
+      const cleanup = () => {
+        try {
+          iframe.remove();
+        } catch {
+          // Ignore cleanup errors
+        }
+      };
+
+      iframe.onload = () => {
+        const cw = iframe.contentWindow;
+        if (!cw) {
+          cleanup();
+          return;
+        }
+        cw.addEventListener('afterprint', cleanup, { once: true });
+        setTimeout(() => {
+          try {
+            cw.focus();
+            cw.print();
+          } catch {
+            cleanup();
+          }
+        }, 120);
+        setTimeout(cleanup, 60000);
+      };
+      iframe.srcdoc = printHtml;
+    } catch {
+      emitAppToast({
+        message:
+          language === 'bn'
+            ? 'প্রিন্ট প্রস্তুত করতে সমস্যা হয়েছে।'
+            : 'Could not prepare PDF for printing.',
+        variant: 'error',
+      });
+    } finally {
+      setPrintingPdf(false);
+    }
+  }, [printingPdf, doc.pageCount, effectivePdfBytes, doc.name, language]);
+
+  // Keyboard shortcuts (Ctrl+F search, Ctrl+P print, Ctrl +/-/0 zoom) + arrow/page navigation
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (showTextModal || showNavDrawer || showFormListModal || showCropModal) return;
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod) {
+        const k = e.key.toLowerCase();
+        if (k === 'f') {
+          e.preventDefault();
+          setIsFullscreen(false);
+          setShowSearch(true);
+          return;
+        }
+        if (k === 'p') {
+          e.preventDefault();
+          void handlePrintPdf();
+          return;
+        }
+        if (k === '=' || k === '+') {
+          e.preventDefault();
+          setScale((s) => Math.min(4.0, Number((s + 0.15).toFixed(2))));
+          return;
+        }
+        if (k === '-') {
+          e.preventDefault();
+          setScale((s) => Math.max(0.35, Number((s - 0.15).toFixed(2))));
+          return;
+        }
+        if (k === '0') {
+          e.preventDefault();
+          const cw = containerRef.current?.clientWidth || window.innerWidth;
+          const denom = viewMode === 'double' ? defaultPageDims.width * 2 + 24 : defaultPageDims.width;
+          setScale(Math.max(0.35, Math.min(3.0, Number(((cw - 32) / Math.max(1, denom)).toFixed(2)))));
+          return;
+        }
+      }
+
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -807,6 +963,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
         return;
       }
       const c = containerRef.current;
+      const pageStep = viewMode === 'double' ? 2 : 1;
 
       if (e.key === 'Escape' && isFullscreen) {
         e.preventDefault();
@@ -819,35 +976,35 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
         if (viewMode === 'continuous' && c && c.scrollHeight > c.clientHeight + 4) {
           c.scrollBy({ top: 140, behavior: 'auto' });
         } else {
-          jumpToPage(currentPage + 1);
+          jumpToPage(currentPage + pageStep);
         }
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         if (viewMode === 'continuous' && c && c.scrollHeight > c.clientHeight + 4) {
           c.scrollBy({ top: -140, behavior: 'auto' });
         } else {
-          jumpToPage(currentPage - 1);
+          jumpToPage(currentPage - pageStep);
         }
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         if (c && c.scrollWidth > c.clientWidth + 10 && c.scrollLeft + c.clientWidth < c.scrollWidth - 4) {
           c.scrollBy({ left: 100, behavior: 'auto' });
         } else {
-          jumpToPage(currentPage + 1);
+          jumpToPage(currentPage + pageStep);
         }
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
         if (c && c.scrollWidth > c.clientWidth + 10 && c.scrollLeft > 4) {
           c.scrollBy({ left: -100, behavior: 'auto' });
         } else {
-          jumpToPage(currentPage - 1);
+          jumpToPage(currentPage - pageStep);
         }
       } else if (e.key === 'PageDown') {
         e.preventDefault();
-        jumpToPage(currentPage + 1);
+        jumpToPage(currentPage + pageStep);
       } else if (e.key === 'PageUp') {
         e.preventDefault();
-        jumpToPage(currentPage - 1);
+        jumpToPage(currentPage - pageStep);
       } else if (e.key === 'Home') {
         e.preventDefault();
         jumpToPage(1);
@@ -859,7 +1016,19 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [showTextModal, showNavDrawer, showFormListModal, isFullscreen, viewMode, currentPage, doc.pageCount, jumpToPage]);
+  }, [
+    showTextModal,
+    showNavDrawer,
+    showFormListModal,
+    showCropModal,
+    isFullscreen,
+    viewMode,
+    currentPage,
+    doc.pageCount,
+    defaultPageDims.width,
+    jumpToPage,
+    handlePrintPdf,
+  ]);
 
   useEffect(() => {
     if (!searchQuery.trim()) {
@@ -886,19 +1055,50 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     await onUpdateDoc({ ...doc, bookmarks: next, updatedAt: Date.now() });
   };
 
+  const handleUnlockViewerPdf = async () => {
+    if (unlockingPdf || !unlockPwdInput) return;
+    setUnlockingPdf(true);
+    setUnlockPwdError(null);
+    try {
+      const unlocked = await unlockPasswordProtectedPdf(doc.pdfBytes, unlockPwdInput);
+      setUnlockedSession({ docId: doc.id, bytes: unlocked });
+      setNeedsPasswordUnlock(false);
+      setUnlockPwdInput('');
+    } catch (err) {
+      setUnlockPwdError(
+        err instanceof Error
+          ? err.message
+          : language === 'bn'
+          ? 'পাসওয়ার্ডটি সঠিক নয়।'
+          : 'Incorrect PDF password.'
+      );
+    } finally {
+      setUnlockingPdf(false);
+    }
+  };
+
   const handleRotateSave = async () => {
-    const nextRot = (extraRotation + 90) % 360;
-    setExtraRotation(nextRot);
-    const rotatedBytes = await rotateAllPages(doc.pdfBytes, 90);
-    await onUpdateDoc({
-      ...doc,
-      pdfBytes: rotatedBytes,
-      basePdfBytes: undefined,
-      editorState: undefined,
-      sizeBytes: rotatedBytes.byteLength,
-      updatedAt: Date.now(),
-    });
-    setExtraRotation(0);
+    try {
+      const rotatedBytes = await rotateAllPages(effectivePdfBytes, 90);
+      if (unlockedSession && unlockedSession.docId === doc.id) {
+        setUnlockedSession({ docId: doc.id, bytes: cloneBuffer(rotatedBytes) });
+      }
+      await onUpdateDoc({
+        ...doc,
+        pdfBytes: rotatedBytes,
+        basePdfBytes: undefined,
+        editorState: undefined,
+        sizeBytes: rotatedBytes.byteLength,
+        updatedAt: Date.now(),
+      });
+      setExtraRotation(0);
+    } catch (err) {
+      setExtraRotation(0);
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to rotate PDF.',
+        variant: 'error',
+      });
+    }
   };
 
   const openCropModal = () => {
@@ -1023,7 +1223,10 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
         bottomPct: Math.max(0, 1 - cropBox.bottom),
       };
       const targetPages = cropScope === 'current' ? [cropPageNum] : undefined;
-      const croppedBytes = await cropPdfPages(doc.pdfBytes, insets, targetPages);
+      const croppedBytes = await cropPdfPages(effectivePdfBytes, insets, targetPages);
+      if (unlockedSession && unlockedSession.docId === doc.id) {
+        setUnlockedSession({ docId: doc.id, bytes: cloneBuffer(croppedBytes) });
+      }
       const thumb = await renderPageThumbnail(croppedBytes, 1, 200).catch(
         () => doc.thumbnailDataUrl
       );
@@ -1073,7 +1276,8 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
 
   const handleFitWidth = () => {
     const cw = containerRef.current?.clientWidth || window.innerWidth;
-    setScale(Math.max(0.35, Math.min(3.0, Number(((cw - 32) / defaultPageDims.width).toFixed(2)))));
+    const denom = viewMode === 'double' ? defaultPageDims.width * 2 + 24 : defaultPageDims.width;
+    setScale(Math.max(0.35, Math.min(3.0, Number(((cw - 32) / Math.max(1, denom)).toFixed(2)))));
   };
 
   const handleFitPage = () => {
@@ -1122,7 +1326,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
         nextBase = await applyPdfFormFieldValues(doc.basePdfBytes, formValues, flatten);
         filledBytes = await applyPdfEditsToBytes(nextBase, doc.editorState);
       } else {
-        filledBytes = await applyPdfFormFieldValues(doc.pdfBytes, formValues, flatten);
+        filledBytes = await applyPdfFormFieldValues(effectivePdfBytes, formValues, flatten);
       }
       const thumb = await renderPageThumbnail(filledBytes, 1, 200).catch(() => doc.thumbnailDataUrl);
       const now = Date.now();
@@ -1384,6 +1588,19 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
                     type="button"
                     onClick={() => {
                       setShowMoreMenu(false);
+                      void handlePrintPdf();
+                    }}
+                    disabled={printingPdf}
+                    className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1A243B] flex items-center gap-2.5 disabled:opacity-50"
+                  >
+                    <Printer className="w-4 h-4 text-slate-500 shrink-0" />
+                    <span>{language === 'bn' ? 'প্রিন্ট পিডিএফ' : 'Print PDF'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMoreMenu(false);
                       setShowTextModal(true);
                     }}
                     className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1A243B] flex items-center gap-2.5"
@@ -1526,6 +1743,18 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
             >
               {t.viewer.single}
             </button>
+            <button
+              onClick={() => setViewMode('double')}
+              title={language === 'bn' ? '২-পৃষ্ঠা বইয়ের মতো ভিউ' : '2-Page Book Spread'}
+              className={`px-2.5 py-1 rounded-md text-xs font-semibold whitespace-nowrap flex items-center gap-1 ${
+                viewMode === 'double'
+                  ? 'bg-white dark:bg-slate-900 text-[#142B4A] dark:text-white shadow-sm'
+                  : 'text-slate-500'
+              }`}
+            >
+              <Columns2 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">{language === 'bn' ? '২-পেজ' : 'Spread'}</span>
+            </button>
           </div>
 
           <button
@@ -1632,6 +1861,14 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
           >
             <Copy className="w-3.5 h-3.5" />
             {t.viewer.copyText}
+          </button>
+          <button
+            onClick={() => void handlePrintPdf()}
+            disabled={printingPdf}
+            className="px-2.5 min-h-[36px] rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1 whitespace-nowrap shrink-0 disabled:opacity-50"
+          >
+            {printingPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Printer className="w-3.5 h-3.5" />}
+            {language === 'bn' ? 'প্রিন্ট' : 'Print'}
           </button>
           <button
             onClick={() => void saveBufferToDeviceStorage(doc.pdfBytes, doc.name, 'application/pdf')}
@@ -1741,7 +1978,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
             className="min-w-full min-h-full w-fit px-3 sm:px-6 py-4 flex flex-col items-center"
           >
             <LazyPageCanvas
-              pdfBytes={doc.pdfBytes}
+              pdfBytes={effectivePdfBytes}
               pageNumber={currentPage}
               scale={scale}
               renderScale={renderScale}
@@ -1757,7 +1994,38 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
               defaultDims={defaultPageDims}
               shouldRender
               registerPageRef={registerPageRef}
+              onPasswordRequired={() => setNeedsPasswordUnlock(true)}
             />
+          </div>
+        ) : viewMode === 'double' ? (
+          <div
+            ref={scrollContentRef}
+            className="min-w-full min-h-full w-fit px-3 sm:px-6 py-4 flex flex-col md:flex-row items-start justify-center gap-4"
+          >
+            {[currentPage, currentPage + 1]
+              .filter((p) => p >= 1 && p <= doc.pageCount)
+              .map((pNum) => (
+                <LazyPageCanvas
+                  key={pNum}
+                  pdfBytes={effectivePdfBytes}
+                  pageNumber={pNum}
+                  scale={scale}
+                  renderScale={renderScale}
+                  rotation={extraRotation}
+                  readingMode={readingMode}
+                  textSelectEnabled={textSelectEnabled}
+                  searchQuery={searchQuery}
+                  formFillMode={formFillMode}
+                  pageFormFields={formFields.filter((f) => f.pageNumber === pNum)}
+                  formValues={formValues}
+                  onFormValueChange={handleFormValueChange}
+                  isBookmarked={bookmarks.includes(pNum)}
+                  defaultDims={defaultPageDims}
+                  shouldRender
+                  registerPageRef={registerPageRef}
+                  onPasswordRequired={() => setNeedsPasswordUnlock(true)}
+                />
+              ))}
           </div>
         ) : (
           <div
@@ -1767,7 +2035,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
             {Array.from({ length: doc.pageCount }, (_, i) => i + 1).map((pNum) => (
               <LazyPageCanvas
                 key={pNum}
-                pdfBytes={doc.pdfBytes}
+                pdfBytes={effectivePdfBytes}
                 pageNumber={pNum}
                 scale={scale}
                 renderScale={renderScale}
@@ -1783,6 +2051,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
                 defaultDims={defaultPageDims}
                 shouldRender={pNum <= 2 || visiblePages.has(pNum) || Math.abs(pNum - currentPage) <= 1}
                 registerPageRef={registerPageRef}
+                onPasswordRequired={() => setNeedsPasswordUnlock(true)}
               />
             ))}
           </div>
@@ -1888,7 +2157,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
                   {Array.from({ length: doc.pageCount }, (_, i) => i + 1).map((pNum) => (
                     <ThumbGridTile
                       key={pNum}
-                      pdfBytes={doc.pdfBytes}
+                      pdfBytes={effectivePdfBytes}
                       pageNumber={pNum}
                       isActive={currentPage === pNum}
                       isBookmarked={bookmarks.includes(pNum)}
@@ -2378,6 +2647,88 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
                   <Check className="w-4 h-4" />
                 )}
                 <span>{language === 'bn' ? 'ক্রপ সেভ করুন' : 'Apply Crop'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Password-Protected PDF Unlock Prompt */}
+      {needsPasswordUnlock && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4">
+          <div className="w-full max-w-sm rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 shadow-2xl space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-11 h-11 rounded-2xl bg-[#2563EB]/15 text-[#2563EB] flex items-center justify-center shrink-0">
+                <Lock className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="font-display text-base font-bold text-[#142B4A] dark:text-white truncate">
+                  {language === 'bn' ? 'পাসওয়ার্ড সুরক্ষিত পিডিএফ' : 'Password Protected PDF'}
+                </h3>
+                <p className="text-xs text-slate-500 truncate">{doc.name}</p>
+              </div>
+            </div>
+
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              {language === 'bn'
+                ? 'এই পিডিএফ ফাইলটি দেখার জন্য পাসওয়ার্ড দিন।'
+                : 'Enter the PDF open password to view this document.'}
+            </p>
+
+            <div className="relative">
+              <input
+                type={showUnlockPwd ? 'text' : 'password'}
+                value={unlockPwdInput}
+                autoFocus
+                onChange={(e) => {
+                  setUnlockPwdInput(e.target.value);
+                  if (unlockPwdError) setUnlockPwdError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !unlockingPdf) {
+                    void handleUnlockViewerPdf();
+                  }
+                }}
+                placeholder={language === 'bn' ? 'পিডিএফ পাসওয়ার্ড লিখুন...' : 'Enter PDF password...'}
+                className="w-full min-h-[44px] pl-3.5 pr-11 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
+              />
+              <button
+                type="button"
+                onClick={() => setShowUnlockPwd((v) => !v)}
+                aria-label={showUnlockPwd ? 'Hide password' : 'Show password'}
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-500"
+              >
+                {showUnlockPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+
+            {unlockPwdError && (
+              <p className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                {unlockPwdError}
+              </p>
+            )}
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={unlockingPdf}
+                onClick={handleClose}
+                className="min-h-[44px] rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold"
+              >
+                {t.files.cancel}
+              </button>
+              <button
+                type="button"
+                disabled={unlockingPdf || !unlockPwdInput}
+                onClick={() => void handleUnlockViewerPdf()}
+                className="min-h-[44px] rounded-xl bg-[#2563EB] hover:bg-blue-600 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+              >
+                {unlockingPdf ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Check className="w-4 h-4" />
+                )}
+                <span>{language === 'bn' ? 'আনলক ও দেখুন' : 'Unlock & View'}</span>
               </button>
             </div>
           </div>

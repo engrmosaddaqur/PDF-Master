@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   Camera,
   Combine,
+  Crop,
   Edit3,
   FileSpreadsheet,
   FileText,
@@ -90,6 +91,15 @@ export const ToolsTab: React.FC<ToolsTabProps> = ({
       icon: <LayoutGrid className="w-5 h-5 text-[#3B82F6]" />,
       iconBg: 'bg-[#2563EB]/15',
       onClick: () => onPickDocForWorkspace('organizer'),
+    },
+    {
+      id: 'cropPdf',
+      name: language === 'bn' ? 'পেজ ক্রপ করুন' : 'Crop PDF Pages',
+      desc: language === 'bn' ? 'অবাঞ্ছিত মার্জিন কেটে পেজ ছোট করুন' : 'Trim unwanted margins from pages',
+      group: 'organize',
+      icon: <Crop className="w-5 h-5 text-[#06B6D4]" />,
+      iconBg: 'bg-[#06B6D4]/15',
+      onClick: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'cropPdf' }),
     },
     {
       id: 'pageSetup',
@@ -244,7 +254,10 @@ export const ToolsTab: React.FC<ToolsTabProps> = ({
     {
       id: 'protectVault',
       name: language === 'bn' ? 'পাসওয়ার্ড সুরক্ষা' : 'Protect with password',
-      desc: language === 'bn' ? 'AES-256 দিয়ে পিডিএফ লক করুন' : 'Lock a PDF with a password',
+      desc:
+        language === 'bn'
+          ? 'স্ট্যান্ডার্ড PDF পাসওয়ার্ড বা AES-256 ভল্ট লক'
+          : 'Encrypt PDF with standard password or AES-256 Vault',
       group: 'security',
       icon: <Lock className="w-5 h-5 text-rose-500" />,
       iconBg: 'bg-rose-500/15',

@@ -160,6 +160,12 @@ function getLayerSummary(
         subtitle: `${Math.round(Math.abs(an.width))}×${Math.round(Math.abs(an.height))}`,
         colorDot: an.fillColor || an.color || '#FFFFFF',
       };
+    case 'redact':
+      return {
+        title: an.layerName || (language === 'bn' ? 'স্থায়ী গোপন (Redact)' : 'Permanent Redact'),
+        subtitle: `${Math.round(Math.abs(an.width))}×${Math.round(Math.abs(an.height))}`,
+        colorDot: '#0F172A',
+      };
     default:
       return {
         title: language === 'bn' ? 'অ্যানোটেশন' : 'Annotation',
@@ -214,13 +220,24 @@ function renderLayerIcon(entry: UnifiedOverlayItem) {
   else if (an.kind === 'circle') Icon = Circle;
   else if (an.kind === 'arrow') Icon = ArrowUpRight;
   else if (an.kind === 'whiteout') Icon = Eraser;
+  else if (an.kind === 'redact') Icon = EyeOff;
 
   return (
     <div
       className="w-8 h-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 flex items-center justify-center shrink-0"
       style={{
-        backgroundColor: an.kind === 'sticky' ? an.fillColor || '#FEF3C7' : undefined,
-        color: an.kind === 'whiteout' ? '#64748B' : an.color,
+        backgroundColor:
+          an.kind === 'sticky'
+            ? an.fillColor || '#FEF3C7'
+            : an.kind === 'redact'
+              ? '#0F172A'
+              : undefined,
+        color:
+          an.kind === 'whiteout'
+            ? '#64748B'
+            : an.kind === 'redact'
+              ? '#F87171'
+              : an.color,
       }}
     >
       <Icon className="w-4 h-4" />

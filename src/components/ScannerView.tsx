@@ -27,7 +27,9 @@ import {
   ScanText,
   SlidersHorizontal,
   Sparkles,
+  Spline,
   Trash2,
+  X,
   Zap,
   ZoomIn,
   ZoomOut,
@@ -61,6 +63,11 @@ import {
   renderPageThumbnail,
 } from '../services/pdfEngine';
 import { runOnDeviceOcrBatch, type OcrLanguage } from '../services/ocrService';
+import {
+  dewarpBookCanvasAsync,
+  enhanceCanvasAsync,
+  warpCanvasAsync,
+} from '../services/scanWorkerClient';
 import { emitAppToast, saveBufferToDeviceStorage } from '../services/deviceFileActions';
 import { usePdfPinchZoom } from '../hooks/usePdfPinchZoom';
 
@@ -231,6 +238,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   );
 
   const [saving, setSaving] = useState(false);
+  const [processingBusy, setProcessingBusy] = useState<string | null>(null);
+  const [dragPageIdx, setDragPageIdx] = useState<number | null>(null);
+  const [dragOverPageIdx, setDragOverPageIdx] = useState<number | null>(null);
   const [ocrProgress, setOcrProgress] = useState<{
     page: number;
     total: number;
@@ -802,48 +812,82 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       jpegQuality: tier === 'ultra' ? 0.96 : 0.94,
     });
 
+  const renderPageFullResUrlAsync = (
+    p: ScannedPageItem,
+    tier: ScanResolutionTier
+  ): Promise<string> =>
+    enhanceCanvasAsync(p.warpedCanvas, {
+      filter: p.filter,
+      brightness: p.brightness,
+      contrast: p.contrast,
+      shadowClean: p.shadowClean,
+      sharpen: p.sharpenLevel !== 'off',
+      sharpenLevel: p.sharpenLevel,
+      rotation: p.rotation,
+      skewDeg: p.skewDeg,
+      jpegQuality: tier === 'ultra' ? 0.96 : 0.94,
+    });
+
   const ensureFullResPages = async (): Promise<ScannedPageItem[]> => {
     if (fullResTimerRef.current) {
       clearTimeout(fullResTimerRef.current);
       fullResTimerRef.current = null;
     }
     const current = pagesRef.current;
-    const anyDirty = current.some((p) => p.needsFullResSync || p.needsFullResWarp);
-    if (!anyDirty) return current;
+    const dirtyCount = current.filter((p) => p.needsFullResSync || p.needsFullResWarp).length;
+    if (dirtyCount === 0) return current;
     const targetMaxDim = getResolutionMaxDim(resolutionTier);
-    const updatedList: ScannedPageItem[] = [];
-    for (let i = 0; i < current.length; i++) {
-      let p = current[i];
-      if (!p.needsFullResSync && !p.needsFullResWarp) {
-        updatedList.push(p);
-        continue;
-      }
-      if (i > 0) await new Promise((r) => setTimeout(r, 0));
-      if (p.needsFullResWarp) {
-        const nativeMax = Math.max(p.rawCanvas.width, p.rawCanvas.height);
-        const warped = perspectiveWarpCanvas(p.rawCanvas, p.corners, {
-          maxDim: targetMaxDim,
-          allowUpscale: resolutionTier === 'ultra' && nativeMax < 1400,
-          bicubic: true,
-        });
-        p = {
+    setProcessingBusy(
+      language === 'bn'
+        ? `হাই-রেজোলিউশন প্রসেসিং হচ্ছে (${dirtyCount} পৃষ্ঠা)...`
+        : `Refining ${dirtyCount} page${dirtyCount > 1 ? 's' : ''} in background...`
+    );
+    try {
+      const updatedList: ScannedPageItem[] = [];
+      let done = 0;
+      for (let i = 0; i < current.length; i++) {
+        let p = current[i];
+        if (!p.needsFullResSync && !p.needsFullResWarp) {
+          updatedList.push(p);
+          continue;
+        }
+        done += 1;
+        if (dirtyCount > 1) {
+          setProcessingBusy(
+            language === 'bn'
+              ? `উন্নত স্ক্যান প্রস্তুত হচ্ছে (${done}/${dirtyCount})...`
+              : `Enhancing HD page ${done}/${dirtyCount}...`
+          );
+        }
+        if (p.needsFullResWarp) {
+          const nativeMax = Math.max(p.rawCanvas.width, p.rawCanvas.height);
+          const warped = await warpCanvasAsync(p.rawCanvas, p.corners, {
+            maxDim: targetMaxDim,
+            allowUpscale: resolutionTier === 'ultra' && nativeMax < 1400,
+            bicubic: true,
+          });
+          p = {
+            ...p,
+            warpedCanvas: warped,
+            previewCanvas: createScanPreviewCanvas(warped, 1280),
+            warpedOriginalUrl: '',
+            needsFullResWarp: false,
+          };
+        }
+        const processedUrl = await renderPageFullResUrlAsync(p, resolutionTier);
+        updatedList.push({
           ...p,
-          warpedCanvas: warped,
-          previewCanvas: createScanPreviewCanvas(warped, 1280),
-          warpedOriginalUrl: '',
+          processedUrl,
+          needsFullResSync: false,
           needsFullResWarp: false,
-        };
+        });
       }
-      updatedList.push({
-        ...p,
-        processedUrl: renderPageFullResUrl(p, resolutionTier),
-        needsFullResSync: false,
-        needsFullResWarp: false,
-      });
+      pagesRef.current = updatedList;
+      setPages(updatedList);
+      return updatedList;
+    } finally {
+      setProcessingBusy(null);
     }
-    pagesRef.current = updatedList;
-    setPages(updatedList);
-    return updatedList;
   };
 
   // Automatically upgrade any fast-captured preview pages to full 300 DPI bicubic studio output upon entering Review
@@ -879,14 +923,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     if (mustWarpFull) {
       const nativeMax = Math.max(updated.rawCanvas.width, updated.rawCanvas.height);
       const warped = perspectiveWarpCanvas(updated.rawCanvas, updated.corners, {
-        maxDim: getResolutionMaxDim(tier),
-        allowUpscale: tier === 'ultra' && nativeMax < 1400,
+        maxDim: fastInteractive ? 960 : getResolutionMaxDim(tier),
+        allowUpscale: !fastInteractive && tier === 'ultra' && nativeMax < 1400,
         bicubic: !fastInteractive,
       });
       updated.warpedCanvas = warped;
       updated.previewCanvas = createScanPreviewCanvas(warped, 1280);
       updated.warpedOriginalUrl = '';
-      updated.needsFullResWarp = fastInteractive ? updated.needsFullResWarp : false;
+      updated.needsFullResWarp = fastInteractive ? true : false;
     } else if (patch.rotation !== undefined && compareOriginal) {
       updated.warpedOriginalUrl = renderRotatedPreviewUrl(updated.previewCanvas, updated.rotation);
     }
@@ -913,36 +957,38 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         setPages((prev) => prev.map((p) => (p.id === pageId ? updated : p)));
       });
 
-      // Stage 2: Commit crisp full-res render asynchronously once user pauses dragging
+      // Stage 2: Commit crisp full-res render asynchronously via Web Worker once user pauses dragging
       if (fullResTimerRef.current) clearTimeout(fullResTimerRef.current);
       fullResTimerRef.current = setTimeout(() => {
         fullResTimerRef.current = null;
-        const latest = pagesRef.current.find((p) => p.id === pageId);
-        if (!latest || (!latest.needsFullResSync && !latest.needsFullResWarp)) return;
-        let ready = latest;
-        if (ready.needsFullResWarp) {
-          const nativeMax = Math.max(ready.rawCanvas.width, ready.rawCanvas.height);
-          const warped = perspectiveWarpCanvas(ready.rawCanvas, ready.corners, {
-            maxDim: getResolutionMaxDim(tier),
-            allowUpscale: tier === 'ultra' && nativeMax < 1400,
-            bicubic: true,
-          });
-          ready = {
-            ...ready,
-            warpedCanvas: warped,
-            previewCanvas: createScanPreviewCanvas(warped, 1280),
-            warpedOriginalUrl: '',
-            needsFullResWarp: false,
-          };
-        }
-        const fullUrl = renderPageFullResUrl(ready, tier);
-        setPages((prev) =>
-          prev.map((p) =>
-            p.id === pageId
-              ? { ...ready, processedUrl: fullUrl, needsFullResSync: false, needsFullResWarp: false }
-              : p
-          )
-        );
+        void (async () => {
+          const latest = pagesRef.current.find((p) => p.id === pageId);
+          if (!latest || (!latest.needsFullResSync && !latest.needsFullResWarp)) return;
+          let ready = latest;
+          if (ready.needsFullResWarp) {
+            const nativeMax = Math.max(ready.rawCanvas.width, ready.rawCanvas.height);
+            const warped = await warpCanvasAsync(ready.rawCanvas, ready.corners, {
+              maxDim: getResolutionMaxDim(tier),
+              allowUpscale: tier === 'ultra' && nativeMax < 1400,
+              bicubic: true,
+            });
+            ready = {
+              ...ready,
+              warpedCanvas: warped,
+              previewCanvas: createScanPreviewCanvas(warped, 1280),
+              warpedOriginalUrl: '',
+              needsFullResWarp: false,
+            };
+          }
+          const fullUrl = await renderPageFullResUrlAsync(ready, tier);
+          setPages((prev) =>
+            prev.map((p) =>
+              p.id === pageId
+                ? { ...ready, processedUrl: fullUrl, needsFullResSync: false, needsFullResWarp: false }
+                : p
+            )
+          );
+        })();
       }, 180);
       return;
     }
@@ -962,54 +1008,107 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     const snapshot = pagesRef.current;
     if (snapshot.length === 0) return;
     const maxDim = getResolutionMaxDim(nextTier);
-    const rebuilt: ScannedPageItem[] = [];
-    for (let i = 0; i < snapshot.length; i++) {
-      if (i > 0) await new Promise((r) => setTimeout(r, 0));
-      const p = snapshot[i];
-      const nativeMax = Math.max(p.rawCanvas.width, p.rawCanvas.height);
-      const warped = perspectiveWarpCanvas(p.rawCanvas, p.corners, {
-        maxDim,
-        allowUpscale: nextTier === 'ultra' && nativeMax < 1400,
-        bicubic: true,
-      });
-      const nextItem: ScannedPageItem = {
-        ...p,
-        warpedCanvas: warped,
-        previewCanvas: createScanPreviewCanvas(warped, 1280),
-        warpedOriginalUrl: '',
-        needsFullResSync: false,
-        needsFullResWarp: false,
-      };
-      nextItem.processedUrl = renderPageFullResUrl(nextItem, nextTier);
-      rebuilt.push(nextItem);
+    setProcessingBusy(
+      language === 'bn'
+        ? `রেজোলিউশন আপডেট হচ্ছে (${snapshot.length} পৃষ্ঠা)...`
+        : `Updating ${snapshot.length} page${snapshot.length > 1 ? 's' : ''} to ${nextTier.toUpperCase()}...`
+    );
+    try {
+      const rebuilt: ScannedPageItem[] = [];
+      for (let i = 0; i < snapshot.length; i++) {
+        const p = snapshot[i];
+        const nativeMax = Math.max(p.rawCanvas.width, p.rawCanvas.height);
+        const warped = await warpCanvasAsync(p.rawCanvas, p.corners, {
+          maxDim,
+          allowUpscale: nextTier === 'ultra' && nativeMax < 1400,
+          bicubic: true,
+        });
+        const nextItem: ScannedPageItem = {
+          ...p,
+          warpedCanvas: warped,
+          previewCanvas: createScanPreviewCanvas(warped, 1280),
+          warpedOriginalUrl: '',
+          needsFullResSync: false,
+          needsFullResWarp: false,
+        };
+        nextItem.processedUrl = await renderPageFullResUrlAsync(nextItem, nextTier);
+        rebuilt.push(nextItem);
+      }
+      setPages(rebuilt);
+    } finally {
+      setProcessingBusy(null);
     }
-    setPages(rebuilt);
   };
 
   const applyEnhancementsToAll = async () => {
     if (!activePage || pagesRef.current.length <= 1) return;
     const { filter, brightness, contrast, shadowClean, sharpen, sharpenLevel } = activePage;
     const snapshot = pagesRef.current;
-    const rebuilt: ScannedPageItem[] = [];
-    for (let i = 0; i < snapshot.length; i++) {
-      if (i > 0) await new Promise((r) => setTimeout(r, 0));
-      const p = snapshot[i];
-      const nextItem: ScannedPageItem = {
-        ...p,
-        filter,
-        brightness,
-        contrast,
-        shadowClean,
-        sharpen,
-        sharpenLevel,
-        needsFullResSync: false,
-      };
-      nextItem.processedUrl = renderPageFullResUrl(nextItem, resolutionTier);
-      rebuilt.push(nextItem);
+    setProcessingBusy(
+      language === 'bn'
+        ? `সব পৃষ্ঠায় ফিল্টার প্রয়োগ হচ্ছে (0/${snapshot.length})...`
+        : `Applying filter across ${snapshot.length} pages...`
+    );
+    try {
+      const rebuilt: ScannedPageItem[] = [];
+      for (let i = 0; i < snapshot.length; i++) {
+        setProcessingBusy(
+          language === 'bn'
+            ? `সব পৃষ্ঠায় ফিল্টার প্রয়োগ হচ্ছে (${i + 1}/${snapshot.length})...`
+            : `Applying filter (${i + 1}/${snapshot.length})...`
+        );
+        const p = snapshot[i];
+        const nextItem: ScannedPageItem = {
+          ...p,
+          filter,
+          brightness,
+          contrast,
+          shadowClean,
+          sharpen,
+          sharpenLevel,
+          needsFullResSync: false,
+        };
+        nextItem.processedUrl = await renderPageFullResUrlAsync(nextItem, resolutionTier);
+        rebuilt.push(nextItem);
+      }
+      setPages(rebuilt);
+      setApplyBatchNotice(t.scanner.applyToAllDone);
+      setTimeout(() => setApplyBatchNotice(null), 2400);
+    } finally {
+      setProcessingBusy(null);
     }
-    setPages(rebuilt);
-    setApplyBatchNotice(t.scanner.applyToAllDone);
-    setTimeout(() => setApplyBatchNotice(null), 2400);
+  };
+
+  const handleDewarpActiveBook = async () => {
+    if (!activePage || processingBusy) return;
+    const targetIdx = activeIdx;
+    const pageSnapshot = activePage;
+    setProcessingBusy(
+      language === 'bn' ? 'বইয়ের বাঁকা পৃষ্ঠা সোজা করা হচ্ছে...' : 'Flattening book page curve...'
+    );
+    try {
+      const dewarped = await dewarpBookCanvasAsync(pageSnapshot.warpedCanvas);
+      const nextPreview = createScanPreviewCanvas(dewarped, 1280);
+      const nextItem: ScannedPageItem = {
+        ...pageSnapshot,
+        warpedCanvas: dewarped,
+        previewCanvas: nextPreview,
+        warpedOriginalUrl: '',
+        needsFullResSync: false,
+        needsFullResWarp: false,
+      };
+      nextItem.processedUrl = await renderPageFullResUrlAsync(nextItem, resolutionTier);
+      setPages((prev) => prev.map((p, i) => (i === targetIdx ? nextItem : p)));
+      emitAppToast({
+        message:
+          language === 'bn'
+            ? 'বইয়ের বাঁকা অংশ ও মাঝের ছায়া সোজা করা হয়েছে।'
+            : 'Book curve straightened & spine shadow cleaned.',
+        variant: 'success',
+      });
+    } finally {
+      setProcessingBusy(null);
+    }
   };
 
   const handleSplitActiveSpread = () => {
@@ -1171,7 +1270,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
   const applyCropAndProceed = () => {
     if (!activePage) return;
-    reprocessActivePage({ corners: activePage.corners });
+    reprocessActivePage({ corners: activePage.corners }, undefined, true);
     setStep('review');
   };
 
@@ -2007,7 +2106,6 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                     <input
                       type="file"
                       accept="image/*"
-                      capture="environment"
                       multiple
                       onChange={handleFileUpload}
                       className="hidden"
@@ -2261,31 +2359,96 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
         {step === 'review' && activePage && (
           <div className="w-full max-w-6xl space-y-4">
-            {/* Multi-page horizontal strip */}
+            {/* Multi-page draggable horizontal strip */}
             {pages.length > 1 && (
               <div className="flex items-center gap-2 overflow-x-auto no-scrollbar w-full pb-1">
                 {pages.map((p, idx) => (
-                  <button
+                  <div
                     key={p.id}
-                    onClick={() => {
-                      setCompareOriginal(false);
-                      setActiveIdx(idx);
+                    draggable
+                    onDragStart={(e) => {
+                      setDragPageIdx(idx);
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', String(idx));
                     }}
-                    className={`relative shrink-0 w-16 h-20 rounded-xl overflow-hidden border-2 transition-colors ${
-                      idx === activeIdx
-                        ? 'border-[#06B6D4]'
-                        : 'border-slate-700 opacity-75 hover:opacity-100'
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      if (dragOverPageIdx !== idx) setDragOverPageIdx(idx);
+                    }}
+                    onDragLeave={() => {
+                      if (dragOverPageIdx === idx) setDragOverPageIdx(null);
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      const from =
+                        dragPageIdx !== null
+                          ? dragPageIdx
+                          : Number(e.dataTransfer.getData('text/plain'));
+                      setDragPageIdx(null);
+                      setDragOverPageIdx(null);
+                      if (!Number.isFinite(from) || from === idx || from < 0 || from >= pages.length) {
+                        return;
+                      }
+                      const activeId = activePage?.id;
+                      const reordered = [...pages];
+                      const [moved] = reordered.splice(from, 1);
+                      reordered.splice(idx, 0, moved);
+                      setPages(reordered);
+                      if (activeId) {
+                        const nextActive = reordered.findIndex((item) => item.id === activeId);
+                        if (nextActive >= 0) setActiveIdx(nextActive);
+                      }
+                    }}
+                    onDragEnd={() => {
+                      setDragPageIdx(null);
+                      setDragOverPageIdx(null);
+                    }}
+                    className={`relative group shrink-0 w-16 h-20 rounded-xl overflow-hidden border-2 transition-all cursor-grab active:cursor-grabbing ${
+                      dragOverPageIdx === idx && dragPageIdx !== idx
+                        ? 'border-amber-400 scale-105'
+                        : idx === activeIdx
+                          ? 'border-[#06B6D4]'
+                          : 'border-slate-700 opacity-80 hover:opacity-100'
                     }`}
+                    title={
+                      language === 'bn'
+                        ? 'ক্রম পরিবর্তনের জন্য টেনে আনুন'
+                        : 'Drag to reorder page'
+                    }
                   >
-                    <img
-                      src={p.processedUrl}
-                      alt={`Page ${idx + 1}`}
-                      className="w-full h-full object-cover"
-                    />
-                    <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-mono tabular-nums">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCompareOriginal(false);
+                        setActiveIdx(idx);
+                      }}
+                      className="w-full h-full block"
+                    >
+                      <img
+                        src={p.processedUrl}
+                        alt={`Page ${idx + 1}`}
+                        className="w-full h-full object-cover pointer-events-none"
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Delete page ${idx + 1}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const next = pages.filter((_, i) => i !== idx);
+                        setPages(next);
+                        if (next.length === 0) setStep('capture');
+                        else if (activeIdx >= next.length) setActiveIdx(next.length - 1);
+                        else if (idx < activeIdx) setActiveIdx(activeIdx - 1);
+                      }}
+                      className="absolute top-1 right-1 w-4 h-4 rounded-full bg-slate-950/80 hover:bg-rose-600 text-white flex items-center justify-center opacity-85 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
+                    >
+                      <X className="w-2.5 h-2.5" />
+                    </button>
+                    <span className="pointer-events-none absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-mono tabular-nums">
                       {idx + 1}
                     </span>
-                  </button>
+                  </div>
                 ))}
               </div>
             )}
@@ -2297,6 +2460,12 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                   ref={reviewRootRef}
                   className="relative bg-slate-950 rounded-2xl p-3 border border-slate-800 flex flex-col items-center justify-center"
                 >
+                  {processingBusy && (
+                    <div className="pointer-events-none absolute top-4 right-4 z-30 px-3 py-1.5 rounded-xl bg-slate-900/95 border border-cyan-500/40 text-cyan-200 text-xs font-medium flex items-center gap-2 shadow-lg">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#06B6D4]" />
+                      <span>{processingBusy}</span>
+                    </div>
+                  )}
                   {reviewZoomHud.active && (
                     <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-30 px-3 py-1 rounded-xl bg-slate-900/90 border border-slate-700 text-white text-xs font-mono tabular-nums font-bold shadow-lg">
                       {reviewZoomHud.pct}%
@@ -2441,6 +2610,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                     className="min-h-[42px] px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold flex items-center gap-1.5 shrink-0 whitespace-nowrap"
                   >
                     <Crop className="w-3.5 h-3.5" /> {t.scanner.adjustCrop}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDewarpActiveBook()}
+                    disabled={Boolean(processingBusy)}
+                    className="min-h-[42px] px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold flex items-center gap-1.5 shrink-0 whitespace-nowrap disabled:opacity-50"
+                  >
+                    <Spline className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>{language === 'bn' ? 'বই সোজা' : 'Dewarp Curve'}</span>
                   </button>
                   <button
                     type="button"

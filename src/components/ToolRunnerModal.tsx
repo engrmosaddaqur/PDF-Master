@@ -5,13 +5,16 @@ import {
   ArrowUp,
   Check,
   Clock,
+  Crop,
   Download,
   Edit3,
   Eye,
   EyeOff,
   FolderOpen,
+  Loader2,
   Lock,
   Plus,
+  RotateCcw,
   Search,
   Share2,
   ShieldCheck,
@@ -27,6 +30,8 @@ import {
   addWatermarkToPdf,
   cloneBuffer,
   compressPdfWithReport,
+  cropPdfPages,
+  encryptPdfWithPassword,
   encryptVaultBytes,
   extractDocumentPagesText,
   getPdfDocumentInfo,
@@ -73,11 +78,12 @@ const TOOL_TITLES: Record<string, { en: string; bn: string }> = {
   split: { en: 'Split PDF', bn: 'পিডিএফ স্প্লিট' },
   compress: { en: 'Compress PDF', bn: 'পিডিএফ কমপ্রেস' },
   rotate: { en: 'Rotate PDF', bn: 'পিডিএফ ঘোরান' },
+  cropPdf: { en: 'Crop PDF Pages', bn: 'পেজ ক্রপ করুন' },
   pageSetup: { en: 'Page Size & Orientation', bn: 'পেজ সাইজ ও দিক' },
   watermark: { en: 'Add Watermark', bn: 'ওয়াটারমার্ক যোগ' },
   pageNumbers: { en: 'Add Page Numbers', bn: 'পেজ নম্বর যোগ' },
   headerFooter: { en: 'Add Header & Footer', bn: 'হেডার ও ফুটার যোগ' },
-  protectVault: { en: 'Protect PDF (AES-256 Vault)', bn: 'ভল্ট পাসওয়ার্ড সুরক্ষা (AES-256)' },
+  protectVault: { en: 'Protect PDF with Password', bn: 'পাসওয়ার্ড সুরক্ষা' },
   unlockPdf: { en: 'Remove PDF Password', bn: 'পাসওয়ার্ড সরান' },
   extractImages: { en: 'PDF to Images', bn: 'পিডিএফ থেকে ছবি' },
   extractText: { en: 'Extract PDF Text (.TXT)', bn: 'টেক্সট এক্সট্র্যাক্ট (.TXT)' },
@@ -213,13 +219,22 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
   // Tool parameters
   const [splitRange, setSplitRange] = useState('1');
   const [splitMode, setSplitMode] = useState<'custom' | 'odd' | 'even' | 'each-zip'>('custom');
-  const [compressMode, setCompressMode] = useState<'object-streams' | 'raster-medium' | 'raster-compact' | 'target-size'>('raster-medium');
+  const [compressMode, setCompressMode] = useState<'smart-images' | 'object-streams' | 'raster-medium' | 'raster-compact' | 'target-size'>('smart-images');
+  const [protectMode, setProtectMode] = useState<'pdf-standard' | 'vault-aes'>('pdf-standard');
   const [targetKb, setTargetKb] = useState(500);
   const [exportImgFormat, setExportImgFormat] = useState<'image/png' | 'image/jpeg'>('image/png');
   const [exportDpi, setExportDpi] = useState<150 | 300>(150);
   const [rotateAngle, setRotateAngle] = useState(90);
   const [rotateScope, setRotateScope] = useState<'all' | 'specific'>('all');
   const [rotatePagesInput, setRotatePagesInput] = useState('1');
+  const [cropTopPct, setCropTopPct] = useState(5);
+  const [cropRightPct, setCropRightPct] = useState(5);
+  const [cropBottomPct, setCropBottomPct] = useState(5);
+  const [cropLeftPct, setCropLeftPct] = useState(5);
+  const [cropScope, setCropScope] = useState<'all' | 'specific'>('all');
+  const [cropPagesInput, setCropPagesInput] = useState('1');
+  const [cropPreviewUrl, setCropPreviewUrl] = useState<string | null>(null);
+  const [cropPreviewLoading, setCropPreviewLoading] = useState(false);
   const [targetPaperSize, setTargetPaperSize] = useState<PaperSizeKey>('A4');
   const [targetOrientation, setTargetOrientation] = useState<'portrait' | 'landscape'>('portrait');
   const [customWidthMm, setCustomWidthMm] = useState(210);
@@ -256,6 +271,37 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
   const [previewUrls, setPreviewUrls] = useState<string[]>([]);
 
   const primaryDoc = available.find((d) => d.id === selectedIds[0]);
+
+  useEffect(() => {
+    setResultMsg(null);
+    setErrorMsg(null);
+    setResultDoc(null);
+    setResultZip(null);
+    setResultOfficeFile(null);
+    setPreviewUrls([]);
+  }, [toolId]);
+
+  useEffect(() => {
+    if (toolId !== 'cropPdf' || !primaryDoc) {
+      setCropPreviewUrl(null);
+      return;
+    }
+    let active = true;
+    setCropPreviewLoading(true);
+    renderPageToDataUrl(primaryDoc.pdfBytes, 1, 1.1, 'image/jpeg')
+      .then((url) => {
+        if (active) setCropPreviewUrl(url);
+      })
+      .catch(() => {
+        if (active) setCropPreviewUrl(null);
+      })
+      .finally(() => {
+        if (active) setCropPreviewLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [toolId, primaryDoc?.id, primaryDoc?.pdfBytes]);
 
   useEffect(() => {
     if (toolId === 'editMetadata' && primaryDoc) {
@@ -350,9 +396,12 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
     bytes: ArrayBuffer,
     name: string,
     origin: DocumentRecord['origin'],
-    note: string
+    note: string,
+    pageCountOverride?: number
   ): Promise<DocumentRecord> => {
-    const info = await getPdfDocumentInfo(bytes).catch(() => ({ pageCount: 1 }));
+    const info = pageCountOverride
+      ? { pageCount: pageCountOverride }
+      : await getPdfDocumentInfo(bytes).catch(() => ({ pageCount: 1 }));
     const thumb = await renderPageThumbnail(bytes, 1, 200).catch(() => undefined);
     const now = Date.now();
     const record: DocumentRecord = {
@@ -523,6 +572,49 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             ? `${targetPages ? `${targetPages.length}টি পৃষ্ঠা` : 'সব পৃষ্ঠা'} ${rotateAngle}° ঘোরানো ও সেভ হয়েছে।`
             : `Saved rotated PDF (${rotateAngle}°${targetPages ? `, ${targetPages.length} page(s)` : ''}).`
         );
+      } else if (toolId === 'cropPdf') {
+        if (!primaryDoc) {
+          throw new Error(language === 'bn' ? 'ক্রপ করতে একটি পিডিএফ বাছুন।' : 'Select a PDF to crop.');
+        }
+        if (cropLeftPct + cropRightPct >= 90 || cropTopPct + cropBottomPct >= 90) {
+          throw new Error(
+            language === 'bn'
+              ? 'ক্রপ মার্জিন খুব বেশি বড় — অন্তত ১০% জায়গা খোলা রাখুন।'
+              : 'Crop margins are too large — keep at least 10% of the page area.'
+          );
+        }
+        const targetPages =
+          cropScope === 'specific'
+            ? parsePageRanges(cropPagesInput, primaryDoc.pageCount)
+            : undefined;
+        if (cropScope === 'specific' && (!targetPages || targetPages.length === 0)) {
+          throw new Error(
+            language === 'bn'
+              ? `1 থেকে ${primaryDoc.pageCount} এর মধ্যে সঠিক পৃষ্ঠা নম্বর লিখুন।`
+              : `Enter valid page numbers between 1 and ${primaryDoc.pageCount}.`
+          );
+        }
+        const out = await cropPdfPages(
+          primaryDoc.pdfBytes,
+          {
+            topPct: cropTopPct / 100,
+            rightPct: cropRightPct / 100,
+            bottomPct: cropBottomPct / 100,
+            leftPct: cropLeftPct / 100,
+          },
+          targetPages
+        );
+        await saveNewPdf(
+          out,
+          primaryDoc.name.replace(/\.pdf$/i, '_cropped.pdf'),
+          'edited',
+          targetPages ? `Cropped ${targetPages.length} page(s)` : 'Cropped all pages'
+        );
+        setResultMsg(
+          language === 'bn'
+            ? `${targetPages ? `${targetPages.length}টি পৃষ্ঠা` : 'সব পৃষ্ঠা'} সফলভাবে ক্রপ ও সেভ হয়েছে।`
+            : `Cropped ${targetPages ? `${targetPages.length} page(s)` : 'all pages'} and saved as new PDF.`
+        );
       } else if (toolId === 'pageSetup') {
         if (!primaryDoc) throw new Error('Select a PDF to resize.');
         const out = await resizePdfPages(
@@ -581,26 +673,56 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             : 'Header and footer applied and saved.'
         );
       } else if (toolId === 'protectVault') {
-        if (!primaryDoc) throw new Error('Select a PDF.');
-        if (passwordInput.length < 4) throw new Error('Enter a password (min 4 characters).');
-        const { encrypted, saltB64, ivB64 } = await encryptVaultBytes(
-          primaryDoc.pdfBytes,
-          passwordInput
-        );
-        await onUpdateExistingDoc({
-          ...primaryDoc,
-          isVaultLocked: true,
-          vaultSalt: saltB64,
-          vaultIv: ivB64,
-          pdfBytes: encrypted,
-          basePdfBytes: undefined,
-          editorState: undefined,
-          updatedAt: Date.now(),
-        });
-        setPasswordInput('');
-        const nextUnlocked = available.find((d) => d.id !== primaryDoc.id);
-        setSelectedIds(nextUnlocked ? [nextUnlocked.id] : []);
-        setResultMsg('Document encrypted with AES-256-GCM inside your local Vault.');
+        if (!primaryDoc) {
+          throw new Error(language === 'bn' ? 'একটি পিডিএফ নির্বাচন করুন।' : 'Select a PDF.');
+        }
+        if (passwordInput.length < 4) {
+          throw new Error(
+            language === 'bn'
+              ? 'কমপক্ষে ৪ অক্ষরের পাসওয়ার্ড দিন।'
+              : 'Enter a password (min 4 characters).'
+          );
+        }
+        if (protectMode === 'pdf-standard') {
+          const protectedBytes = await encryptPdfWithPassword(primaryDoc.pdfBytes, passwordInput);
+          const outName = primaryDoc.name.replace(/\.pdf$/i, '_protected.pdf');
+          await saveNewPdf(
+            protectedBytes,
+            outName,
+            'edited',
+            'Password-protected PDF (RC4-128)',
+            primaryDoc.pageCount
+          );
+          setPasswordInput('');
+          setResultMsg(
+            language === 'bn'
+              ? `স্ট্যান্ডার্ড পাসওয়ার্ডসহ সুরক্ষিত পিডিএফ (${outName}) তৈরি হয়েছে — Chrome, Adobe, Android ও Windows-এ পাসওয়ার্ড চাইবে।`
+              : `Created standard password-protected PDF (${outName}) — works in Chrome, Adobe, Android & Windows.`
+          );
+        } else {
+          const { encrypted, saltB64, ivB64 } = await encryptVaultBytes(
+            primaryDoc.pdfBytes,
+            passwordInput
+          );
+          await onUpdateExistingDoc({
+            ...primaryDoc,
+            isVaultLocked: true,
+            vaultSalt: saltB64,
+            vaultIv: ivB64,
+            pdfBytes: encrypted,
+            basePdfBytes: undefined,
+            editorState: undefined,
+            updatedAt: Date.now(),
+          });
+          setPasswordInput('');
+          const nextUnlocked = available.find((d) => d.id !== primaryDoc.id);
+          setSelectedIds(nextUnlocked ? [nextUnlocked.id] : []);
+          setResultMsg(
+            language === 'bn'
+              ? 'ডকুমেন্টটি AES-256-GCM দিয়ে লোকাল ভল্টে লক করা হয়েছে।'
+              : 'Document encrypted with AES-256-GCM inside your local Vault.'
+          );
+        }
       } else if (toolId === 'unlockPdf') {
         const file = uploadedFiles[0];
         const sourceBytes = file ? await file.arrayBuffer() : primaryDoc?.pdfBytes;
@@ -1472,13 +1594,14 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
 
           {toolId === 'compress' && (
             <div className="space-y-3">
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
                 {(
                   [
+                    { id: 'smart-images', label: language === 'bn' ? 'স্মার্ট (টেক্সট স্পষ্ট)' : 'Smart' },
                     { id: 'object-streams', label: language === 'bn' ? 'লসলেস' : 'Lossless' },
                     { id: 'raster-medium', label: language === 'bn' ? 'ব্যালান্সড' : 'Balanced' },
                     { id: 'raster-compact', label: language === 'bn' ? 'সর্বোচ্চ' : 'Maximum' },
-                    { id: 'target-size', label: language === 'bn' ? 'টার্গেট সাইজ' : 'Target Size' },
+                    { id: 'target-size', label: language === 'bn' ? 'টার্গেট সাইজ' : 'Target KB' },
                   ] as const
                 ).map((m) => (
                   <button
@@ -1496,7 +1619,11 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                 ))}
               </div>
               <p className="text-[11px] text-slate-500">
-                {compressMode === 'object-streams'
+                {compressMode === 'smart-images'
+                  ? language === 'bn'
+                    ? 'ভেক্টর লেখা, ফন্ট ও লিংক ১০০% স্পষ্ট রেখে শুধুমাত্র বড় ছবিগুলো কমপ্রেস করে।'
+                    : 'Downsamples heavy embedded photos while keeping all vector text, fonts & links 100% sharp.'
+                  : compressMode === 'object-streams'
                   ? language === 'bn'
                     ? 'টেক্সট ও ভেক্টর কোয়ালিটি ১০০% ঠিক রেখে ফাইল হালকা করে।'
                     : 'Keeps crisp vector text & lossless structure while trimming overhead.'
@@ -1652,6 +1779,213 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                   type="text"
                   value={rotatePagesInput}
                   onChange={(e) => setRotatePagesInput(e.target.value)}
+                  placeholder={
+                    primaryDoc
+                      ? `e.g. 1, 3-5 (max ${primaryDoc.pageCount})`
+                      : 'e.g. 1, 3-5'
+                  }
+                  className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-mono-nums"
+                />
+              )}
+            </div>
+          )}
+
+          {toolId === 'cropPdf' && (
+            <div className="space-y-3 text-xs">
+              {primaryDoc && (
+                <div className="rounded-2xl bg-slate-950 p-3 flex items-center justify-center min-h-[180px]">
+                  {cropPreviewLoading ? (
+                    <div className="flex flex-col items-center gap-1.5 text-slate-400">
+                      <Loader2 className="w-5 h-5 animate-spin text-[#06B6D4]" />
+                      <span>{language === 'bn' ? 'প্রিভিউ লোড হচ্ছে...' : 'Loading preview...'}</span>
+                    </div>
+                  ) : cropPreviewUrl ? (
+                    <div className="relative inline-block overflow-hidden rounded border border-slate-700 shadow-lg">
+                      <img
+                        src={cropPreviewUrl}
+                        alt="Crop preview"
+                        className="block max-h-[210px] w-auto object-contain"
+                      />
+                      <div
+                        className="pointer-events-none absolute inset-x-0 top-0 bg-black/60"
+                        style={{ height: `${cropTopPct}%` }}
+                      />
+                      <div
+                        className="pointer-events-none absolute inset-x-0 bottom-0 bg-black/60"
+                        style={{ height: `${cropBottomPct}%` }}
+                      />
+                      <div
+                        className="pointer-events-none absolute left-0 bg-black/60"
+                        style={{
+                          top: `${cropTopPct}%`,
+                          bottom: `${cropBottomPct}%`,
+                          width: `${cropLeftPct}%`,
+                        }}
+                      />
+                      <div
+                        className="pointer-events-none absolute right-0 bg-black/60"
+                        style={{
+                          top: `${cropTopPct}%`,
+                          bottom: `${cropBottomPct}%`,
+                          width: `${cropRightPct}%`,
+                        }}
+                      />
+                      <div
+                        className="pointer-events-none absolute border-2 border-[#06B6D4]"
+                        style={{
+                          top: `${cropTopPct}%`,
+                          bottom: `${cropBottomPct}%`,
+                          left: `${cropLeftPct}%`,
+                          right: `${cropRightPct}%`,
+                        }}
+                      />
+                    </div>
+                  ) : (
+                    <span className="text-slate-400 flex items-center gap-1.5">
+                      <Crop className="w-4 h-4" />
+                      {language === 'bn' ? 'প্রিভিউ অনুপলব্ধ' : 'Preview unavailable'}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCropTopPct(5);
+                    setCropRightPct(5);
+                    setCropBottomPct(5);
+                    setCropLeftPct(5);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 font-semibold"
+                >
+                  {language === 'bn' ? '৫% মার্জিন' : 'Trim 5%'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCropTopPct(10);
+                    setCropRightPct(10);
+                    setCropBottomPct(10);
+                    setCropLeftPct(10);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 font-semibold"
+                >
+                  {language === 'bn' ? '১০% মার্জিন' : 'Trim 10%'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCropTopPct(4);
+                    setCropRightPct(12);
+                    setCropBottomPct(4);
+                    setCropLeftPct(12);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 font-semibold"
+                >
+                  {language === 'bn' ? 'সাইড মার্জিন (১২%)' : 'Narrow Sides (12%)'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCropTopPct(0);
+                    setCropRightPct(0);
+                    setCropBottomPct(0);
+                    setCropLeftPct(0);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 font-semibold flex items-center gap-1"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>{language === 'bn' ? 'রিসেট' : 'Reset'}</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="block">
+                  <span className="font-semibold text-slate-600 dark:text-slate-300">
+                    {language === 'bn' ? 'উপরে' : 'Top'} ({cropTopPct}%)
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={40}
+                    value={cropTopPct}
+                    onChange={(e) => setCropTopPct(Number(e.target.value))}
+                    className="w-full accent-[#2563EB]"
+                  />
+                </label>
+                <label className="block">
+                  <span className="font-semibold text-slate-600 dark:text-slate-300">
+                    {language === 'bn' ? 'নিচে' : 'Bottom'} ({cropBottomPct}%)
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={40}
+                    value={cropBottomPct}
+                    onChange={(e) => setCropBottomPct(Number(e.target.value))}
+                    className="w-full accent-[#2563EB]"
+                  />
+                </label>
+                <label className="block">
+                  <span className="font-semibold text-slate-600 dark:text-slate-300">
+                    {language === 'bn' ? 'বামে' : 'Left'} ({cropLeftPct}%)
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={40}
+                    value={cropLeftPct}
+                    onChange={(e) => setCropLeftPct(Number(e.target.value))}
+                    className="w-full accent-[#2563EB]"
+                  />
+                </label>
+                <label className="block">
+                  <span className="font-semibold text-slate-600 dark:text-slate-300">
+                    {language === 'bn' ? 'ডানে' : 'Right'} ({cropRightPct}%)
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={40}
+                    value={cropRightPct}
+                    onChange={(e) => setCropRightPct(Number(e.target.value))}
+                    className="w-full accent-[#2563EB]"
+                  />
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setCropScope('all')}
+                  className={`min-h-[38px] rounded-xl font-semibold border ${
+                    cropScope === 'all'
+                      ? 'bg-[#2563EB]/10 text-[#2563EB] border-[#2563EB]'
+                      : 'border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  {language === 'bn' ? 'সব পৃষ্ঠা' : 'All Pages'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCropScope('specific')}
+                  className={`min-h-[38px] rounded-xl font-semibold border ${
+                    cropScope === 'specific'
+                      ? 'bg-[#2563EB]/10 text-[#2563EB] border-[#2563EB]'
+                      : 'border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  {language === 'bn' ? 'নির্দিষ্ট পৃষ্ঠা' : 'Specific Pages'}
+                </button>
+              </div>
+
+              {cropScope === 'specific' && (
+                <input
+                  type="text"
+                  value={cropPagesInput}
+                  onChange={(e) => setCropPagesInput(e.target.value)}
                   placeholder={
                     primaryDoc
                       ? `e.g. 1, 3-5 (max ${primaryDoc.pageCount})`
@@ -2126,7 +2460,34 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           )}
 
           {(toolId === 'protectVault' || toolId === 'unlockPdf') && (
-            <div className="space-y-2">
+            <div className="space-y-2.5">
+              {toolId === 'protectVault' && (
+                <div className="grid grid-cols-2 gap-1.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setProtectMode('pdf-standard')}
+                    className={`min-h-[42px] px-2.5 rounded-xl font-semibold border transition-colors ${
+                      protectMode === 'pdf-standard'
+                        ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    {language === 'bn' ? 'স্ট্যান্ডার্ড PDF পাসওয়ার্ড' : 'Shareable PDF Password'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setProtectMode('vault-aes')}
+                    className={`min-h-[42px] px-2.5 rounded-xl font-semibold border transition-colors ${
+                      protectMode === 'vault-aes'
+                        ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    {language === 'bn' ? 'অ্যাপ ভল্ট (AES-256)' : 'App Vault (AES-256)'}
+                  </button>
+                </div>
+              )}
+
               <div className="relative">
                 <input
                   type={showPassword ? 'text' : 'password'}
@@ -2139,7 +2500,11 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                   }}
                   placeholder={
                     toolId === 'protectVault'
-                      ? language === 'bn'
+                      ? protectMode === 'pdf-standard'
+                        ? language === 'bn'
+                          ? 'শেয়ারযোগ্য PDF পাসওয়ার্ড দিন (সর্বনিম্ন ৪ অক্ষর)...'
+                          : 'Enter PDF open password (min 4 chars)...'
+                        : language === 'bn'
                         ? 'ভল্ট এনক্রিপশন পাসওয়ার্ড দিন (সর্বনিম্ন ৪ অক্ষর)...'
                         : 'Enter Vault encryption password (min 4 chars)...'
                       : language === 'bn'
@@ -2161,7 +2526,11 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                 <p className="text-[11px] text-slate-500 flex items-start gap-1.5 leading-relaxed">
                   <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#2563EB]" />
                   <span>
-                    {language === 'bn'
+                    {protectMode === 'pdf-standard'
+                      ? language === 'bn'
+                        ? 'এটি স্ট্যান্ডার্ড পাসওয়ার্ডযুক্ত PDF তৈরি করে (RC4-128) — WhatsApp, ইমেইল, Chrome, Adobe বা ফোনে শেয়ার করলে খোলার আগে পাসওয়ার্ড চাইবে।'
+                        : 'Creates an industry-standard password-encrypted PDF (RC4-128) that prompts for this password in Chrome, Adobe, Android, Windows & email.'
+                      : language === 'bn'
                       ? 'এটি PDF MASTER-এর নিজস্ব লোকাল AES-256-GCM ভল্ট এনক্রিপশন (PBKDF2)। বাইরের রিডারে শেয়ার বা খোলার আগে ফাইলস ট্যাব থেকে ডিক্রিপ্ট করুন।'
                       : 'Locks the document inside PDF MASTER local Vault using Web Crypto AES-256-GCM (PBKDF2). Unlock it from Files before sharing to external PDF readers.'}
                   </span>
@@ -2252,14 +2621,16 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                         <Eye className="w-3.5 h-3.5" />
                         <span>{language === 'bn' ? 'ভিউ' : 'View'}</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => onOpenResultDoc(resultDoc, 'editor')}
-                        className="min-h-[38px] px-2 rounded-xl bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 text-[#142B4A] dark:text-white font-semibold flex items-center justify-center gap-1"
-                      >
-                        <Edit3 className="w-3.5 h-3.5 text-[#2563EB]" />
-                        <span>{language === 'bn' ? 'এডিট' : 'Edit'}</span>
-                      </button>
+                      {toolId !== 'protectVault' && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenResultDoc(resultDoc, 'editor')}
+                          className="min-h-[38px] px-2 rounded-xl bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 text-[#142B4A] dark:text-white font-semibold flex items-center justify-center gap-1"
+                        >
+                          <Edit3 className="w-3.5 h-3.5 text-[#2563EB]" />
+                          <span>{language === 'bn' ? 'এডিট' : 'Edit'}</span>
+                        </button>
+                      )}
                     </>
                   )}
                   <button

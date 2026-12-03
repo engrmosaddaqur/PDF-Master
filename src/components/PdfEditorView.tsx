@@ -126,6 +126,7 @@ type EditorTool =
   | 'circle'
   | 'arrow'
   | 'whiteout'
+  | 'redact'
   | 'sticky'
   | 'signature'
   | 'stamp';
@@ -541,7 +542,8 @@ function isErasableAnnotation(ann: AnnotationOverlay, includeAll = false): boole
     ann.kind === 'highlight' ||
     ann.kind === 'underline' ||
     ann.kind === 'strikethrough' ||
-    ann.kind === 'whiteout'
+    ann.kind === 'whiteout' ||
+    ann.kind === 'redact'
   );
 }
 
@@ -1140,6 +1142,12 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         return;
       }
 
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void handleSave('version');
+        return;
+      }
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
         e.preventDefault();
         selectAllOnCurrentPage();
@@ -1420,7 +1428,8 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     activeTool === 'rect' ||
     activeTool === 'circle' ||
     activeTool === 'arrow' ||
-    activeTool === 'whiteout';
+    activeTool === 'whiteout' ||
+    activeTool === 'redact';
 
   const isPlacementTool =
     activeTool === 'addText' ||
@@ -2476,6 +2485,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         circle: 'circle',
         arrow: 'arrow',
         whiteout: 'whiteout',
+        redact: 'redact',
       };
       const kind = kindMap[activeTool];
       if (kind) {
@@ -2500,14 +2510,21 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
               y: finalBox.y,
               width: kind === 'arrow' ? finalBox.w : Math.max(10, finalBox.w),
               height: finalH,
-              color: kind === 'whiteout' ? whiteoutColor : activeColor,
+              color:
+                kind === 'redact'
+                  ? '#000000'
+                  : kind === 'whiteout'
+                  ? whiteoutColor
+                  : activeColor,
               strokeWidth,
               opacity: kind === 'highlight' ? highlightOpacity : 1,
               lineStyle:
                 kind === 'rect' || kind === 'circle' || kind === 'arrow' ? lineStyle : undefined,
               arrowStyle: kind === 'arrow' ? arrowStyle : undefined,
               fillColor:
-                kind === 'whiteout'
+                kind === 'redact'
+                  ? '#000000'
+                  : kind === 'whiteout'
                   ? whiteoutColor
                   : (kind === 'rect' || kind === 'circle') && shapeFilled
                   ? activeColor
@@ -2978,6 +2995,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     { id: 'circle', label: t.editor.tools.circle, category: 'shapes', icon: <Circle className="w-4 h-4" /> },
     { id: 'arrow', label: t.editor.tools.arrow, category: 'shapes', icon: <ArrowUpRight className="w-4 h-4" /> },
     { id: 'whiteout', label: t.editor.tools.whiteout, category: 'shapes', icon: <Square className="w-4 h-4 fill-current" /> },
+    { id: 'redact', label: language === 'bn' ? 'স্থায়ী গোপন' : 'Redact', category: 'shapes', icon: <EyeOff className="w-4 h-4" /> },
     { id: 'addImage', label: t.editor.tools.addImage, category: 'insert', icon: <ImagePlus className="w-4 h-4" /> },
     { id: 'sticky', label: t.editor.tools.sticky, category: 'insert', icon: <MessageSquare className="w-4 h-4" /> },
     { id: 'signature', label: t.editor.tools.signature, category: 'insert', icon: <PenTool className="w-4 h-4" /> },
@@ -3835,6 +3853,21 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                                 />
                               );
                             }
+                            if (ann.kind === 'redact') {
+                              return (
+                                <rect
+                                  key={ann.id}
+                                  x={ann.x}
+                                  y={ann.y}
+                                  width={ann.width}
+                                  height={ann.height}
+                                  fill="#000000"
+                                  stroke="#EF4444"
+                                  strokeWidth={0.8}
+                                  strokeDasharray="3 2"
+                                />
+                              );
+                            }
                             if (ann.kind === 'underline') {
                               return (
                                 <line
@@ -4515,6 +4548,21 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                                 stroke={isSel ? '#2563EB' : '#CBD5E1'}
                                 strokeWidth={isSel ? 1.5 : 0.5}
                                 strokeDasharray={isSel ? '4 2' : '2 2'}
+                              />
+                            );
+                          }
+                          if (ann.kind === 'redact') {
+                            return (
+                              <rect
+                                key={ann.id}
+                                x={ann.x}
+                                y={ann.y}
+                                width={ann.width}
+                                height={ann.height}
+                                fill="#000000"
+                                stroke={isSel ? '#38BDF8' : '#EF4444'}
+                                strokeWidth={isSel ? 1.8 : 0.9}
+                                strokeDasharray={isSel ? '4 2' : '3 2'}
                               />
                             );
                           }
@@ -5241,6 +5289,20 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                     />
                   )}
 
+                  {liveBox && activeTool === 'redact' && (
+                    <rect
+                      x={liveBox.x}
+                      y={liveBox.y}
+                      width={Math.abs(liveBox.w)}
+                      height={Math.max(10, Math.abs(liveBox.h))}
+                      fill="#000000"
+                      fillOpacity={0.85}
+                      stroke="#EF4444"
+                      strokeWidth={1.2}
+                      strokeDasharray="4 2"
+                    />
+                  )}
+
                   {liveBox && activeTool === 'underline' && (
                     <line
                       x1={liveBox.x}
@@ -5441,7 +5503,8 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                         ann.kind === 'rect' ||
                         ann.kind === 'circle' ||
                         ann.kind === 'highlight' ||
-                        ann.kind === 'whiteout';
+                        ann.kind === 'whiteout' ||
+                        ann.kind === 'redact';
                       const isLineResizable =
                         ann.kind === 'arrow' || ann.kind === 'underline' || ann.kind === 'strikethrough';
 
@@ -6440,7 +6503,9 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                     </button>
                   </>
                 )}
-                {selectedAnn.kind !== 'whiteout' && selectedAnn.kind !== 'signature' && (
+                {selectedAnn.kind !== 'whiteout' &&
+                  selectedAnn.kind !== 'redact' &&
+                  selectedAnn.kind !== 'signature' && (
                   <button
                     type="button"
                     onClick={() =>
@@ -6820,6 +6885,22 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                     {t.editor.doneSelect}
                   </button>
                 </div>
+              </div>
+            ) : activeTool === 'redact' ? (
+              <div className="flex items-center justify-between gap-2 w-full">
+                <span className="text-[11px] font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1.5">
+                  <EyeOff className="w-3.5 h-3.5 shrink-0" />
+                  {language === 'bn'
+                    ? 'স্থায়ী গোপন (Redact): সেভ করলে নিচের লেখা চিরতরে মুছে যাবে'
+                    : 'Permanent Redact: drags black box & erases underlying text on Save'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveTool('select')}
+                  className="px-2.5 py-1 rounded-lg bg-[#142B4A] text-white font-semibold whitespace-nowrap shrink-0"
+                >
+                  {t.editor.doneSelect}
+                </button>
               </div>
             ) : activeTool === 'whiteout' ? (
               <div className="flex items-center justify-between gap-2 w-full">

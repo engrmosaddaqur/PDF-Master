@@ -39,10 +39,12 @@ import {
 import {
   deleteAllDocuments,
   deleteDocumentForever,
+  exportVaultZipBackup,
   formatBytes,
   formatRelativeTime,
   getAllDocuments,
   getAllFolders,
+  isBackupDue,
   loadSettings,
   saveDocument,
   saveFolder,
@@ -479,7 +481,11 @@ export default function App() {
       createdAt: now,
       updatedAt: now,
       lastOpenedAt: now,
+      isShared: false,
+      sha256Seal: undefined,
       pdfBytes: cloneBuffer(doc.pdfBytes),
+      basePdfBytes: doc.basePdfBytes ? cloneBuffer(doc.basePdfBytes) : undefined,
+      editorState: doc.editorState ? structuredClone(doc.editorState) : undefined,
       versions: [
         {
           id: `ver_${now}`,
@@ -487,6 +493,7 @@ export default function App() {
           note: 'Duplicated document',
           sizeBytes: doc.sizeBytes,
           pdfBytes: cloneBuffer(doc.pdfBytes),
+          editorState: doc.editorState ? structuredClone(doc.editorState) : undefined,
         },
       ],
     };
@@ -620,6 +627,29 @@ export default function App() {
               <HomeTab
                 language={settings.language}
                 docs={docs}
+                backupDue={isBackupDue(settings, docs.length)}
+                onBackupNow={async () => {
+                  try {
+                    const res = await exportVaultZipBackup(docs);
+                    updateSettings({ lastBackupAt: Date.now() });
+                    emitAppToast({
+                      message:
+                        settings.language === 'bn'
+                          ? `ZIP ব্যাকআপ সম্পন্ন (${res.docCount}টি ফাইল)`
+                          : `Exported Vault ZIP backup (${res.docCount} files)`,
+                      variant: 'success',
+                    });
+                  } catch {
+                    emitAppToast({
+                      message:
+                        settings.language === 'bn'
+                          ? 'ব্যাকআপ এক্সপোর্ট ব্যর্থ হয়েছে।'
+                          : 'Failed to export backup.',
+                      variant: 'error',
+                    });
+                  }
+                }}
+                onSnoozeBackup={() => updateSettings({ lastBackupAt: Date.now() })}
                 onImportPdf={() => {
                   pendingImportTargetRef.current = 'viewer';
                   importInputRef.current?.click();
@@ -934,6 +964,10 @@ export default function App() {
 
       {workspace.type === 'wordCreator' && (
         <WordCreatorView
+          key={
+            activeDocForWorkspace?.id ||
+            (creatorTemplateHtml ? `tpl_${creatorTemplateHtml.length}` : 'new')
+          }
           language={settings.language}
           defaultPageSize={settings.defaultPageSize}
           existingDoc={activeDocForWorkspace}
