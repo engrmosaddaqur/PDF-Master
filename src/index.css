@@ -6,6 +6,7 @@
     --font-display: 'Plus Jakarta Sans', 'Noto Sans Bengali', system-ui, sans-serif;
     --font-body: 'DM Sans', 'Noto Sans Bengali', system-ui, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+    --pm-desktop-top: 0px;
   }
 
   *, *::before, *::after {
@@ -23,6 +24,17 @@
     scroll-behavior: auto;
   }
 
+  /* Reserve top space for Adobe-style Desktop Title + Menu Bar when active */
+  html.pm-electron-shell {
+    --pm-desktop-top: 64px;
+  }
+
+  @media (min-width: 768px) {
+    html.pm-desktop-chrome {
+      --pm-desktop-top: 64px;
+    }
+  }
+
   input[type="range"] {
     touch-action: pan-y;
   }
@@ -35,6 +47,16 @@
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
   }
+}
+
+/* Frameless Windows Electron Drag / No-Drag Regions */
+.pm-drag-region {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.pm-no-drag {
+  -webkit-app-region: no-drag;
 }
 
 /* Safe area support for notched smartphones */

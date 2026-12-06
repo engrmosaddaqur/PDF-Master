@@ -102,6 +102,7 @@ import {
 } from './EditorLayerPanel';
 import { usePdfPinchZoom } from '../hooks/usePdfPinchZoom';
 import { createEmptyEditorState, useEditorHistory } from '../hooks/useEditorHistory';
+import type { WorkspaceCommandType } from '../services/desktopBridge';
 
 interface PdfEditorViewProps {
   doc: DocumentRecord;
@@ -3009,6 +3010,42 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     setScale(next);
   };
 
+  const editorCommandRef = useRef<(cmd: WorkspaceCommandType) => void>(() => {});
+  editorCommandRef.current = (cmd) => {
+    switch (cmd) {
+      case 'zoomIn':
+        setScale((s) => Math.min(4.0, Number((s + 0.15).toFixed(2))));
+        break;
+      case 'zoomOut':
+        setScale((s) => Math.max(0.4, Number((s - 0.15).toFixed(2))));
+        break;
+      case 'fitWidth':
+        handleFitWidth();
+        break;
+      case 'saveVersion':
+        void handleSave('version');
+        break;
+      case 'saveCopy':
+        void handleSave('download');
+        break;
+      case 'undo':
+        handleUndo();
+        break;
+      case 'redo':
+        handleRedo();
+        break;
+    }
+  };
+
+  useEffect(() => {
+    const onCmd = (e: Event) => {
+      const cmd = (e as CustomEvent<{ command?: WorkspaceCommandType }>).detail?.command;
+      if (cmd) editorCommandRef.current(cmd);
+    };
+    window.addEventListener('pm-workspace-command', onCmd);
+    return () => window.removeEventListener('pm-workspace-command', onCmd);
+  }, []);
+
   // Existing elements ignore pointers while drawing/stroking/erasing/eyedropper so you can draw smoothly over anything
   const lockExistingElements = isDragStrokeTool || activeTool === 'eraser';
 
@@ -3621,20 +3658,20 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     <div
       ref={editorRootRef}
       style={{ touchAction: 'pan-x pan-y' }}
-      className="fixed inset-0 z-40 flex flex-col bg-[#E2E8F0] dark:bg-[#0B1120]"
+      className="fixed inset-x-0 bottom-0 top-[var(--pm-desktop-top,0px)] z-40 flex flex-col bg-[#E2E8F0] dark:bg-[#0D1118]"
     >
       {/* Header */}
-      <header className="flex items-center justify-between gap-2 px-3 py-2 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 shrink-0">
-        <div className="flex items-center gap-1 min-w-0">
+      <header className="flex items-center justify-between gap-2 px-3 py-2 md:py-1.5 bg-white dark:bg-[#171B24] border-b border-slate-200 dark:border-[#272F3D] shrink-0">
+        <div className="flex items-center gap-1.5 min-w-0">
           <button
             onClick={handleRequestClose}
             aria-label="Back"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="min-h-[44px] min-w-[44px] md:min-h-[32px] md:min-w-[32px] flex items-center justify-center rounded-xl md:rounded-[5px] hover:bg-slate-100 dark:hover:bg-white/10"
           >
-            <ArrowLeft className="w-5 h-5" />
+            <ArrowLeft className="w-5 h-5 md:w-4 md:h-4" />
           </button>
-          <div className="min-w-0">
-            <h1 className="text-sm font-bold text-[#142B4A] dark:text-white truncate">
+          <div className="min-w-0 md:flex md:items-center md:gap-2.5">
+            <h1 className="text-sm md:text-[13px] font-bold text-[#142B4A] dark:text-white truncate">
               {t.editor.title}
             </h1>
             <div className="relative">
@@ -3644,7 +3681,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                   setPageJumpInput(String(pageNumber));
                   setShowPageJump((v) => !v);
                 }}
-                className="text-[11px] font-mono-nums text-slate-600 dark:text-slate-300 hover:text-[#2563EB] flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800"
+                className="text-[11px] font-mono-nums text-slate-600 dark:text-slate-300 hover:text-[#2563EB] flex items-center gap-1 px-1.5 py-0.5 rounded-md md:rounded-[4px] bg-slate-100 dark:bg-[#10141C] border border-transparent md:border-slate-200 md:dark:border-[#2C3546]"
               >
                 <span>{t.viewer.page} {pageNumber}/{doc.pageCount}</span>
               </button>
@@ -3688,7 +3725,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
             disabled={!canUndo}
             aria-label={`${t.editor.undo} (${undoCount})`}
             title={`${t.editor.undo}${undoCount > 0 ? ` (${undoCount})` : ''}`}
-            className="min-h-[42px] px-2 flex items-center justify-center gap-0.5 rounded-xl disabled:opacity-30 hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="min-h-[42px] md:min-h-[30px] px-2 flex items-center justify-center gap-0.5 rounded-xl md:rounded-[5px] disabled:opacity-30 hover:bg-slate-100 dark:hover:bg-white/10"
           >
             <Undo2 className="w-4 h-4" />
             {undoCount > 0 && (
@@ -3702,7 +3739,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
             disabled={!canRedo}
             aria-label={`${t.editor.redo} (${redoCount})`}
             title={`${t.editor.redo}${redoCount > 0 ? ` (${redoCount})` : ''}`}
-            className="min-h-[42px] px-2 flex items-center justify-center gap-0.5 rounded-xl disabled:opacity-30 hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="min-h-[42px] md:min-h-[30px] px-2 flex items-center justify-center gap-0.5 rounded-xl md:rounded-[5px] disabled:opacity-30 hover:bg-slate-100 dark:hover:bg-white/10"
           >
             <Redo2 className="w-4 h-4" />
             {redoCount > 0 && (
@@ -3715,7 +3752,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
             onClick={() => handleSave('download')}
             disabled={saving}
             aria-label={t.editor.exportPdf}
-            className="min-h-[42px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1"
+            className="min-h-[42px] md:min-h-[30px] px-3 rounded-xl md:rounded-[5px] bg-slate-100 dark:bg-[#1E2430] border border-transparent md:border-slate-200 md:dark:border-[#2C3546] text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1"
           >
             <Download className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">{t.editor.exportPdf}</span>
@@ -3723,7 +3760,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
           <button
             onClick={() => handleSave('version')}
             disabled={saving}
-            className="min-h-[42px] px-3.5 rounded-xl bg-[#2563EB] text-white text-xs font-semibold flex items-center gap-1.5"
+            className="min-h-[42px] md:min-h-[30px] px-3.5 rounded-xl md:rounded-[5px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold flex items-center gap-1.5"
           >
             <Save className="w-3.5 h-3.5" />
             <span>{saving ? t.editor.saving : t.editor.save}</span>
@@ -3732,7 +3769,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       </header>
 
       {/* Diagnostic Banner & Zoom */}
-      <div className="px-3 py-1.5 bg-slate-100 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+      <div className="px-3 py-1.5 md:py-1 bg-[#F8FAFC] dark:bg-[#141821] border-b border-slate-200 dark:border-[#272F3D] flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300">
         <span className="truncate font-medium">
           {statusMessage ? (
             <span className="font-semibold text-[#2563EB]">{statusMessage}</span>

@@ -64,8 +64,19 @@ import {
   emitAppToast,
   shareBufferNativeOrWeb,
 } from './services/deviceFileActions';
-import { PdfMasterLogo } from './components/Logo';
-import { OfflineIndicator, PWAInstallButton } from './components/PWAComponents';
+import { OfflineIndicator } from './components/PWAComponents';
+import { DesktopAcrobatChrome } from './components/DesktopAcrobatChrome';
+import { DesktopAcrobatToolbar } from './components/DesktopAcrobatToolbar';
+import {
+  DesktopAboutModal,
+  DesktopShortcutsModal,
+} from './components/DesktopAcrobatDialogs';
+import {
+  dispatchWorkspaceCommand,
+  getDesktopBridge,
+  isElectronDesktop,
+  toArrayBufferFromDesktopBytes,
+} from './services/desktopBridge';
 import { HomeTab } from './components/HomeTab';
 import { FilesTab } from './components/FilesTab';
 import { ToolsTab } from './components/ToolsTab';
@@ -111,12 +122,17 @@ export default function App() {
   const [appToast, setAppToast] = useState<AppToastDetail | null>(null);
   const [loadingVault, setLoadingVault] = useState(true);
   const [externalDoc, setExternalDoc] = useState<DocumentRecord | null>(null);
+  const [showShortcutsModal, setShowShortcutsModal] = useState(false);
+  const [showAboutModal, setShowAboutModal] = useState(false);
+  const [isDarkResolved, setIsDarkResolved] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const pendingImportTargetRef = useRef<'viewer' | 'editor' | 'organizer'>('viewer');
 
+  const isDesktopApp = isElectronDesktop();
+  const desktopBridge = getDesktopBridge();
   const t = getT(settings.language);
 
-  // Sync light/dark/auto class on <html>
+  // Sync light/dark/auto class on <html> + desktop shell CSS & Electron window color
   useEffect(() => {
     const applyTheme = () => {
       const prefersDark =
@@ -124,18 +140,15 @@ export default function App() {
         window.matchMedia?.('(prefers-color-scheme: dark)').matches;
       const isDark =
         settings.theme === 'dark' || (settings.theme === 'auto' && prefersDark);
+      setIsDarkResolved(isDark);
       document.documentElement.classList.toggle('dark', isDark);
+      document.documentElement.classList.add('pm-desktop-chrome');
+      document.documentElement.classList.toggle('pm-electron-shell', isDesktopApp);
       document.documentElement.lang = settings.language;
+      void desktopBridge?.setThemeBackground?.(isDark);
     };
 
     applyTheme();
-    const desktopBridge = (
-      window as unknown as {
-        desktopPdfBridge?: {
-          setLanguage?: (lang: 'en' | 'bn') => Promise<void>;
-        };
-      }
-    ).desktopPdfBridge;
     void desktopBridge?.setLanguage?.(settings.language);
 
     if (settings.theme === 'auto' && window.matchMedia) {
@@ -143,7 +156,7 @@ export default function App() {
       mq.addEventListener('change', applyTheme);
       return () => mq.removeEventListener('change', applyTheme);
     }
-  }, [settings.theme, settings.language]);
+  }, [settings.theme, settings.language, isDesktopApp, desktopBridge]);
 
   // Load Vault documents & folders
   useEffect(() => {
@@ -617,6 +630,76 @@ export default function App() {
     setWorkspace({ type: 'viewer', docId: doc.id });
   };
 
+  const handleOpenPdfFromDesktopOrPicker = async (
+    target: 'viewer' | 'editor' | 'organizer' = 'viewer'
+  ) => {
+    if (isDesktopApp && desktopBridge?.openPdfDialog && target === 'viewer') {
+      try {
+        const res = await desktopBridge.openPdfDialog();
+        if (!res.canceled && res.bytes) {
+          const buf = toArrayBufferFromDesktopBytes(res.bytes);
+          if (buf && buf.byteLength > 0) {
+            await openExternalPdfBuffer(res.name || 'document.pdf', buf);
+            return;
+          }
+        }
+        return;
+      } catch {
+        // Fallback to input picker
+      }
+    }
+    pendingImportTargetRef.current = target;
+    importInputRef.current?.click();
+  };
+
+  const handleExportVaultBackup = async () => {
+    try {
+      const signatures = await getAllSignatures().catch(() => []);
+      const res = await exportVaultZipBackup(docs, folders, signatures);
+      updateSettings({ lastBackupAt: Date.now() });
+      emitAppToast({
+        message:
+          settings.language === 'bn'
+            ? `ZIP ব্যাকআপ সম্পন্ন (${res.docCount}টি ফাইল, ${res.folderCount}টি ফোল্ডার)`
+            : `Exported Vault ZIP backup (${res.docCount} files, ${res.folderCount} folders)`,
+        variant: 'success',
+      });
+    } catch {
+      emitAppToast({
+        message:
+          settings.language === 'bn'
+            ? 'ব্যাকআপ এক্সপোর্ট ব্যর্থ হয়েছে।'
+            : 'Failed to export backup.',
+        variant: 'error',
+      });
+    }
+  };
+
+  // Global desktop keyboard accelerators (Ctrl+O, Ctrl+N, Ctrl+,, Ctrl+1/0/=/ -)
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const key = e.key.toLowerCase();
+      if (key === 'o') {
+        e.preventDefault();
+        void handleOpenPdfFromDesktopOrPicker('viewer');
+      } else if (key === 'n' && !e.shiftKey) {
+        e.preventDefault();
+        setCreatorTemplateHtml(undefined);
+        setWorkspace({ type: 'wordCreator' });
+      } else if (e.key === ',') {
+        e.preventDefault();
+        setWorkspace({ type: 'none' });
+        setActiveTab('settings');
+      } else if (key === '1' && workspace.type !== 'none') {
+        e.preventDefault();
+        dispatchWorkspaceCommand('fitWidth');
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  });
+
   const navItems: Array<{ id: NavTab; label: string; icon: React.ReactNode }> = [
     { id: 'home', label: t.nav.home, icon: <Home className="w-5 h-5" /> },
     { id: 'files', label: t.nav.files, icon: <Folder className="w-5 h-5" /> },
@@ -646,50 +729,82 @@ export default function App() {
       pickSearch.trim() ? d.name.toLowerCase().includes(pickSearch.toLowerCase()) : true
     );
 
+  const getWorkspaceTitleForChrome = (): string | undefined => {
+    if (activeDocForWorkspace) return activeDocForWorkspace.name;
+    return undefined;
+  };
+
   return (
     <div className="min-h-screen flex flex-col bg-[#F4F7FB] dark:bg-[#0A0F1A] text-slate-900 dark:text-slate-100">
       <OfflineIndicator />
 
-      {/* Desktop / Tablet Top App Bar (Hidden on mobile so screenshots match edge-to-edge mobile layout) */}
-      <header className="hidden md:flex sticky top-0 z-30 h-14 px-5 bg-white/90 dark:bg-[#0D1322]/90 backdrop-blur-md border-b border-slate-200 dark:border-[#1E293B] items-center justify-between gap-4 pt-safe">
-        <PdfMasterLogo size={34} />
+      {/* Adobe Acrobat-Style Fixed Windows Title Bar + Document Tab Strip + Menu Bar */}
+      <DesktopAcrobatChrome
+        language={settings.language}
+        theme={settings.theme}
+        isDarkResolved={isDarkResolved}
+        activeTab={activeTab}
+        workspace={workspace}
+        activeDocName={getWorkspaceTitleForChrome()}
+        isDesktopApp={isDesktopApp}
+        onSelectTab={(tab) => setActiveTab(tab)}
+        onCloseWorkspace={() => {
+          setExternalDoc(null);
+          setWorkspace({ type: 'none' });
+        }}
+        onOpenPdfFile={() => void handleOpenPdfFromDesktopOrPicker('viewer')}
+        onCreateBlankPdf={() =>
+          void handleCreateBlankPdf({
+            paperSize: settings.defaultPageSize,
+            orientation: 'portrait',
+            pageCount: 1,
+            fileName: settings.language === 'bn' ? 'নতুন_ডকুমেন্ট.pdf' : 'Untitled.pdf',
+          })
+        }
+        onOpenWorkspace={(ws) => {
+          setCreatorTemplateHtml(undefined);
+          setWorkspace(ws);
+        }}
+        onPickDocForWorkspace={(mode) => {
+          setPickSearch('');
+          setPendingPickMode(mode);
+        }}
+        onExportBackupZip={() => void handleExportVaultBackup()}
+        onToggleLanguage={() =>
+          updateSettings({ language: settings.language === 'bn' ? 'en' : 'bn' })
+        }
+        onSetTheme={(nextTheme) => updateSettings({ theme: nextTheme })}
+        onOpenShortcuts={() => setShowShortcutsModal(true)}
+        onOpenAbout={() => setShowAboutModal(true)}
+      />
 
-        <nav className="flex items-center gap-6 text-sm font-semibold">
-          {navItems.map((item) => (
-            <button
-              key={item.id}
-              onClick={() => setActiveTab(item.id)}
-              className={`min-h-[40px] px-1 whitespace-nowrap shrink-0 transition-colors border-b-2 ${
-                activeTab === item.id
-                  ? 'border-[#3B82F6] text-[#2563EB] dark:text-[#60A5FA]'
-                  : 'border-transparent text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
-        </nav>
+      {/* Top Spacer reserving 64px for fixed Desktop Title + Menu Bar */}
+      <div
+        className={`${isDesktopApp ? 'block' : 'hidden md:block'} h-[64px] shrink-0`}
+      />
 
-        <div className="flex items-center gap-2 shrink-0">
-          <PWAInstallButton compact label="Install" />
-          <button
-            onClick={() => {
-              pendingImportTargetRef.current = 'viewer';
-              importInputRef.current?.click();
-            }}
-            className="min-h-[40px] px-4 rounded-xl bg-gradient-to-r from-[#3B82F6] to-[#06B6D4] text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow-md shadow-blue-500/20 active:scale-[0.98] transition-transform"
-          >
-            <FileUp className="w-4 h-4" />
-            <span>{t.home.importPdf}</span>
-          </button>
-        </div>
-      </header>
+      {/* Adobe Acrobat Pro Main Workspace Toolbar (Home / Files / Tools / Create / Settings) */}
+      <DesktopAcrobatToolbar
+        language={settings.language}
+        activeTab={activeTab}
+        isDesktopApp={isDesktopApp}
+        onSelectTab={(tab) => setActiveTab(tab)}
+        onImportPdf={() => void handleOpenPdfFromDesktopOrPicker('viewer')}
+        onOpenWorkspace={(ws) => {
+          setCreatorTemplateHtml(undefined);
+          setWorkspace(ws);
+        }}
+        onPickDocForWorkspace={(mode) => {
+          setPickSearch('');
+          setPendingPickMode(mode);
+        }}
+      />
 
       {/* Main Scrollable Viewport */}
       <main
-        className={`flex-1 w-full max-w-6xl mx-auto px-4 pb-24 md:pb-10 ${
-          activeTab === 'home' ? 'pt-0 md:pt-5' : 'pt-4 md:pt-5'
-        }`}
+        className={`flex-1 w-full max-w-6xl mx-auto px-4 ${
+          isDesktopApp ? 'pb-10' : 'pb-24 md:pb-10'
+        } ${activeTab === 'home' ? 'pt-0 md:pt-5' : 'pt-4 md:pt-5'}`}
       >
         {loadingVault ? (
           <div className="py-24 text-center text-sm text-slate-500 dark:text-slate-400">
@@ -702,28 +817,7 @@ export default function App() {
                 language={settings.language}
                 docs={docs}
                 backupDue={isBackupDue(settings, docs.length)}
-                onBackupNow={async () => {
-                  try {
-                    const signatures = await getAllSignatures().catch(() => []);
-                    const res = await exportVaultZipBackup(docs, folders, signatures);
-                    updateSettings({ lastBackupAt: Date.now() });
-                    emitAppToast({
-                      message:
-                        settings.language === 'bn'
-                          ? `ZIP ব্যাকআপ সম্পন্ন (${res.docCount}টি ফাইল, ${res.folderCount}টি ফোল্ডার)`
-                          : `Exported Vault ZIP backup (${res.docCount} files, ${res.folderCount} folders)`,
-                      variant: 'success',
-                    });
-                  } catch {
-                    emitAppToast({
-                      message:
-                        settings.language === 'bn'
-                          ? 'ব্যাকআপ এক্সপোর্ট ব্যর্থ হয়েছে।'
-                          : 'Failed to export backup.',
-                      variant: 'error',
-                    });
-                  }
-                }}
+                onBackupNow={() => handleExportVaultBackup()}
                 onSnoozeBackup={() => updateSettings({ lastBackupAt: Date.now() })}
                 onImportPdf={() => {
                   pendingImportTargetRef.current = 'viewer';
@@ -825,8 +919,12 @@ export default function App() {
           </button>
         )}
 
-      {/* Mobile Bottom Navigation Bar (Matches Screenshot Pill Indicator) */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 dark:bg-[#0D1322]/95 backdrop-blur-md border-t border-slate-200 dark:border-[#1E293B] pb-safe">
+      {/* Mobile Bottom Navigation Bar (Hidden in Windows Desktop App) */}
+      <nav
+        className={`${
+          isDesktopApp ? 'hidden' : 'md:hidden'
+        } fixed bottom-0 left-0 right-0 z-30 bg-white/95 dark:bg-[#0D1322]/95 backdrop-blur-md border-t border-slate-200 dark:border-[#1E293B] pb-safe`}
+      >
         <div className="grid grid-cols-5 items-center h-[64px]">
           {navItems.map((item) => {
             const active = activeTab === item.id;
@@ -937,7 +1035,7 @@ export default function App() {
       {workspace.type !== 'none' && (
         <Suspense
           fallback={
-            <div className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-[#0A0F1A]/90 backdrop-blur-sm text-white">
+            <div className="fixed inset-x-0 bottom-0 top-[var(--pm-desktop-top,0px)] z-50 flex flex-col items-center justify-center gap-3 bg-[#0A0F1A]/90 backdrop-blur-sm text-white">
               <Loader2 className="w-8 h-8 animate-spin text-[#3B82F6]" />
               <span className="text-xs font-semibold tracking-wide">
                 {settings.language === 'bn' ? 'ওয়ার্কস্পেস লোড হচ্ছে...' : 'Loading workspace...'}
@@ -1272,6 +1370,19 @@ export default function App() {
         </div>
       )}
 
+      {/* Desktop Shortcuts & About Modals */}
+      <DesktopShortcutsModal
+        open={showShortcutsModal}
+        language={settings.language}
+        isDesktop={isDesktopApp}
+        onClose={() => setShowShortcutsModal(false)}
+      />
+      <DesktopAboutModal
+        open={showAboutModal}
+        language={settings.language}
+        appVersion={desktopBridge?.appVersion || '1.2.0'}
+        onClose={() => setShowAboutModal(false)}
+      />
     </div>
   );
 }

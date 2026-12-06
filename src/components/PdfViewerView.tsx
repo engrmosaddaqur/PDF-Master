@@ -71,6 +71,7 @@ import {
   shareBufferNativeOrWeb,
 } from '../services/deviceFileActions';
 import { usePdfPinchZoom } from '../hooks/usePdfPinchZoom';
+import type { WorkspaceCommandType } from '../services/desktopBridge';
 
 interface PdfViewerViewProps {
   doc: DocumentRecord;
@@ -1333,6 +1334,67 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     setReadingMode((m) => (m === 'normal' ? 'sepia' : m === 'sepia' ? 'night' : 'normal'));
   };
 
+  const viewerCommandRef = useRef<(cmd: WorkspaceCommandType) => void>(() => {});
+  viewerCommandRef.current = (cmd) => {
+    switch (cmd) {
+      case 'zoomIn':
+        setScale((s) => Math.min(4.0, Number((s + 0.15).toFixed(2))));
+        break;
+      case 'zoomOut':
+        setScale((s) => Math.max(0.35, Number((s - 0.15).toFixed(2))));
+        break;
+      case 'fitWidth':
+        handleFitWidth();
+        break;
+      case 'fitPage':
+        handleFitPage();
+        break;
+      case 'print':
+        void handlePrintPdf();
+        break;
+      case 'search':
+        setIsFullscreen(false);
+        setShowSearch(true);
+        break;
+      case 'rotate':
+        void handleRotateSave();
+        break;
+      case 'crop':
+        openCropModal();
+        break;
+      case 'share':
+        void handleShare();
+        break;
+      case 'saveCopy':
+        void saveBufferToDeviceStorage(doc.pdfBytes, doc.name, 'application/pdf');
+        break;
+      case 'viewContinuous':
+        setViewMode('continuous');
+        break;
+      case 'viewSingle':
+        setViewMode('single');
+        break;
+      case 'viewDouble':
+        setViewMode('double');
+        break;
+      case 'cycleReadingMode':
+        cycleReadingMode();
+        break;
+      case 'toggleFullscreen':
+        setIsFullscreen((v) => !v);
+        break;
+    }
+  };
+
+  useEffect(() => {
+    const onCmd = (e: Event) => {
+      const cmd = (e as CustomEvent<{ command?: WorkspaceCommandType }>).detail?.command;
+      if (cmd) viewerCommandRef.current(cmd);
+    };
+    window.addEventListener('pm-workspace-command', onCmd);
+    return () => window.removeEventListener('pm-workspace-command', onCmd);
+  }, []);
+
   const handleFormValueChange = useCallback(
     (name: string, patch: { value?: string; checked?: boolean }) => {
       setFormValues((prev) => {
@@ -1415,36 +1477,37 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     <div
       ref={viewerRootRef}
       style={{ touchAction: 'pan-x pan-y' }}
-      className={`fixed inset-0 z-40 flex flex-col ${
+      className={`fixed inset-x-0 bottom-0 top-[var(--pm-desktop-top,0px)] z-40 flex flex-col ${
         readingMode === 'night'
           ? 'bg-[#090D16]'
           : readingMode === 'sepia'
           ? 'bg-[#EDE3D2]'
-          : 'bg-[#F1F5F9] dark:bg-[#0B1120]'
+          : 'bg-[#E5E9F0] dark:bg-[#0D1118]'
       }`}
     >
       {/* Top Bar */}
       {!isFullscreen && (
-        <header className="flex items-center justify-between gap-2 px-3 py-2 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 shrink-0">
-          <div className="flex items-center gap-1 min-w-0">
+        <header className="flex items-center justify-between gap-2 px-3 py-2 md:py-1.5 bg-white/95 dark:bg-[#171B24] backdrop-blur-md border-b border-slate-200 dark:border-[#272F3D] shrink-0">
+          <div className="flex items-center gap-1.5 min-w-0">
             <button
               onClick={handleClose}
               aria-label="Back"
-              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="min-h-[44px] min-w-[44px] md:min-h-[32px] md:min-w-[32px] flex items-center justify-center rounded-xl md:rounded-[5px] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10"
             >
-              <ArrowLeft className="w-5 h-5" />
+              <ArrowLeft className="w-5 h-5 md:w-4 md:h-4" />
             </button>
-            <div className="min-w-0">
-              <h1 className="text-sm font-bold text-[#142B4A] dark:text-white truncate max-w-[160px] sm:max-w-xs">
+            <div className="min-w-0 md:flex md:items-center md:gap-3">
+              <h1 className="text-sm md:text-[13px] font-bold text-[#142B4A] dark:text-white truncate max-w-[160px] sm:max-w-xs">
                 {doc.name}
               </h1>
+              <span className="hidden md:inline-block h-4 w-px bg-slate-200 dark:bg-[#2B3342]" />
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
                   const parsed = parseInt(pageJumpInput, 10);
                   if (!Number.isNaN(parsed)) jumpToPage(parsed);
                 }}
-                className="flex items-center gap-1 text-[11px] font-mono-nums text-slate-500"
+                className="flex items-center gap-1 text-[11px] font-mono-nums text-slate-500 dark:text-slate-400"
               >
                 <span>{t.viewer.page}</span>
                 <input
@@ -1462,7 +1525,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
                     }
                   }}
                   aria-label="Jump to page number"
-                  className="w-11 px-1 py-0.5 text-center rounded bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-700"
+                  className="w-11 px-1 py-0.5 text-center rounded md:rounded-[4px] bg-slate-100 dark:bg-[#10141C] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-[#2C3546]"
                 />
                 <span>
                   {t.viewer.of} {doc.pageCount} · {Math.round(scale * 100)}%
@@ -1471,54 +1534,93 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-0.5 shrink-0 relative">
+          <div className="flex items-center gap-0.5 md:gap-1 shrink-0 relative">
+            {/* Desktop Quick Acrobat Buttons */}
+            <div className="hidden md:flex items-center gap-1 mr-1 pr-2 border-r border-slate-200 dark:border-[#2B3342]">
+              <button
+                type="button"
+                onClick={onOpenEditor}
+                className="h-[30px] px-2.5 rounded-[5px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[11.5px] font-semibold flex items-center gap-1.5 transition-colors"
+              >
+                <Edit3 className="w-3.5 h-3.5" />
+                <span>{t.viewer.editMode}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onOpenOrganizer}
+                className="h-[30px] px-2.5 rounded-[5px] border border-slate-200 dark:border-[#2C3546] bg-slate-50 dark:bg-[#1E2430] hover:bg-slate-100 dark:hover:bg-[#262E3D] text-[11.5px] font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition-colors"
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>{t.viewer.organize}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void saveBufferToDeviceStorage(doc.pdfBytes, doc.name, 'application/pdf')}
+                title={t.viewer.saveToLocalStorage}
+                className="h-[30px] px-2.5 rounded-[5px] border border-slate-200 dark:border-[#2C3546] bg-slate-50 dark:bg-[#1E2430] hover:bg-slate-100 dark:hover:bg-[#262E3D] text-[11.5px] font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition-colors"
+              >
+                <HardDriveDownload className="w-3.5 h-3.5 text-[#2563EB]" />
+                <span>{language === 'bn' ? 'সেভ অ্যাজ' : 'Save As'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handlePrintPdf()}
+                disabled={printingPdf}
+                title={language === 'bn' ? 'প্রিন্ট পিডিএফ' : 'Print PDF'}
+                className="h-[30px] px-2.5 rounded-[5px] border border-slate-200 dark:border-[#2C3546] bg-slate-50 dark:bg-[#1E2430] hover:bg-slate-100 dark:hover:bg-[#262E3D] text-[11.5px] font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition-colors disabled:opacity-50"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>{language === 'bn' ? 'প্রিন্ট' : 'Print'}</span>
+              </button>
+            </div>
+
             <button
               onClick={() => setShowNavDrawer(true)}
               aria-label={t.viewer.outline}
-              className="min-h-[42px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="min-h-[42px] min-w-[40px] md:min-h-[30px] md:min-w-[30px] flex items-center justify-center rounded-xl md:rounded-[5px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10"
             >
-              <ListTree className="w-5 h-5" />
+              <ListTree className="w-5 h-5 md:w-4 md:h-4" />
             </button>
             <button
               onClick={() => setShowSearch((v) => !v)}
               aria-label="Search PDF"
-              className={`min-h-[42px] min-w-[40px] flex items-center justify-center rounded-xl transition-colors ${
+              className={`min-h-[42px] min-w-[40px] md:min-h-[30px] md:min-w-[30px] flex items-center justify-center rounded-xl md:rounded-[5px] transition-colors ${
                 showSearch
                   ? 'bg-[#2563EB]/10 text-[#2563EB]'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10'
               }`}
             >
-              <Search className="w-5 h-5" />
+              <Search className="w-5 h-5 md:w-4 md:h-4" />
             </button>
             <button
               onClick={toggleBookmark}
               aria-label={t.viewer.bookmark}
-              className={`min-h-[42px] min-w-[40px] flex items-center justify-center rounded-xl transition-colors ${
+              className={`min-h-[42px] min-w-[40px] md:min-h-[30px] md:min-w-[30px] flex items-center justify-center rounded-xl md:rounded-[5px] transition-colors ${
                 isCurrentBookmarked
                   ? 'text-[#2563EB]'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10'
               }`}
             >
-              <Bookmark className={`w-5 h-5 ${isCurrentBookmarked ? 'fill-current' : ''}`} />
+              <Bookmark className={`w-5 h-5 md:w-4 md:h-4 ${isCurrentBookmarked ? 'fill-current' : ''}`} />
             </button>
             <button
               onClick={() => setIsFullscreen(true)}
               aria-label="Fullscreen"
-              className="min-h-[42px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="min-h-[42px] min-w-[40px] md:min-h-[30px] md:min-w-[30px] flex items-center justify-center rounded-xl md:rounded-[5px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10"
             >
-              <Maximize2 className="w-5 h-5" />
+              <Maximize2 className="w-5 h-5 md:w-4 md:h-4" />
             </button>
             <button
               onClick={() => setShowMoreMenu((v) => !v)}
               aria-label={t.viewer.moreOptions}
               aria-expanded={showMoreMenu}
-              className={`min-h-[42px] min-w-[40px] flex items-center justify-center rounded-xl transition-colors ${
+              className={`min-h-[42px] min-w-[40px] md:min-h-[30px] md:min-w-[30px] flex items-center justify-center rounded-xl md:rounded-[5px] transition-colors ${
                 showMoreMenu
                   ? 'bg-[#2563EB]/15 text-[#2563EB]'
-                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10'
               }`}
             >
-              <MoreVertical className="w-5 h-5" />
+              <MoreVertical className="w-5 h-5 md:w-4 md:h-4" />
             </button>
 
             {showMoreMenu && (
@@ -1527,7 +1629,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
                   className="fixed inset-0 z-40"
                   onClick={() => setShowMoreMenu(false)}
                 />
-                <div className="absolute right-0 top-12 z-50 w-60 rounded-2xl bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] shadow-2xl py-1.5 overflow-hidden">
+                <div className="absolute right-0 top-10 md:top-9 z-50 w-60 rounded-xl md:rounded-lg bg-white dark:bg-[#171B24] border border-slate-200 dark:border-[#2C3546] shadow-2xl py-1.5 overflow-hidden">
                   <button
                     type="button"
                     onClick={() => {
@@ -1753,8 +1855,8 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
 
       {/* Secondary Reading Controls */}
       {!isFullscreen && (
-        <div className="flex items-center gap-1.5 px-3 py-1.5 bg-white/85 dark:bg-slate-900/85 border-b border-slate-200 dark:border-slate-800 overflow-x-auto no-scrollbar shrink-0">
-          <div className="flex items-center bg-slate-100 dark:bg-slate-800 rounded-lg p-0.5 shrink-0">
+        <div className="flex items-center gap-1.5 px-3 py-1.5 md:py-1 bg-[#F8FAFC] dark:bg-[#141821] border-b border-slate-200 dark:border-[#272F3D] overflow-x-auto no-scrollbar shrink-0">
+          <div className="flex items-center bg-slate-100 dark:bg-[#1D232E] border border-slate-200/80 dark:border-[#2C3546] rounded-lg md:rounded-[5px] p-0.5 shrink-0">
             <button
               onClick={() => setViewMode('continuous')}
               className={`px-2.5 py-1 rounded-md text-xs font-semibold whitespace-nowrap ${

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, dialog, ipcMain } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, screen } = require('electron');
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
@@ -80,6 +80,43 @@ function saveDesktopPrefs(patch) {
   }
 }
 
+function getSafeWindowBounds(saved) {
+  const defaults = { width: 1280, height: 840 };
+  if (!saved || typeof saved !== 'object') return defaults;
+  const width = Math.max(640, Number(saved.width) || defaults.width);
+  const height = Math.max(560, Number(saved.height) || defaults.height);
+  if (typeof saved.x === 'number' && typeof saved.y === 'number') {
+    try {
+      const display = screen.getDisplayMatching({
+        x: saved.x,
+        y: saved.y,
+        width,
+        height,
+      });
+      const area = display.workArea;
+      const inView =
+        saved.x < area.x + area.width - 80 &&
+        saved.x + width > area.x + 80 &&
+        saved.y < area.y + area.height - 60 &&
+        saved.y + height > area.y + 40;
+      if (inView) {
+        return { width, height, x: saved.x, y: saved.y };
+      }
+    } catch {
+      // Fallback to centered window
+    }
+  }
+  return { width, height };
+}
+
+function emitWindowState() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('pm-window-state', {
+    isMaximized: mainWindow.isMaximized(),
+    isFullscreen: mainWindow.isFullScreen(),
+  });
+}
+
 function extractPdfPathFromArgs(argv) {
   if (!Array.isArray(argv)) return null;
   for (const rawArg of argv) {
@@ -110,6 +147,29 @@ function readPdfPayload(filePath) {
   } catch {
     return null;
   }
+}
+
+async function openPdfViaDialog() {
+  if (!mainWindow || mainWindow.isDestroyed()) return { canceled: true };
+  const isBn = currentLanguage === 'bn';
+  const prefs = loadDesktopPrefs();
+  const defaultPath =
+    prefs.lastOpenDir && fs.existsSync(prefs.lastOpenDir)
+      ? prefs.lastOpenDir
+      : app.getPath('documents');
+  const res = await dialog.showOpenDialog(mainWindow, {
+    title: isBn ? 'পিডিএফ ফাইল খুলুন' : 'Open PDF File',
+    defaultPath,
+    filters: [{ name: 'PDF Documents', extensions: ['pdf'] }],
+    properties: ['openFile'],
+  });
+  if (res.canceled || !res.filePaths[0]) {
+    return { canceled: true };
+  }
+  saveDesktopPrefs({ lastOpenDir: path.dirname(res.filePaths[0]) });
+  const payload = readPdfPayload(res.filePaths[0]);
+  if (!payload) return { canceled: true };
+  return { canceled: false, name: payload.name, bytes: payload.bytes };
 }
 
 function listenOnPort(server, port) {
@@ -194,91 +254,31 @@ async function startStaticServer() {
   return serverUrl;
 }
 
-function buildAppMenu() {
-  const shortVer = APP_VERSION.split('.').slice(0, 2).join('.');
-  const isBn = currentLanguage === 'bn';
-  const sendAction = (action) => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('pm-desktop-action', action);
-    }
-  };
+function configureNativeMenu() {
+  // Windows uses our integrated Adobe Acrobat-style custom Title Bar + Menu Bar.
+  if (process.platform !== 'darwin') {
+    Menu.setApplicationMenu(null);
+    return;
+  }
   const template = [
     {
-      label: isBn ? 'ফাইল' : 'File',
+      label: 'PDF MASTER',
       submenu: [
-        {
-          label: isBn ? 'পিডিএফ খুলুন...' : 'Open PDF...',
-          accelerator: 'CmdOrCtrl+O',
-          click: async () => {
-            if (!mainWindow) return;
-            const prefs = loadDesktopPrefs();
-            const defaultPath =
-              prefs.lastOpenDir && fs.existsSync(prefs.lastOpenDir)
-                ? prefs.lastOpenDir
-                : app.getPath('documents');
-            const res = await dialog.showOpenDialog(mainWindow, {
-              title: isBn ? 'পিডিএফ ফাইল খুলুন' : 'Open PDF File',
-              defaultPath,
-              filters: [{ name: 'PDF Documents', extensions: ['pdf'] }],
-              properties: ['openFile'],
-            });
-            if (!res.canceled && res.filePaths[0]) {
-              saveDesktopPrefs({ lastOpenDir: path.dirname(res.filePaths[0]) });
-              const payload = readPdfPayload(res.filePaths[0]);
-              if (payload) {
-                mainWindow.webContents.send('pm-open-external-pdf', payload);
-              }
-            }
-          },
-        },
-        {
-          label: isBn ? 'নতুন ডকুমেন্ট তৈরি' : 'New Word Document',
-          accelerator: 'CmdOrCtrl+N',
-          click: () => sendAction('wordCreator'),
-        },
-        {
-          label: isBn ? 'ডকুমেন্ট স্ক্যান' : 'Scan Document',
-          click: () => sendAction('scanner'),
-        },
-        {
-          label: isBn ? 'OCR টেক্সট' : 'OCR Text',
-          click: () => sendAction('ocr'),
-        },
+        { role: 'about' },
         { type: 'separator' },
-        { role: 'quit', label: isBn ? 'বন্ধ করুন' : 'Exit' },
+        { role: 'quit' },
       ],
     },
     {
-      label: isBn ? 'ভিউ' : 'View',
+      label: 'Edit',
       submenu: [
-        { role: 'reload', label: isBn ? 'রিলোড' : 'Reload' },
-        { role: 'forceReload', label: isBn ? 'ফোর্স রিলোড' : 'Force Reload' },
-        { role: 'togglefullscreen', label: isBn ? 'পূর্ণ স্ক্রিন' : 'Toggle Full Screen' },
+        { role: 'undo' },
+        { role: 'redo' },
         { type: 'separator' },
-        { role: 'toggleDevTools', label: isBn ? 'ডেভেলপার টুলস' : 'Toggle Developer Tools' },
-      ],
-    },
-    {
-      label: isBn ? 'সহায়তা' : 'Help',
-      submenu: [
-        {
-          label: isBn ? 'সেটিংস' : 'Settings',
-          accelerator: 'CmdOrCtrl+,',
-          click: () => sendAction('settings'),
-        },
-        { type: 'separator' },
-        {
-          label: isBn ? `PDF MASTER v${shortVer} সম্পর্কে` : `About PDF MASTER v${shortVer}`,
-          click: () => {
-            if (!mainWindow) return;
-            dialog.showMessageBox(mainWindow, {
-              type: 'info',
-              title: 'About PDF MASTER',
-              message: `PDF MASTER v${APP_VERSION}`,
-              detail: 'Developed by Mosaddaq\nEverything PDF. One Powerful App.',
-            });
-          },
-        },
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+        { role: 'selectAll' },
       ],
     },
   ];
@@ -290,16 +290,20 @@ async function createMainWindow() {
     await startStaticServer();
   }
 
+  const prefs = loadDesktopPrefs();
+  const initialBounds = getSafeWindowBounds(prefs.windowBounds);
   const iconPath = path.join(__dirname, 'icon.png');
+
   mainWindow = new BrowserWindow({
-    width: 1220,
-    height: 820,
-    minWidth: 420,
-    minHeight: 600,
+    ...initialBounds,
+    minWidth: 640,
+    minHeight: 560,
+    frame: false,
+    autoHideMenuBar: true,
+    show: false,
     title: 'PDF MASTER',
     ...(fs.existsSync(iconPath) ? { icon: iconPath } : {}),
-    backgroundColor: '#0A0F1A',
-    autoHideMenuBar: false,
+    backgroundColor: '#1B1F26',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -308,7 +312,66 @@ async function createMainWindow() {
     },
   });
 
+  mainWindow.once('ready-to-show', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (prefs.windowBounds && prefs.windowBounds.isMaximized) {
+      mainWindow.maximize();
+    }
+    mainWindow.show();
+    emitWindowState();
+  });
+
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || !mainWindow || mainWindow.isDestroyed()) return;
+    if (input.key === 'F11') {
+      event.preventDefault();
+      mainWindow.setFullScreen(!mainWindow.isFullScreen());
+      emitWindowState();
+    } else if (
+      input.key === 'F12' ||
+      ((input.control || input.meta) && input.shift && input.key.toLowerCase() === 'i')
+    ) {
+      event.preventDefault();
+      mainWindow.webContents.toggleDevTools();
+    } else if (
+      (input.control || input.meta) &&
+      input.shift &&
+      input.key.toLowerCase() === 'r'
+    ) {
+      event.preventDefault();
+      mainWindow.webContents.reloadIgnoringCache();
+    }
+  });
+
+  let boundsTimer = null;
+  const scheduleBoundsSave = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (boundsTimer) clearTimeout(boundsTimer);
+    boundsTimer = setTimeout(() => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      const isMaximized = mainWindow.isMaximized();
+      const prev = loadDesktopPrefs().windowBounds || {};
+      const nextBounds = isMaximized
+        ? { ...prev, isMaximized: true }
+        : { ...mainWindow.getNormalBounds(), isMaximized: false };
+      saveDesktopPrefs({ windowBounds: nextBounds });
+    }, 250);
+  };
+
+  mainWindow.on('maximize', () => {
+    emitWindowState();
+    scheduleBoundsSave();
+  });
+  mainWindow.on('unmaximize', () => {
+    emitWindowState();
+    scheduleBoundsSave();
+  });
+  mainWindow.on('enter-full-screen', emitWindowState);
+  mainWindow.on('leave-full-screen', emitWindowState);
+  mainWindow.on('resize', scheduleBoundsSave);
+  mainWindow.on('move', scheduleBoundsSave);
 
   let retriedLoad = false;
   mainWindow.webContents.on('did-fail-load', () => {
@@ -327,10 +390,11 @@ async function createMainWindow() {
     }
   });
 
-  buildAppMenu();
+  configureNativeMenu();
   await mainWindow.loadURL(serverUrl);
 
   mainWindow.on('closed', () => {
+    if (boundsTimer) clearTimeout(boundsTimer);
     mainWindow = null;
   });
 }
@@ -371,7 +435,62 @@ if (!gotLock) {
 
     ipcMain.handle('pm:set-language', (_event, lang) => {
       currentLanguage = lang === 'bn' ? 'bn' : 'en';
-      buildAppMenu();
+      return { ok: true };
+    });
+
+    ipcMain.handle('pm:set-theme-background', (_event, isDark) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setBackgroundColor(isDark ? '#14171D' : '#F3F4F6');
+      }
+      return { ok: true };
+    });
+
+    ipcMain.handle('pm:window-minimize', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.minimize();
+      }
+      return { ok: true };
+    });
+
+    ipcMain.handle('pm:window-toggle-maximize', () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return { isMaximized: false };
+      if (mainWindow.isMaximized()) {
+        mainWindow.unmaximize();
+      } else {
+        mainWindow.maximize();
+      }
+      emitWindowState();
+      return { isMaximized: mainWindow.isMaximized() };
+    });
+
+    ipcMain.handle('pm:window-close', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.close();
+      }
+      return { ok: true };
+    });
+
+    ipcMain.handle('pm:window-state', () => ({
+      isMaximized: mainWindow && !mainWindow.isDestroyed() ? mainWindow.isMaximized() : false,
+      isFullscreen: mainWindow && !mainWindow.isDestroyed() ? mainWindow.isFullScreen() : false,
+    }));
+
+    ipcMain.handle('pm:open-pdf-dialog', async () => openPdfViaDialog());
+
+    ipcMain.handle('pm:shell-action', (_event, action) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return { ok: false };
+      if (action === 'reload') {
+        mainWindow.webContents.reload();
+      } else if (action === 'forceReload') {
+        mainWindow.webContents.reloadIgnoringCache();
+      } else if (action === 'toggleFullscreen') {
+        mainWindow.setFullScreen(!mainWindow.isFullScreen());
+        emitWindowState();
+      } else if (action === 'toggleDevTools') {
+        mainWindow.webContents.toggleDevTools();
+      } else if (action === 'quit') {
+        app.quit();
+      }
       return { ok: true };
     });
 
