@@ -102,7 +102,10 @@ import {
 } from './EditorLayerPanel';
 import { usePdfPinchZoom } from '../hooks/usePdfPinchZoom';
 import { createEmptyEditorState, useEditorHistory } from '../hooks/useEditorHistory';
-import type { WorkspaceCommandType } from '../services/desktopBridge';
+import {
+  emitWorkspaceTelemetry,
+  type WorkspaceCommandType,
+} from '../services/desktopBridge';
 
 interface PdfEditorViewProps {
   doc: DocumentRecord;
@@ -3010,14 +3013,41 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     setScale(next);
   };
 
-  const editorCommandRef = useRef<(cmd: WorkspaceCommandType) => void>(() => {});
-  editorCommandRef.current = (cmd) => {
+  useEffect(() => {
+    emitWorkspaceTelemetry({
+      currentPage: pageNumber,
+      pageCount: doc.pageCount,
+      scale,
+      viewMode: 'single',
+      readingMode: 'normal',
+      pageWidthPt: pageSize.width,
+      pageHeightPt: pageSize.height,
+      hasUnsavedChanges,
+    });
+  }, [
+    pageNumber,
+    doc.pageCount,
+    scale,
+    pageSize.width,
+    pageSize.height,
+    hasUnsavedChanges,
+  ]);
+
+  const editorCommandRef = useRef<
+    (cmd: WorkspaceCommandType, payload?: { scale?: number }) => void
+  >(() => {});
+  editorCommandRef.current = (cmd, payload) => {
     switch (cmd) {
       case 'zoomIn':
         setScale((s) => Math.min(4.0, Number((s + 0.15).toFixed(2))));
         break;
       case 'zoomOut':
         setScale((s) => Math.max(0.4, Number((s - 0.15).toFixed(2))));
+        break;
+      case 'setScale':
+        if (typeof payload?.scale === 'number' && !Number.isNaN(payload.scale)) {
+          setScale(Math.max(0.4, Math.min(3.5, Number(payload.scale.toFixed(2)))));
+        }
         break;
       case 'fitWidth':
         handleFitWidth();
@@ -3034,13 +3064,18 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       case 'redo':
         handleRedo();
         break;
+      case 'openProperties':
+        window.dispatchEvent(new CustomEvent('pm-open-properties'));
+        break;
     }
   };
 
   useEffect(() => {
     const onCmd = (e: Event) => {
-      const cmd = (e as CustomEvent<{ command?: WorkspaceCommandType }>).detail?.command;
-      if (cmd) editorCommandRef.current(cmd);
+      const detail = (
+        e as CustomEvent<{ command?: WorkspaceCommandType; payload?: { scale?: number } }>
+      ).detail;
+      if (detail?.command) editorCommandRef.current(detail.command, detail.payload);
     };
     window.addEventListener('pm-workspace-command', onCmd);
     return () => window.removeEventListener('pm-workspace-command', onCmd);
@@ -3658,10 +3693,10 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     <div
       ref={editorRootRef}
       style={{ touchAction: 'pan-x pan-y' }}
-      className="fixed inset-x-0 bottom-0 top-[var(--pm-desktop-top,0px)] z-40 flex flex-col bg-[#E2E8F0] dark:bg-[#0D1118]"
+      className="fixed inset-x-0 bottom-[var(--pm-desktop-bottom,0px)] top-[var(--pm-desktop-top,0px)] z-40 flex flex-col bg-[#E2E8F0] dark:bg-[#0D1118]"
     >
       {/* Header */}
-      <header className="flex items-center justify-between gap-2 px-3 py-2 md:py-1.5 bg-white dark:bg-[#171B24] border-b border-slate-200 dark:border-[#272F3D] shrink-0">
+      <header className="flex items-center justify-between gap-2 px-3 py-2 md:py-1 md:h-[40px] bg-white dark:bg-[#171B24] border-b border-slate-200 dark:border-[#272F3D] shrink-0">
         <div className="flex items-center gap-1.5 min-w-0">
           <button
             onClick={handleRequestClose}

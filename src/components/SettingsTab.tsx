@@ -535,7 +535,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             <strong className="font-semibold text-slate-900 dark:text-white">Mosaddaq</strong>
           </span>
           <span className="font-mono-nums text-slate-500 dark:text-slate-400">
-            Version {typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.2.0'}
+            Version {typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.0'}
           </span>
         </div>
       </section>

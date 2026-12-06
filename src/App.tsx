@@ -67,11 +67,16 @@ import {
 import { OfflineIndicator } from './components/PWAComponents';
 import { DesktopAcrobatChrome } from './components/DesktopAcrobatChrome';
 import { DesktopAcrobatToolbar } from './components/DesktopAcrobatToolbar';
+import { DesktopAcrobatStatusBar } from './components/DesktopAcrobatStatusBar';
 import {
   DesktopAboutModal,
+  DesktopCommandPaletteModal,
+  DesktopDocumentPropertiesModal,
   DesktopShortcutsModal,
 } from './components/DesktopAcrobatDialogs';
 import {
+  type ActiveWorkspaceTelemetry,
+  type DesktopTabItem,
   dispatchWorkspaceCommand,
   getDesktopBridge,
   isElectronDesktop,
@@ -121,12 +126,22 @@ export default function App() {
   const [pickSearch, setPickSearch] = useState('');
   const [appToast, setAppToast] = useState<AppToastDetail | null>(null);
   const [loadingVault, setLoadingVault] = useState(true);
-  const [externalDoc, setExternalDoc] = useState<DocumentRecord | null>(null);
+  const [externalDocsById, setExternalDocsById] = useState<Record<string, DocumentRecord>>({});
+  const [diskPathsByDocId, setDiskPathsByDocId] = useState<Record<string, string>>({});
+  const [openTabs, setOpenTabs] = useState<DesktopTabItem[]>([]);
+  const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  const [workspaceTelemetry, setWorkspaceTelemetry] = useState<ActiveWorkspaceTelemetry | null>(
+    null
+  );
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [showAboutModal, setShowAboutModal] = useState(false);
+  const [showPropertiesModal, setShowPropertiesModal] = useState(false);
+  const [showCommandPalette, setShowCommandPalette] = useState(false);
+  const [isDragOverDropzone, setIsDragOverDropzone] = useState(false);
   const [isDarkResolved, setIsDarkResolved] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const pendingImportTargetRef = useRef<'viewer' | 'editor' | 'organizer'>('viewer');
+  const dragCounterRef = useRef(0);
 
   const isDesktopApp = isElectronDesktop();
   const desktopBridge = getDesktopBridge();
@@ -228,6 +243,159 @@ export default function App() {
     });
   };
 
+  const getTabIdForWorkspace = (ws: ActiveWorkspace): string => {
+    if (ws.type === 'viewer' || ws.type === 'editor' || ws.type === 'organizer') {
+      return `doc_${ws.docId}`;
+    }
+    if (ws.type === 'toolRunner') return `tool_${ws.toolId}`;
+    return `ws_${ws.type}`;
+  };
+
+  const resolveTabTitle = (ws: ActiveWorkspace, explicitTitle?: string): string => {
+    if (explicitTitle) return explicitTitle;
+    if ('docId' in ws && ws.docId) {
+      const found = externalDocsById[ws.docId] || docs.find((d) => d.id === ws.docId);
+      if (found) return found.name;
+    }
+    const isBn = settings.language === 'bn';
+    switch (ws.type) {
+      case 'scanner':
+        return isBn ? 'ডকুমেন্ট স্ক্যানার' : 'Scanner';
+      case 'ocr':
+        return isBn ? 'OCR টেক্সট' : 'OCR Text';
+      case 'wordCreator':
+        return isBn ? 'নতুন ডকুমেন্ট' : 'Word Studio';
+      case 'compare':
+        return isBn ? 'ফাইল তুলনা' : 'Compare Files';
+      case 'toolRunner':
+        return `PDF Tool (${ws.toolId})`;
+      default:
+        return 'PDF Master';
+    }
+  };
+
+  const tabToWorkspace = (tab: DesktopTabItem): ActiveWorkspace => {
+    switch (tab.workspaceType) {
+      case 'viewer':
+        return { type: 'viewer', docId: tab.docId || '' };
+      case 'editor':
+        return { type: 'editor', docId: tab.docId || '' };
+      case 'organizer':
+        return { type: 'organizer', docId: tab.docId || '' };
+      case 'toolRunner':
+        return { type: 'toolRunner', toolId: tab.toolId || 'merge' };
+      case 'scanner':
+        return { type: 'scanner' };
+      case 'ocr':
+        return { type: 'ocr', docId: tab.docId };
+      case 'wordCreator':
+        return { type: 'wordCreator' };
+      case 'compare':
+        return { type: 'compare' };
+    }
+  };
+
+  const openWorkspaceInTab = (
+    ws: ActiveWorkspace,
+    explicitTitle?: string,
+    diskPath?: string
+  ) => {
+    if (ws.type === 'none') {
+      setWorkspace({ type: 'none' });
+      setActiveTabId(null);
+      setWorkspaceTelemetry(null);
+      return;
+    }
+    const tabId = getTabIdForWorkspace(ws);
+    const title = resolveTabTitle(ws, explicitTitle);
+    const wsDocId = 'docId' in ws ? ws.docId : undefined;
+    const wsToolId = ws.type === 'toolRunner' ? ws.toolId : undefined;
+    const wsType = ws.type;
+
+    setOpenTabs((prev) => {
+      const exists = prev.some((tab) => tab.id === tabId);
+      if (exists) {
+        return prev.map((tab) =>
+          tab.id === tabId
+            ? {
+                ...tab,
+                title,
+                docId: wsDocId,
+                workspaceType: wsType,
+                toolId: wsToolId,
+                filePath: diskPath || tab.filePath,
+                dirty: wsType === 'editor' ? tab.dirty : false,
+              }
+            : tab
+        );
+      }
+      const nextTab: DesktopTabItem = {
+        id: tabId,
+        title,
+        docId: wsDocId,
+        workspaceType: wsType,
+        toolId: wsToolId,
+        filePath: diskPath,
+        dirty: false,
+      };
+      return [...prev, nextTab].slice(-12);
+    });
+    setActiveTabId(tabId);
+    setWorkspace(ws);
+    if (ws.type !== 'viewer' && ws.type !== 'editor') {
+      setWorkspaceTelemetry(null);
+    }
+  };
+
+  const handleSelectDocumentTab = (tabId: string) => {
+    const found = openTabs.find((tab) => tab.id === tabId);
+    if (!found) return;
+    setActiveTabId(tabId);
+    setWorkspace(tabToWorkspace(found));
+    if (found.workspaceType !== 'viewer' && found.workspaceType !== 'editor') {
+      setWorkspaceTelemetry(null);
+    }
+  };
+
+  const handleCloseDocumentTab = (tabId: string) => {
+    const idx = openTabs.findIndex((tab) => tab.id === tabId);
+    const closingTab = idx >= 0 ? openTabs[idx] : undefined;
+    const remaining = openTabs.filter((tab) => tab.id !== tabId);
+    setOpenTabs(remaining);
+
+    if (closingTab?.docId && closingTab.docId.startsWith('ext_')) {
+      const extId = closingTab.docId;
+      setExternalDocsById((prev) => {
+        const copy = { ...prev };
+        delete copy[extId];
+        return copy;
+      });
+      setDiskPathsByDocId((prev) => {
+        const copy = { ...prev };
+        delete copy[extId];
+        return copy;
+      });
+    }
+
+    if (activeTabId === tabId) {
+      if (remaining.length > 0) {
+        const fallback = remaining[Math.max(0, idx - 1)] || remaining[0];
+        setActiveTabId(fallback.id);
+        setWorkspace(tabToWorkspace(fallback));
+      } else {
+        setActiveTabId(null);
+        setWorkspace({ type: 'none' });
+        setWorkspaceTelemetry(null);
+      }
+    }
+  };
+
+  const handleCloseAllTabsToHome = () => {
+    setActiveTabId(null);
+    setWorkspace({ type: 'none' });
+    setWorkspaceTelemetry(null);
+  };
+
   const upsertDoc = async (doc: DocumentRecord) => {
     await saveDocument(doc);
     setDocs((prev) => {
@@ -235,9 +403,14 @@ export default function App() {
       const next = exists ? prev.map((d) => (d.id === doc.id ? doc : d)) : [doc, ...prev];
       return next.sort((a, b) => b.updatedAt - a.updatedAt);
     });
+    setOpenTabs((prev) =>
+      prev.map((tab) =>
+        tab.docId === doc.id ? { ...tab, title: doc.name, dirty: false } : tab
+      )
+    );
   };
 
-  const openExternalPdfBuffer = async (name: string, buf: ArrayBuffer) => {
+  const openExternalPdfBuffer = async (name: string, buf: ArrayBuffer, diskPath?: string) => {
     try {
       const info = await getPdfDocumentInfo(buf).catch(() => ({ pageCount: 1 }));
       const safePageCount = Math.max(1, info.pageCount || 1);
@@ -267,8 +440,11 @@ export default function App() {
           },
         ],
       };
-      setExternalDoc(record);
-      setWorkspace({ type: 'viewer', docId: record.id });
+      setExternalDocsById((prev) => ({ ...prev, [record.id]: record }));
+      if (diskPath) {
+        setDiskPathsByDocId((prev) => ({ ...prev, [record.id]: diskPath }));
+      }
+      openWorkspaceInTab({ type: 'viewer', docId: record.id }, record.name, diskPath);
     } catch (err) {
       console.error('Failed to open external PDF:', err);
       emitAppToast({
@@ -291,7 +467,11 @@ export default function App() {
       updatedAt: Date.now(),
     };
     await upsertDoc(persisted);
-    setExternalDoc(null);
+    setExternalDocsById((prev) => {
+      const copy = { ...prev };
+      delete copy[doc.id];
+      return copy;
+    });
     return persisted;
   };
 
@@ -347,42 +527,32 @@ export default function App() {
       return null;
     };
 
-    const desktopBridge = (
-      window as unknown as {
-        desktopPdfBridge?: {
-          consumePendingPdf?: () => Promise<{ name: string; bytes: unknown } | null>;
-          onOpenExternalPdf?: (
-            cb: (payload: { name: string; bytes: unknown }) => void
-          ) => () => void;
-          onDesktopAction?: (cb: (action: string) => void) => () => void;
-        };
-      }
-    ).desktopPdfBridge;
+    const bridge = desktopBridge;
 
-    if (desktopBridge?.consumePendingPdf) {
-      void desktopBridge.consumePendingPdf().then((payload) => {
+    if (bridge?.consumePendingPdf) {
+      void bridge.consumePendingPdf().then((payload) => {
         const buf = toArrayBufferSafe(payload?.bytes);
         if (buf && buf.byteLength > 0) {
-          void openExternalPdfBuffer(payload?.name || 'document.pdf', buf);
+          void openExternalPdfBuffer(payload?.name || 'document.pdf', buf, payload?.filePath);
         }
       });
     }
-    const unsubDesktop = desktopBridge?.onOpenExternalPdf?.((payload) => {
+    const unsubDesktop = bridge?.onOpenExternalPdf?.((payload) => {
       const buf = toArrayBufferSafe(payload?.bytes);
       if (buf && buf.byteLength > 0) {
-        void openExternalPdfBuffer(payload?.name || 'document.pdf', buf);
+        void openExternalPdfBuffer(payload?.name || 'document.pdf', buf, payload?.filePath);
       }
     });
-    const unsubDesktopAction = desktopBridge?.onDesktopAction?.((action) => {
+    const unsubDesktopAction = bridge?.onDesktopAction?.((action) => {
       if (action === 'wordCreator') {
         setCreatorTemplateHtml(undefined);
-        setWorkspace({ type: 'wordCreator' });
+        openWorkspaceInTab({ type: 'wordCreator' });
       } else if (action === 'scanner') {
-        setWorkspace({ type: 'scanner' });
+        openWorkspaceInTab({ type: 'scanner' });
       } else if (action === 'ocr') {
-        setWorkspace({ type: 'ocr' });
+        openWorkspaceInTab({ type: 'ocr' });
       } else if (action === 'settings') {
-        setWorkspace({ type: 'none' });
+        handleCloseAllTabsToHome();
         setActiveTab('settings');
       }
     });
@@ -413,15 +583,27 @@ export default function App() {
     };
   }, []);
 
-  const handleImportPdfs = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []);
-    const targetWorkspace = pendingImportTargetRef.current;
-    pendingImportTargetRef.current = 'viewer';
-    if (!files.length) return;
-    setShowFabSheet(false);
-
+  const importFileList = async (
+    files: File[],
+    targetWorkspace: 'viewer' | 'editor' | 'organizer' = 'viewer'
+  ) => {
     for (const file of files) {
       try {
+        const isPdf =
+          file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+        if (!isPdf) {
+          if (file.type.startsWith('image/')) {
+            openWorkspaceInTab({ type: 'toolRunner', toolId: 'imagesToPdf' });
+            emitAppToast({
+              message:
+                settings.language === 'bn'
+                  ? 'ছবি থেকে পিডিএফ টুল খোলা হয়েছে — আপনার ছবি নির্বাচন করুন।'
+                  : 'Opened Images to PDF converter — select your image(s).',
+              variant: 'info',
+            });
+          }
+          continue;
+        }
         const buf = await file.arrayBuffer();
         const info = await getPdfDocumentInfo(buf).catch(() => ({ pageCount: 1 }));
         const thumb = await renderPageThumbnail(buf, 1, 200).catch(() => undefined);
@@ -452,8 +634,8 @@ export default function App() {
           ],
         };
         await upsertDoc(record);
-        if (files.length === 1) {
-          setWorkspace({ type: targetWorkspace, docId: record.id });
+        if (files.length === 1 || file === files[files.length - 1]) {
+          openWorkspaceInTab({ type: targetWorkspace, docId: record.id }, record.name);
         }
         emitAppToast({
           message:
@@ -473,6 +655,15 @@ export default function App() {
         });
       }
     }
+  };
+
+  const handleImportPdfs = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    const targetWorkspace = pendingImportTargetRef.current;
+    pendingImportTargetRef.current = 'viewer';
+    if (!files.length) return;
+    setShowFabSheet(false);
+    await importFileList(files, targetWorkspace);
     e.target.value = '';
   };
 
@@ -529,7 +720,7 @@ export default function App() {
         mime: 'application/pdf',
       },
     });
-    setWorkspace({ type: 'viewer', docId: record.id });
+    openWorkspaceInTab({ type: 'viewer', docId: record.id }, record.name);
   };
 
   const handleDuplicateDoc = async (doc: DocumentRecord) => {
@@ -627,7 +818,36 @@ export default function App() {
   const openDocumentInViewer = async (doc: DocumentRecord) => {
     const touched = { ...doc, lastOpenedAt: Date.now() };
     await upsertDoc(touched);
-    setWorkspace({ type: 'viewer', docId: doc.id });
+    openWorkspaceInTab({ type: 'viewer', docId: doc.id }, doc.name);
+  };
+
+  const handleOpenRecentDiskFile = async (filePath: string) => {
+    if (!desktopBridge?.openRecentFile) return;
+    try {
+      const res = await desktopBridge.openRecentFile(filePath);
+      if (!res.ok || !res.bytes) {
+        emitAppToast({
+          message:
+            settings.language === 'bn'
+              ? 'ফাইলটি আর ডিস্কে পাওয়া যাচ্ছে না।'
+              : 'Recent file is no longer available on disk.',
+          variant: 'error',
+        });
+        return;
+      }
+      const buf = toArrayBufferFromDesktopBytes(res.bytes);
+      if (buf && buf.byteLength > 0) {
+        await openExternalPdfBuffer(res.name || 'document.pdf', buf, res.filePath || filePath);
+      }
+    } catch {
+      emitAppToast({
+        message:
+          settings.language === 'bn'
+            ? 'রিসেন্ট ফাইলটি খোলা যায়নি।'
+            : 'Unable to open recent file.',
+        variant: 'error',
+      });
+    }
   };
 
   const handleOpenPdfFromDesktopOrPicker = async (
@@ -639,7 +859,7 @@ export default function App() {
         if (!res.canceled && res.bytes) {
           const buf = toArrayBufferFromDesktopBytes(res.bytes);
           if (buf && buf.byteLength > 0) {
-            await openExternalPdfBuffer(res.name || 'document.pdf', buf);
+            await openExternalPdfBuffer(res.name || 'document.pdf', buf, res.filePath);
             return;
           }
         }
@@ -675,7 +895,31 @@ export default function App() {
     }
   };
 
-  // Global desktop keyboard accelerators (Ctrl+O, Ctrl+N, Ctrl+,, Ctrl+1/0/=/ -)
+  // Listen for live PDF Viewer / Editor telemetry & open-properties event
+  useEffect(() => {
+    const onTelemetry = (e: Event) => {
+      const detail = (e as CustomEvent<ActiveWorkspaceTelemetry>).detail;
+      if (detail) {
+        setWorkspaceTelemetry(detail);
+        setOpenTabs((prev) =>
+          prev.map((tab) =>
+            tab.id === activeTabId
+              ? { ...tab, dirty: Boolean(detail.hasUnsavedChanges) }
+              : tab
+          )
+        );
+      }
+    };
+    const onOpenProps = () => setShowPropertiesModal(true);
+    window.addEventListener('pm-workspace-telemetry', onTelemetry);
+    window.addEventListener('pm-open-properties', onOpenProps);
+    return () => {
+      window.removeEventListener('pm-workspace-telemetry', onTelemetry);
+      window.removeEventListener('pm-open-properties', onOpenProps);
+    };
+  }, [activeTabId]);
+
+  // Global desktop keyboard accelerators (Ctrl+O, Ctrl+N, Ctrl+K, Ctrl+D, Ctrl+W, Ctrl+Tab, Ctrl+,, Ctrl+1)
   useEffect(() => {
     const onGlobalKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey)) return;
@@ -686,10 +930,28 @@ export default function App() {
       } else if (key === 'n' && !e.shiftKey) {
         e.preventDefault();
         setCreatorTemplateHtml(undefined);
-        setWorkspace({ type: 'wordCreator' });
+        openWorkspaceInTab({ type: 'wordCreator' });
+      } else if (key === 'k') {
+        e.preventDefault();
+        setShowCommandPalette((v) => !v);
+      } else if (key === 'd' && workspace.type !== 'none') {
+        e.preventDefault();
+        setShowPropertiesModal(true);
+      } else if (key === 'w' && activeTabId) {
+        e.preventDefault();
+        handleCloseDocumentTab(activeTabId);
+      } else if (e.key === 'Tab' && openTabs.length > 1) {
+        e.preventDefault();
+        const curIdx = openTabs.findIndex((tab) => tab.id === activeTabId);
+        const dir = e.shiftKey ? -1 : 1;
+        const nextIdx =
+          curIdx === -1
+            ? 0
+            : (curIdx + dir + openTabs.length) % openTabs.length;
+        handleSelectDocumentTab(openTabs[nextIdx].id);
       } else if (e.key === ',') {
         e.preventDefault();
-        setWorkspace({ type: 'none' });
+        handleCloseAllTabsToHome();
         setActiveTab('settings');
       } else if (key === '1' && workspace.type !== 'none') {
         e.preventDefault();
@@ -710,16 +972,13 @@ export default function App() {
 
   const activeDocForWorkspace =
     'docId' in workspace && workspace.docId
-      ? externalDoc && externalDoc.id === workspace.docId
-        ? externalDoc
-        : docs.find((d) => d.id === workspace.docId)
+      ? externalDocsById[workspace.docId] || docs.find((d) => d.id === workspace.docId)
       : undefined;
 
   const isExternalViewerActive = Boolean(
     workspace.type === 'viewer' &&
-      externalDoc &&
       activeDocForWorkspace &&
-      externalDoc.id === activeDocForWorkspace.id
+      externalDocsById[activeDocForWorkspace.id]
   );
 
   const recentEditableDocs = docs
@@ -729,30 +988,77 @@ export default function App() {
       pickSearch.trim() ? d.name.toLowerCase().includes(pickSearch.toLowerCase()) : true
     );
 
-  const getWorkspaceTitleForChrome = (): string | undefined => {
-    if (activeDocForWorkspace) return activeDocForWorkspace.name;
-    return undefined;
-  };
+  const recentVaultDocs = docs
+    .filter((d) => !d.isTrashed)
+    .sort((a, b) => (b.lastOpenedAt || b.updatedAt) - (a.lastOpenedAt || a.updatedAt))
+    .slice(0, 8);
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F4F7FB] dark:bg-[#0A0F1A] text-slate-900 dark:text-slate-100">
+    <div
+      onDragEnter={(e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          dragCounterRef.current += 1;
+          setIsDragOverDropzone(true);
+        }
+      }}
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          e.preventDefault();
+        }
+      }}
+      onDragLeave={() => {
+        dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+        if (dragCounterRef.current === 0) setIsDragOverDropzone(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        dragCounterRef.current = 0;
+        setIsDragOverDropzone(false);
+        const dropped = Array.from(e.dataTransfer?.files || []);
+        if (dropped.length > 0) {
+          void importFileList(dropped, 'viewer');
+        }
+      }}
+      className="min-h-screen flex flex-col bg-[#F4F7FB] dark:bg-[#0A0F1A] text-slate-900 dark:text-slate-100 relative"
+    >
       <OfflineIndicator />
 
-      {/* Adobe Acrobat-Style Fixed Windows Title Bar + Document Tab Strip + Menu Bar */}
+      {/* Global Drag-and-Drop Overlay */}
+      {isDragOverDropzone && (
+        <div className="fixed inset-0 z-[95] bg-[#2563EB]/20 backdrop-blur-xs border-4 border-dashed border-[#2563EB] flex items-center justify-center pointer-events-none">
+          <div className="px-6 py-4 rounded-2xl bg-white dark:bg-[#191E28] border border-slate-200 dark:border-[#2B3342] shadow-2xl text-center space-y-1.5">
+            <FileUp className="w-8 h-8 text-[#2563EB] mx-auto" />
+            <p className="font-display text-sm font-bold text-slate-900 dark:text-white">
+              {settings.language === 'bn'
+                ? 'পিডিএফ খুলতে এখানে ছেড়ে দিন'
+                : 'Drop PDF File(s) Anywhere to Open'}
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              {settings.language === 'bn'
+                ? 'সরাসরি আপনার অফলাইন ভল্টে যুক্ত ও ওপেন হবে'
+                : 'Imports cleanly into your offline Document Vault'}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Adobe Acrobat-Style Fixed Windows Title Bar + Multi-Document Tab Strip + Menu Bar */}
       <DesktopAcrobatChrome
         language={settings.language}
         theme={settings.theme}
         isDarkResolved={isDarkResolved}
         activeTab={activeTab}
         workspace={workspace}
-        activeDocName={getWorkspaceTitleForChrome()}
+        openTabs={openTabs}
+        activeTabId={activeTabId}
+        recentVaultDocs={recentVaultDocs}
         isDesktopApp={isDesktopApp}
         onSelectTab={(tab) => setActiveTab(tab)}
-        onCloseWorkspace={() => {
-          setExternalDoc(null);
-          setWorkspace({ type: 'none' });
-        }}
+        onSelectDocumentTab={handleSelectDocumentTab}
+        onCloseDocumentTab={handleCloseDocumentTab}
+        onCloseAllTabsToHome={handleCloseAllTabsToHome}
         onOpenPdfFile={() => void handleOpenPdfFromDesktopOrPicker('viewer')}
+        onOpenRecentDiskFile={(fp) => void handleOpenRecentDiskFile(fp)}
         onCreateBlankPdf={() =>
           void handleCreateBlankPdf({
             paperSize: settings.defaultPageSize,
@@ -763,7 +1069,7 @@ export default function App() {
         }
         onOpenWorkspace={(ws) => {
           setCreatorTemplateHtml(undefined);
-          setWorkspace(ws);
+          openWorkspaceInTab(ws);
         }}
         onPickDocForWorkspace={(mode) => {
           setPickSearch('');
@@ -776,6 +1082,8 @@ export default function App() {
         onSetTheme={(nextTheme) => updateSettings({ theme: nextTheme })}
         onOpenShortcuts={() => setShowShortcutsModal(true)}
         onOpenAbout={() => setShowAboutModal(true)}
+        onOpenProperties={() => setShowPropertiesModal(true)}
+        onOpenCommandPalette={() => setShowCommandPalette(true)}
       />
 
       {/* Top Spacer reserving 64px for fixed Desktop Title + Menu Bar */}
@@ -792,7 +1100,7 @@ export default function App() {
         onImportPdf={() => void handleOpenPdfFromDesktopOrPicker('viewer')}
         onOpenWorkspace={(ws) => {
           setCreatorTemplateHtml(undefined);
-          setWorkspace(ws);
+          openWorkspaceInTab(ws);
         }}
         onPickDocForWorkspace={(mode) => {
           setPickSearch('');
@@ -803,7 +1111,7 @@ export default function App() {
       {/* Main Scrollable Viewport */}
       <main
         className={`flex-1 w-full max-w-6xl mx-auto px-4 ${
-          isDesktopApp ? 'pb-10' : 'pb-24 md:pb-10'
+          isDesktopApp ? 'pb-12' : 'pb-24 md:pb-12'
         } ${activeTab === 'home' ? 'pt-0 md:pt-5' : 'pt-4 md:pt-5'}`}
       >
         {loadingVault ? (
@@ -825,7 +1133,7 @@ export default function App() {
                 }}
                 onOpenWorkspace={(ws) => {
                   setCreatorTemplateHtml(undefined);
-                  setWorkspace(ws);
+                  openWorkspaceInTab(ws);
                 }}
                 onPickDocForWorkspace={(mode) => {
                   setPickSearch('');
@@ -850,7 +1158,7 @@ export default function App() {
                   importInputRef.current?.click();
                 }}
                 onOpenDoc={openDocumentInViewer}
-                onEditDoc={(doc) => setWorkspace({ type: 'editor', docId: doc.id })}
+                onEditDoc={(doc) => openWorkspaceInTab({ type: 'editor', docId: doc.id }, doc.name)}
                 onUpdateDoc={upsertDoc}
                 onSaveNewDoc={upsertDoc}
                 onDuplicateDoc={handleDuplicateDoc}
@@ -866,7 +1174,7 @@ export default function App() {
               <ToolsTab
                 language={settings.language}
                 docs={docs}
-                onOpenWorkspace={(ws) => setWorkspace(ws)}
+                onOpenWorkspace={(ws) => openWorkspaceInTab(ws)}
                 onPickDocForWorkspace={(mode) => {
                   setPickSearch('');
                   setPendingPickMode(mode);
@@ -882,11 +1190,11 @@ export default function App() {
                 onCreateBlankPdf={handleCreateBlankPdf}
                 onOpenWorkspace={(ws) => {
                   setCreatorTemplateHtml(undefined);
-                  setWorkspace(ws);
+                  openWorkspaceInTab(ws);
                 }}
                 onStartFromTemplate={(html) => {
                   setCreatorTemplateHtml(html);
-                  setWorkspace({ type: 'wordCreator' });
+                  openWorkspaceInTab({ type: 'wordCreator' });
                 }}
               />
             )}
@@ -1031,11 +1339,11 @@ export default function App() {
         </div>
       )}
 
-      {/* Active Full-Screen Mobile Workspaces (Lazy-Loaded) */}
+      {/* Active Full-Screen Workspaces (Lazy-Loaded) */}
       {workspace.type !== 'none' && (
         <Suspense
           fallback={
-            <div className="fixed inset-x-0 bottom-0 top-[var(--pm-desktop-top,0px)] z-50 flex flex-col items-center justify-center gap-3 bg-[#0A0F1A]/90 backdrop-blur-sm text-white">
+            <div className="fixed inset-x-0 bottom-[var(--pm-desktop-bottom,0px)] top-[var(--pm-desktop-top,0px)] z-50 flex flex-col items-center justify-center gap-3 bg-[#0A0F1A]/90 backdrop-blur-sm text-white">
               <Loader2 className="w-8 h-8 animate-spin text-[#3B82F6]" />
               <span className="text-xs font-semibold tracking-wide">
                 {settings.language === 'bn' ? 'ওয়ার্কস্পেস লোড হচ্ছে...' : 'Loading workspace...'}
@@ -1051,12 +1359,15 @@ export default function App() {
               defaultViewMode={settings.defaultViewMode}
               isExternalSession={isExternalViewerActive}
               onClose={() => {
-                setExternalDoc(null);
-                setWorkspace({ type: 'none' });
+                if (activeTabId) {
+                  handleCloseDocumentTab(activeTabId);
+                } else {
+                  handleCloseAllTabsToHome();
+                }
               }}
               onUpdateDoc={async (updated) => {
                 if (isExternalViewerActive) {
-                  setExternalDoc(updated);
+                  setExternalDocsById((prev) => ({ ...prev, [updated.id]: updated }));
                 } else {
                   await upsertDoc(updated);
                 }
@@ -1071,21 +1382,18 @@ export default function App() {
                   variant: 'success',
                 });
               }}
-              onOpenFullApp={() => {
-                setExternalDoc(null);
-                setWorkspace({ type: 'none' });
-              }}
+              onOpenFullApp={handleCloseAllTabsToHome}
               onOpenEditor={async () => {
                 const target = isExternalViewerActive
                   ? await promoteExternalDocToVault(activeDocForWorkspace)
                   : activeDocForWorkspace;
-                setWorkspace({ type: 'editor', docId: target.id });
+                openWorkspaceInTab({ type: 'editor', docId: target.id }, target.name);
               }}
               onOpenOrganizer={async () => {
                 const target = isExternalViewerActive
                   ? await promoteExternalDocToVault(activeDocForWorkspace)
                   : activeDocForWorkspace;
-                setWorkspace({ type: 'organizer', docId: target.id });
+                openWorkspaceInTab({ type: 'organizer', docId: target.id }, target.name);
               }}
             />
           )}
@@ -1095,7 +1403,13 @@ export default function App() {
               key={activeDocForWorkspace.id}
               doc={activeDocForWorkspace}
               language={settings.language}
-              onClose={() => setWorkspace({ type: 'none' })}
+              onClose={() => {
+                if (activeTabId) {
+                  handleCloseDocumentTab(activeTabId);
+                } else {
+                  handleCloseAllTabsToHome();
+                }
+              }}
               onSaveNewVersion={upsertDoc}
               onSaveAsCopy={upsertDoc}
             />
@@ -1106,7 +1420,13 @@ export default function App() {
               doc={activeDocForWorkspace}
               allDocs={docs}
               language={settings.language}
-              onClose={() => setWorkspace({ type: 'none' })}
+              onClose={() => {
+                if (activeTabId) {
+                  handleCloseDocumentTab(activeTabId);
+                } else {
+                  handleCloseAllTabsToHome();
+                }
+              }}
               onSaveDocument={upsertDoc}
               onCreateExtractedDoc={upsertDoc}
               onImportDoc={upsertDoc}
@@ -1118,20 +1438,26 @@ export default function App() {
               language={settings.language}
               autoCropDefault={settings.scannerAutoCrop}
               defaultFilter={settings.scannerDefaultFilter}
-              onClose={() => setWorkspace({ type: 'none' })}
+              onClose={() => {
+                if (activeTabId) {
+                  handleCloseDocumentTab(activeTabId);
+                } else {
+                  handleCloseAllTabsToHome();
+                }
+              }}
               onSaveScannedPdf={async (newDoc, nextAction) => {
                 await upsertDoc(newDoc);
                 if (nextAction === true || nextAction === 'ocr') {
-                  setWorkspace({ type: 'ocr', docId: newDoc.id });
+                  openWorkspaceInTab({ type: 'ocr', docId: newDoc.id });
                 } else if (nextAction === 'editor') {
-                  setWorkspace({ type: 'editor', docId: newDoc.id });
+                  openWorkspaceInTab({ type: 'editor', docId: newDoc.id }, newDoc.name);
                 } else {
-                  setWorkspace({ type: 'viewer', docId: newDoc.id });
+                  openWorkspaceInTab({ type: 'viewer', docId: newDoc.id }, newDoc.name);
                 }
               }}
               onOpenInWordCreator={(html) => {
                 setCreatorTemplateHtml(html);
-                setWorkspace({ type: 'wordCreator' });
+                openWorkspaceInTab({ type: 'wordCreator' });
               }}
             />
           )}
@@ -1142,11 +1468,17 @@ export default function App() {
               docs={docs}
               initialDocId={workspace.docId}
               onImportDoc={upsertDoc}
-              onClose={() => setWorkspace({ type: 'none' })}
+              onClose={() => {
+                if (activeTabId) {
+                  handleCloseDocumentTab(activeTabId);
+                } else {
+                  handleCloseAllTabsToHome();
+                }
+              }}
               onSaveSearchablePdf={upsertDoc}
               onOpenInWordCreator={(html) => {
                 setCreatorTemplateHtml(html);
-                setWorkspace({ type: 'wordCreator' });
+                openWorkspaceInTab({ type: 'wordCreator' });
               }}
             />
           )}
@@ -1161,7 +1493,13 @@ export default function App() {
               defaultPageSize={settings.defaultPageSize}
               existingDoc={activeDocForWorkspace}
               initialHtml={creatorTemplateHtml}
-              onClose={() => setWorkspace({ type: 'none' })}
+              onClose={() => {
+                if (activeTabId) {
+                  handleCloseDocumentTab(activeTabId);
+                } else {
+                  handleCloseAllTabsToHome();
+                }
+              }}
               onSaveDocument={upsertDoc}
             />
           )}
@@ -1173,7 +1511,13 @@ export default function App() {
               initialDocA={workspace.docIdA}
               initialDocB={workspace.docIdB}
               onImportDoc={upsertDoc}
-              onClose={() => setWorkspace({ type: 'none' })}
+              onClose={() => {
+                if (activeTabId) {
+                  handleCloseDocumentTab(activeTabId);
+                } else {
+                  handleCloseAllTabsToHome();
+                }
+              }}
             />
           )}
 
@@ -1183,10 +1527,18 @@ export default function App() {
               language={settings.language}
               docs={docs}
               preselectedDocId={workspace.preselectedDocId}
-              onClose={() => setWorkspace({ type: 'none' })}
+              onClose={() => {
+                if (activeTabId) {
+                  handleCloseDocumentTab(activeTabId);
+                } else {
+                  handleCloseAllTabsToHome();
+                }
+              }}
               onSaveResultDoc={upsertDoc}
               onUpdateExistingDoc={upsertDoc}
-              onOpenResultDoc={(doc, target) => setWorkspace({ type: target, docId: doc.id })}
+              onOpenResultDoc={(doc, target) =>
+                openWorkspaceInTab({ type: target, docId: doc.id }, doc.name)
+              }
             />
           )}
         </Suspense>
@@ -1302,7 +1654,7 @@ export default function App() {
                       onClick={() => {
                         const mode = pendingPickMode;
                         setPendingPickMode(null);
-                        setWorkspace({ type: mode, docId: d.id });
+                        openWorkspaceInTab({ type: mode, docId: d.id }, d.name);
                       }}
                       className="w-full p-2.5 rounded-2xl bg-slate-50 dark:bg-[#161F33] hover:bg-slate-100 dark:hover:bg-[#1B263F] border border-slate-200 dark:border-[#1E293B] flex items-center gap-3 text-left transition-colors active:scale-[0.99]"
                     >
@@ -1337,7 +1689,7 @@ export default function App() {
 
       {/* Floating Feedback Toast */}
       {appToast && (
-        <div className="fixed bottom-24 sm:bottom-6 left-1/2 -translate-x-1/2 z-[60] w-[calc(100%-2rem)] max-w-md px-4 py-3 rounded-2xl bg-[#121929]/95 text-white border border-white/15 shadow-2xl backdrop-blur-md flex items-center gap-3">
+        <div className="fixed bottom-24 sm:bottom-9 left-1/2 -translate-x-1/2 z-[60] w-[calc(100%-2rem)] max-w-md px-4 py-3 rounded-2xl bg-[#121929]/95 text-white border border-white/15 shadow-2xl backdrop-blur-md flex items-center gap-3">
           {appToast.variant === 'error' ? (
             <AlertCircle className="w-5 h-5 text-rose-400 shrink-0" />
           ) : appToast.variant === 'info' ? (
@@ -1370,7 +1722,19 @@ export default function App() {
         </div>
       )}
 
-      {/* Desktop Shortcuts & About Modals */}
+      {/* Adobe Acrobat 24px Bottom Desktop Status Bar */}
+      <DesktopAcrobatStatusBar
+        language={settings.language}
+        isDesktopApp={isDesktopApp}
+        appVersion={desktopBridge?.appVersion || '1.0.0'}
+        workspace={workspace}
+        telemetry={workspaceTelemetry}
+        docCount={docs.filter((d) => !d.isTrashed).length}
+        onOpenProperties={() => setShowPropertiesModal(true)}
+        onOpenCommandPalette={() => setShowCommandPalette(true)}
+      />
+
+      {/* Desktop Shortcuts, About, Document Properties & Command Palette Modals */}
       <DesktopShortcutsModal
         open={showShortcutsModal}
         language={settings.language}
@@ -1380,8 +1744,29 @@ export default function App() {
       <DesktopAboutModal
         open={showAboutModal}
         language={settings.language}
-        appVersion={desktopBridge?.appVersion || '1.2.0'}
+        appVersion={desktopBridge?.appVersion || '1.0.0'}
         onClose={() => setShowAboutModal(false)}
+      />
+      <DesktopDocumentPropertiesModal
+        open={showPropertiesModal}
+        language={settings.language}
+        doc={activeDocForWorkspace}
+        diskPath={activeDocForWorkspace ? diskPathsByDocId[activeDocForWorkspace.id] : undefined}
+        pageWidthPt={workspaceTelemetry?.pageWidthPt}
+        pageHeightPt={workspaceTelemetry?.pageHeightPt}
+        onClose={() => setShowPropertiesModal(false)}
+      />
+      <DesktopCommandPaletteModal
+        open={showCommandPalette}
+        language={settings.language}
+        docs={docs}
+        onClose={() => setShowCommandPalette(false)}
+        onOpenWorkspace={(ws) => openWorkspaceInTab(ws)}
+        onOpenPdfFile={() => void handleOpenPdfFromDesktopOrPicker('viewer')}
+        onPickDocForWorkspace={(mode) => {
+          setPickSearch('');
+          setPendingPickMode(mode);
+        }}
       />
     </div>
   );

@@ -10,7 +10,7 @@ const desktopPkgPath = path.join(rootDir, 'desktop', 'package.json');
 const androidGradlePath = path.join(rootDir, 'android', 'app', 'build.gradle');
 
 const rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, 'utf8'));
-const targetVersion = String(rootPkg.version || '1.2.0').trim();
+const targetVersion = String(rootPkg.version || '1.0.0').trim();
 const buildNumber = parseInt(process.env.BUILD_NUM || process.env.GITHUB_RUN_NUMBER || '1', 10) || 1;
 
 if (fs.existsSync(desktopPkgPath)) {

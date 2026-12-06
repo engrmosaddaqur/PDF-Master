@@ -604,7 +604,7 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
   const maxPagePx = settings.orientation === 'portrait' ? 595 : 842;
 
   return (
-    <div className="fixed inset-x-0 bottom-0 top-[var(--pm-desktop-top,0px)] z-40 flex flex-col bg-[#E2E8F0] dark:bg-[#0B1120]">
+    <div className="fixed inset-x-0 bottom-[var(--pm-desktop-bottom,0px)] top-[var(--pm-desktop-top,0px)] z-40 flex flex-col bg-[#E2E8F0] dark:bg-[#0B1120]">
       {/* Header */}
       <header className="flex items-center justify-between gap-2 px-3 py-2 bg-white dark:bg-[#171B24] border-b border-slate-200 dark:border-[#272F3D] shrink-0">
         <div className="flex items-center gap-1 min-w-0 flex-1">

@@ -1524,7 +1524,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     resOptions.find((r) => r.id === resolutionTier)?.label || t.scanner.resUltra;
 
   return (
-    <div className="fixed inset-x-0 bottom-0 top-[var(--pm-desktop-top,0px)] z-40 flex flex-col bg-[#0F172A] text-white">
+    <div className="fixed inset-x-0 bottom-[var(--pm-desktop-bottom,0px)] top-[var(--pm-desktop-top,0px)] z-40 flex flex-col bg-[#0F172A] text-white">
       <header className="flex items-center justify-between px-3 py-2 bg-slate-900 border-b border-slate-800 shrink-0">
         <div className="flex items-center gap-1.5 min-w-0">
           <button

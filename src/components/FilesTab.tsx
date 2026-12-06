@@ -4,6 +4,8 @@ import {
   Archive,
   ArrowUpDown,
   CheckSquare,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Download,
   Edit3,
@@ -17,6 +19,8 @@ import {
   History,
   Info,
   Layers,
+  LayoutGrid,
+  List,
   Lock,
   MoreVertical,
   Pencil,
@@ -95,7 +99,14 @@ export const FilesTab: React.FC<FilesTabProps> = ({
   const [category, setCategory] = useState<DocumentCategory>(initialCategory);
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
   const [query, setQuery] = useState('');
-  const [sortBy, setSortBy] = useState<'date' | 'name' | 'size'>('date');
+  const [sortBy, setSortBy] = useState<'date' | 'name' | 'size' | 'pages'>('date');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  const [viewLayout, setViewLayout] = useState<'table' | 'cards'>('table');
+  const [contextMenu, setContextMenu] = useState<{
+    doc: DocumentRecord;
+    x: number;
+    y: number;
+  } | null>(null);
   const [menuDoc, setMenuDoc] = useState<DocumentRecord | null>(null);
   const [infoDoc, setInfoDoc] = useState<DocumentRecord | null>(null);
   const [unlockTarget, setUnlockTarget] = useState<DocumentRecord | null>(null);
@@ -116,6 +127,15 @@ export const FilesTab: React.FC<FilesTabProps> = ({
   const [batchBusy, setBatchBusy] = useState(false);
   const [showBatchMoveModal, setShowBatchMoveModal] = useState(false);
   const [batchTargetFolderId, setBatchTargetFolderId] = useState('');
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setContextMenu(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [contextMenu]);
 
   useEffect(() => {
     setCategory(initialCategory);
@@ -159,15 +179,37 @@ export const FilesTab: React.FC<FilesTabProps> = ({
     }
 
     return [...list].sort((a, b) => {
-      if (sortBy === 'name') return a.name.localeCompare(b.name);
-      if (sortBy === 'size') return b.sizeBytes - a.sizeBytes;
-      if (category === 'recent') return b.lastOpenedAt - a.lastOpenedAt;
-      return b.updatedAt - a.updatedAt;
+      let diff = 0;
+      if (sortBy === 'name') {
+        diff = a.name.localeCompare(b.name);
+      } else if (sortBy === 'size') {
+        diff = a.sizeBytes - b.sizeBytes;
+      } else if (sortBy === 'pages') {
+        diff = a.pageCount - b.pageCount;
+      } else if (category === 'recent') {
+        diff = a.lastOpenedAt - b.lastOpenedAt;
+      } else {
+        diff = a.updatedAt - b.updatedAt;
+      }
+      return sortDir === 'asc' ? diff : -diff;
     });
-  }, [docs, category, activeFolderId, query, sortBy]);
+  }, [docs, category, activeFolderId, query, sortBy, sortDir]);
+
+  const handleSortColumn = (col: 'date' | 'name' | 'size' | 'pages') => {
+    if (sortBy === col) {
+      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortBy(col);
+      setSortDir(col === 'name' ? 'asc' : 'desc');
+    }
+  };
 
   const cycleSort = () => {
-    setSortBy((prev) => (prev === 'date' ? 'name' : prev === 'name' ? 'size' : 'date'));
+    setSortBy((prev) => {
+      const next = prev === 'date' ? 'name' : prev === 'name' ? 'size' : 'date';
+      setSortDir(next === 'name' ? 'asc' : 'desc');
+      return next;
+    });
   };
 
   const sortLabel =
@@ -179,6 +221,10 @@ export const FilesTab: React.FC<FilesTabProps> = ({
       ? language === 'bn'
         ? 'নাম অনুযায়ী'
         : 'Name A–Z'
+      : sortBy === 'pages'
+      ? language === 'bn'
+        ? 'পৃষ্ঠা অনুযায়ী'
+        : 'Pages'
       : language === 'bn'
       ? 'বড় ফাইল আগে'
       : 'Largest first';
@@ -598,6 +644,36 @@ export const FilesTab: React.FC<FilesTabProps> = ({
             <ArrowUpDown className="w-3.5 h-3.5" />
             <span>{sortLabel}</span>
           </button>
+
+          {/* Desktop Grid / Explorer Details Table Switcher */}
+          <div className="hidden md:flex items-center p-0.5 rounded-md bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B]">
+            <button
+              type="button"
+              onClick={() => setViewLayout('table')}
+              title={language === 'bn' ? 'টেবিল তালিকা' : 'Explorer Table View'}
+              className={`h-7 px-2 rounded-[4px] flex items-center gap-1 text-[11px] font-semibold transition-colors ${
+                viewLayout === 'table'
+                  ? 'bg-[#2563EB] text-white'
+                  : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white'
+              }`}
+            >
+              <List className="w-3.5 h-3.5" />
+              <span>{language === 'bn' ? 'তালিকা' : 'Details'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewLayout('cards')}
+              title={language === 'bn' ? 'গ্রিড কার্ড' : 'Grid Cards View'}
+              className={`h-7 px-2 rounded-[4px] flex items-center gap-1 text-[11px] font-semibold transition-colors ${
+                viewLayout === 'cards'
+                  ? 'bg-[#2563EB] text-white'
+                  : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white'
+              }`}
+            >
+              <LayoutGrid className="w-3.5 h-3.5" />
+              <span>{language === 'bn' ? 'গ্রিড' : 'Cards'}</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -725,102 +801,469 @@ export const FilesTab: React.FC<FilesTabProps> = ({
           </div>
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {filteredDocs.map((doc) => {
-            const isSelected = selectedIds.has(doc.id);
-            return (
-              <div
-                key={doc.id}
-                className={`flex items-center gap-3.5 p-3.5 rounded-2xl bg-white dark:bg-[#121929] border transition-colors ${
-                  isSelected
-                    ? 'border-[#2563EB] bg-[#2563EB]/5'
-                    : 'border-slate-200 dark:border-[#1E293B] hover:border-[#3B82F6]/40'
-                }`}
-              >
-                {selectionMode && (
+        <>
+          {/* Desktop Windows Explorer Details Table (md+ when viewLayout === 'table') */}
+          {viewLayout === 'table' && (
+            <div className="hidden md:block rounded-lg bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] overflow-hidden shadow-xs">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-[#F5F7FA] dark:bg-[#161E2E] border-b border-slate-200 dark:border-[#242F44] text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 select-none">
+                    {selectionMode && <th className="w-10 px-3 py-2" />}
+                    <th className="px-3 py-2">
+                      <button
+                        type="button"
+                        onClick={() => handleSortColumn('name')}
+                        className="flex items-center gap-1 hover:text-slate-900 dark:hover:text-white"
+                      >
+                        <span>{language === 'bn' ? 'নাম' : 'Name'}</span>
+                        {sortBy === 'name' &&
+                          (sortDir === 'asc' ? (
+                            <ChevronUp className="w-3 h-3" />
+                          ) : (
+                            <ChevronDown className="w-3 h-3" />
+                          ))}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2 w-24">
+                      <button
+                        type="button"
+                        onClick={() => handleSortColumn('pages')}
+                        className="flex items-center gap-1 hover:text-slate-900 dark:hover:text-white"
+                      >
+                        <span>{language === 'bn' ? 'পৃষ্ঠা' : 'Pages'}</span>
+                        {sortBy === 'pages' &&
+                          (sortDir === 'asc' ? (
+                            <ChevronUp className="w-3 h-3" />
+                          ) : (
+                            <ChevronDown className="w-3 h-3" />
+                          ))}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2 w-28">
+                      <button
+                        type="button"
+                        onClick={() => handleSortColumn('size')}
+                        className="flex items-center gap-1 hover:text-slate-900 dark:hover:text-white"
+                      >
+                        <span>{language === 'bn' ? 'আকার' : 'Size'}</span>
+                        {sortBy === 'size' &&
+                          (sortDir === 'asc' ? (
+                            <ChevronUp className="w-3 h-3" />
+                          ) : (
+                            <ChevronDown className="w-3 h-3" />
+                          ))}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2 w-40">
+                      <button
+                        type="button"
+                        onClick={() => handleSortColumn('date')}
+                        className="flex items-center gap-1 hover:text-slate-900 dark:hover:text-white"
+                      >
+                        <span>{language === 'bn' ? 'পরিবর্তিত' : 'Modified'}</span>
+                        {sortBy === 'date' &&
+                          (sortDir === 'asc' ? (
+                            <ChevronUp className="w-3 h-3" />
+                          ) : (
+                            <ChevronDown className="w-3 h-3" />
+                          ))}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2 w-32 text-right">
+                      {language === 'bn' ? 'কাজ' : 'Actions'}
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-[#1E293B] text-xs">
+                  {filteredDocs.map((doc) => {
+                    const isSelected = selectedIds.has(doc.id);
+                    return (
+                      <tr
+                        key={`tbl_${doc.id}`}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setContextMenu({
+                            doc,
+                            x: Math.min(e.clientX, window.innerWidth - 220),
+                            y: Math.min(e.clientY, window.innerHeight - 290),
+                          });
+                        }}
+                        className={`transition-colors ${
+                          isSelected
+                            ? 'bg-[#2563EB]/8'
+                            : 'hover:bg-slate-50 dark:hover:bg-[#182135]'
+                        }`}
+                      >
+                        {selectionMode && (
+                          <td className="px-3 py-2">
+                            <button
+                              type="button"
+                              onClick={() => toggleSelectDoc(doc.id)}
+                              aria-label={isSelected ? 'Deselect file' : 'Select file'}
+                              className="text-[#2563EB]"
+                            >
+                              {isSelected ? (
+                                <CheckSquare className="w-4 h-4" />
+                              ) : (
+                                <Square className="w-4 h-4 text-slate-400" />
+                              )}
+                            </button>
+                          </td>
+                        )}
+                        <td className="px-3 py-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (selectionMode) {
+                                toggleSelectDoc(doc.id);
+                                return;
+                              }
+                              if (doc.isVaultLocked) {
+                                setUnlockTarget(doc);
+                                return;
+                              }
+                              onOpenDoc(doc);
+                            }}
+                            className="flex items-center gap-2.5 text-left min-w-0 max-w-md group"
+                          >
+                            <div className="w-7 h-8 rounded bg-slate-100 dark:bg-[#0D1322] border border-slate-200 dark:border-slate-700 overflow-hidden flex items-center justify-center shrink-0">
+                              {doc.isVaultLocked ? (
+                                <Lock className="w-3.5 h-3.5 text-[#3B82F6]" />
+                              ) : doc.thumbnailDataUrl ? (
+                                <img
+                                  src={doc.thumbnailDataUrl}
+                                  alt=""
+                                  loading="lazy"
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <FileText className="w-3.5 h-3.5 text-rose-500" />
+                              )}
+                            </div>
+                            <span className="font-semibold text-slate-900 dark:text-white truncate group-hover:text-[#2563EB] dark:group-hover:text-cyan-400">
+                              {doc.name}
+                            </span>
+                          </button>
+                        </td>
+                        <td className="px-3 py-2 font-mono-nums text-slate-600 dark:text-slate-300">
+                          {doc.pageCount}
+                        </td>
+                        <td className="px-3 py-2 font-mono-nums text-slate-600 dark:text-slate-300">
+                          {formatBytes(doc.sizeBytes)}
+                        </td>
+                        <td className="px-3 py-2 font-mono-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                          {formatRelativeTime(doc.updatedAt, language)}
+                        </td>
+                        <td className="px-3 py-2 text-right">
+                          {!selectionMode && (
+                            <div className="inline-flex items-center gap-0.5">
+                              {!doc.isTrashed && !doc.isVaultLocked && (
+                                <button
+                                  type="button"
+                                  onClick={() => onEditDoc(doc)}
+                                  title={t.files.editPdf}
+                                  className="w-7 h-7 rounded hover:bg-slate-200/70 dark:hover:bg-white/10 text-slate-500 hover:text-[#2563EB] flex items-center justify-center"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => onUpdateDoc({ ...doc, isStarred: !doc.isStarred })}
+                                aria-label={doc.isStarred ? t.files.unstar : t.files.star}
+                                className="w-7 h-7 rounded hover:bg-slate-200/70 dark:hover:bg-white/10 text-slate-400 hover:text-amber-500 flex items-center justify-center"
+                              >
+                                <Star
+                                  className={`w-3.5 h-3.5 ${
+                                    doc.isStarred ? 'fill-amber-400 text-amber-400' : ''
+                                  }`}
+                                />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setMenuDoc(doc)}
+                                aria-label="More actions"
+                                className="w-7 h-7 rounded hover:bg-slate-200/70 dark:hover:bg-white/10 text-slate-400 hover:text-slate-900 dark:hover:text-white flex items-center justify-center"
+                              >
+                                <MoreVertical className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* Mobile Card List (always visible on < md, and visible on md+ when viewLayout === 'cards') */}
+          <div
+            className={`grid grid-cols-1 md:grid-cols-2 gap-3 ${
+              viewLayout === 'table' ? 'md:hidden' : ''
+            }`}
+          >
+            {filteredDocs.map((doc) => {
+              const isSelected = selectedIds.has(doc.id);
+              return (
+                <div
+                  key={doc.id}
+                  onContextMenu={(e) => {
+                    if (window.innerWidth >= 768) {
+                      e.preventDefault();
+                      setContextMenu({
+                        doc,
+                        x: Math.min(e.clientX, window.innerWidth - 220),
+                        y: Math.min(e.clientY, window.innerHeight - 290),
+                      });
+                    }
+                  }}
+                  className={`flex items-center gap-3.5 p-3.5 rounded-2xl bg-white dark:bg-[#121929] border transition-colors ${
+                    isSelected
+                      ? 'border-[#2563EB] bg-[#2563EB]/5'
+                      : 'border-slate-200 dark:border-[#1E293B] hover:border-[#3B82F6]/40'
+                  }`}
+                >
+                  {selectionMode && (
+                    <button
+                      type="button"
+                      onClick={() => toggleSelectDoc(doc.id)}
+                      aria-label={isSelected ? 'Deselect file' : 'Select file'}
+                      className="min-h-[44px] min-w-[36px] flex items-center justify-center text-[#2563EB] shrink-0"
+                    >
+                      {isSelected ? (
+                        <CheckSquare className="w-5 h-5" />
+                      ) : (
+                        <Square className="w-5 h-5 text-slate-400" />
+                      )}
+                    </button>
+                  )}
+
+                  <button
+                    onClick={() => {
+                      if (selectionMode) {
+                        toggleSelectDoc(doc.id);
+                        return;
+                      }
+                      if (doc.isVaultLocked) {
+                        setUnlockTarget(doc);
+                        return;
+                      }
+                      onOpenDoc(doc);
+                    }}
+                    className="flex items-center gap-3.5 flex-1 min-w-0 text-left min-h-[68px]"
+                  >
+                    <div className="w-14 h-[72px] rounded-xl bg-white border border-slate-200 dark:border-slate-700/70 overflow-hidden relative flex items-center justify-center shrink-0">
+                      {doc.isVaultLocked ? (
+                        <Lock className="w-5 h-5 text-[#3B82F6]" />
+                      ) : doc.thumbnailDataUrl ? (
+                        <img
+                          src={doc.thumbnailDataUrl}
+                          alt={doc.name}
+                          loading="lazy"
+                          decoding="async"
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <FileText className="w-5 h-5 text-slate-400" />
+                      )}
+                      <span className="absolute bottom-1 left-1 px-1.5 py-[1px] rounded bg-rose-500 text-white text-[8.5px] font-extrabold tracking-wide">
+                        PDF
+                      </span>
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                        {doc.name}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 font-mono-nums mt-1 truncate">
+                        {formatBytes(doc.sizeBytes)} · {doc.pageCount}{' '}
+                        {language === 'bn' ? 'পৃষ্ঠা' : 'pages'} ·{' '}
+                        {formatRelativeTime(doc.updatedAt, language)}
+                      </p>
+                    </div>
+                  </button>
+
+                  {!selectionMode && (
+                    <div className="flex items-center shrink-0">
+                      <button
+                        onClick={() => onUpdateDoc({ ...doc, isStarred: !doc.isStarred })}
+                        aria-label={doc.isStarred ? t.files.unstar : t.files.star}
+                        className="min-h-[44px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-amber-500"
+                      >
+                        <Star
+                          className={`w-4 h-4 ${doc.isStarred ? 'fill-amber-400 text-amber-400' : ''}`}
+                        />
+                      </button>
+                      <button
+                        onClick={() => setMenuDoc(doc)}
+                        aria-label="More actions"
+                        className="min-h-[44px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-[#1A243B]"
+                      >
+                        <MoreVertical className="w-4 h-4" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
+
+      {/* Desktop Right-Click Context Menu for Files */}
+      {contextMenu && (
+        <>
+          <div
+            className="fixed inset-0 z-[75]"
+            onClick={() => setContextMenu(null)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setContextMenu(null);
+            }}
+          />
+          <div
+            style={{ left: contextMenu.x, top: contextMenu.y }}
+            className="fixed z-[80] w-52 rounded-md bg-white dark:bg-[#1E2430] border border-slate-300 dark:border-[#323B4D] shadow-2xl py-1 text-[12px]"
+          >
+            {!contextMenu.doc.isTrashed ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const d = contextMenu.doc;
+                    setContextMenu(null);
+                    if (d.isVaultLocked) {
+                      setUnlockTarget(d);
+                    } else {
+                      onOpenDoc(d);
+                    }
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2 font-semibold"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>{language === 'bn' ? 'খুলুন' : 'Open PDF'}</span>
+                </button>
+                {!contextMenu.doc.isVaultLocked && (
                   <button
                     type="button"
-                    onClick={() => toggleSelectDoc(doc.id)}
-                    aria-label={isSelected ? 'Deselect file' : 'Select file'}
-                    className="min-h-[44px] min-w-[36px] flex items-center justify-center text-[#2563EB] shrink-0"
+                    onClick={() => {
+                      const d = contextMenu.doc;
+                      setContextMenu(null);
+                      onEditDoc(d);
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2"
                   >
-                    {isSelected ? (
-                      <CheckSquare className="w-5 h-5" />
-                    ) : (
-                      <Square className="w-5 h-5 text-slate-400" />
-                    )}
+                    <Edit3 className="w-3.5 h-3.5" />
+                    <span>{t.files.editPdf}</span>
                   </button>
                 )}
-
+                <div className="my-1 border-t border-slate-200 dark:border-[#2C3546]" />
                 <button
+                  type="button"
                   onClick={() => {
-                    if (selectionMode) {
-                      toggleSelectDoc(doc.id);
-                      return;
-                    }
-                    if (doc.isVaultLocked) {
-                      setUnlockTarget(doc);
-                      return;
-                    }
-                    onOpenDoc(doc);
+                    const d = contextMenu.doc;
+                    setContextMenu(null);
+                    void onUpdateDoc({ ...d, isStarred: !d.isStarred });
                   }}
-                  className="flex items-center gap-3.5 flex-1 min-w-0 text-left min-h-[68px]"
+                  className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2"
                 >
-                  <div className="w-14 h-[72px] rounded-xl bg-white border border-slate-200 dark:border-slate-700/70 overflow-hidden relative flex items-center justify-center shrink-0">
-                    {doc.isVaultLocked ? (
-                      <Lock className="w-5 h-5 text-[#3B82F6]" />
-                    ) : doc.thumbnailDataUrl ? (
-                      <img
-                        src={doc.thumbnailDataUrl}
-                        alt={doc.name}
-                        loading="lazy"
-                        decoding="async"
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <FileText className="w-5 h-5 text-slate-400" />
-                    )}
-                    <span className="absolute bottom-1 left-1 px-1.5 py-[1px] rounded bg-rose-500 text-white text-[8.5px] font-extrabold tracking-wide">
-                      PDF
-                    </span>
-                  </div>
-
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                      {doc.name}
-                    </p>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 font-mono-nums mt-1 truncate">
-                      {formatBytes(doc.sizeBytes)} · {doc.pageCount}{' '}
-                      {language === 'bn' ? 'পৃষ্ঠা' : 'pages'} ·{' '}
-                      {formatRelativeTime(doc.updatedAt, language)}
-                    </p>
-                  </div>
+                  <Star className="w-3.5 h-3.5" />
+                  <span>{contextMenu.doc.isStarred ? t.files.unstar : t.files.star}</span>
                 </button>
-
-                {!selectionMode && (
-                  <div className="flex items-center shrink-0">
-                    <button
-                      onClick={() => onUpdateDoc({ ...doc, isStarred: !doc.isStarred })}
-                      aria-label={doc.isStarred ? t.files.unstar : t.files.star}
-                      className="min-h-[44px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-amber-500"
-                    >
-                      <Star
-                        className={`w-4 h-4 ${doc.isStarred ? 'fill-amber-400 text-amber-400' : ''}`}
-                      />
-                    </button>
-                    <button
-                      onClick={() => setMenuDoc(doc)}
-                      aria-label="More actions"
-                      className="min-h-[44px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-[#1A243B]"
-                    >
-                      <MoreVertical className="w-4 h-4" />
-                    </button>
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const d = contextMenu.doc;
+                    setContextMenu(null);
+                    openRenameModal(d);
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>{t.files.rename}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const d = contextMenu.doc;
+                    setContextMenu(null);
+                    void onDuplicateDoc(d);
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>{t.files.duplicate}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const d = contextMenu.doc;
+                    setContextMenu(null);
+                    void saveBufferToDeviceStorage(d.pdfBytes, d.name, 'application/pdf');
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{t.files.downloadToDevice}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const d = contextMenu.doc;
+                    setContextMenu(null);
+                    setInfoDoc(d);
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2"
+                >
+                  <Info className="w-3.5 h-3.5" />
+                  <span>{t.files.info}</span>
+                </button>
+                <div className="my-1 border-t border-slate-200 dark:border-[#2C3546]" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const d = contextMenu.doc;
+                    setContextMenu(null);
+                    void onUpdateDoc({ ...d, isTrashed: true, updatedAt: Date.now() });
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-rose-600 hover:text-white text-rose-500 flex items-center gap-2"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{t.files.delete}</span>
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const d = contextMenu.doc;
+                    setContextMenu(null);
+                    void onUpdateDoc({ ...d, isTrashed: false, updatedAt: Date.now() });
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-[#3B82F6] flex items-center gap-2"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>{t.files.restore}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const d = contextMenu.doc;
+                    setContextMenu(null);
+                    void onDeleteForever(d.id);
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-rose-600 hover:text-white text-rose-500 flex items-center gap-2"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{t.files.deleteForever}</span>
+                </button>
+              </>
+            )}
+          </div>
+        </>
       )}
 
       {/* Action Bottom Sheet */}

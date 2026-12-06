@@ -7,7 +7,7 @@ const { fileURLToPath } = require('url');
 const DIST_DIR = path.join(__dirname, 'dist');
 const PREFERRED_PORTS = [48731, 48732, 48733, 0];
 
-let APP_VERSION = '1.2.0';
+let APP_VERSION = '1.0.0';
 try {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -80,6 +80,32 @@ function saveDesktopPrefs(patch) {
   }
 }
 
+function recordRecentDesktopFile(filePath) {
+  try {
+    if (!filePath || typeof filePath !== 'string') return;
+    const resolved = path.resolve(filePath);
+    if (!fs.existsSync(resolved)) return;
+    if (typeof app.addRecentDocument === 'function') {
+      app.addRecentDocument(resolved);
+    }
+    const prefs = loadDesktopPrefs();
+    const existing = Array.isArray(prefs.recentFiles) ? prefs.recentFiles : [];
+    const next = [
+      { path: resolved, name: path.basename(resolved), openedAt: Date.now() },
+      ...existing.filter((item) => item && item.path !== resolved),
+    ].slice(0, 10);
+    saveDesktopPrefs({ recentFiles: next, lastOpenDir: path.dirname(resolved) });
+  } catch {
+    // Non-fatal
+  }
+}
+
+function getRecentDesktopFiles() {
+  const prefs = loadDesktopPrefs();
+  const list = Array.isArray(prefs.recentFiles) ? prefs.recentFiles : [];
+  return list.filter((item) => item && typeof item.path === 'string' && fs.existsSync(item.path));
+}
+
 function getSafeWindowBounds(saved) {
   const defaults = { width: 1280, height: 840 };
   if (!saved || typeof saved !== 'object') return defaults;
@@ -139,9 +165,12 @@ function extractPdfPathFromArgs(argv) {
 
 function readPdfPayload(filePath) {
   try {
-    const bytes = fs.readFileSync(filePath);
+    const resolved = path.resolve(filePath);
+    const bytes = fs.readFileSync(resolved);
+    recordRecentDesktopFile(resolved);
     return {
-      name: path.basename(filePath) || 'document.pdf',
+      name: path.basename(resolved) || 'document.pdf',
+      filePath: resolved,
       bytes: new Uint8Array(bytes),
     };
   } catch {
@@ -166,10 +195,14 @@ async function openPdfViaDialog() {
   if (res.canceled || !res.filePaths[0]) {
     return { canceled: true };
   }
-  saveDesktopPrefs({ lastOpenDir: path.dirname(res.filePaths[0]) });
   const payload = readPdfPayload(res.filePaths[0]);
   if (!payload) return { canceled: true };
-  return { canceled: false, name: payload.name, bytes: payload.bytes };
+  return {
+    canceled: false,
+    name: payload.name,
+    filePath: payload.filePath,
+    bytes: payload.bytes,
+  };
 }
 
 function listenOnPort(server, port) {
@@ -255,7 +288,6 @@ async function startStaticServer() {
 }
 
 function configureNativeMenu() {
-  // Windows uses our integrated Adobe Acrobat-style custom Title Bar + Menu Bar.
   if (process.platform !== 'darwin') {
     Menu.setApplicationMenu(null);
     return;
@@ -263,11 +295,7 @@ function configureNativeMenu() {
   const template = [
     {
       label: 'PDF MASTER',
-      submenu: [
-        { role: 'about' },
-        { type: 'separator' },
-        { role: 'quit' },
-      ],
+      submenu: [{ role: 'about' }, { type: 'separator' }, { role: 'quit' }],
     },
     {
       label: 'Edit',
@@ -476,6 +504,25 @@ if (!gotLock) {
     }));
 
     ipcMain.handle('pm:open-pdf-dialog', async () => openPdfViaDialog());
+    ipcMain.handle('pm:get-recent-files', () => getRecentDesktopFiles());
+    ipcMain.handle('pm:clear-recent-files', () => {
+      saveDesktopPrefs({ recentFiles: [] });
+      if (typeof app.clearRecentDocuments === 'function') {
+        app.clearRecentDocuments();
+      }
+      return { ok: true };
+    });
+    ipcMain.handle('pm:open-recent-file', (_event, filePath) => {
+      if (!filePath || typeof filePath !== 'string') return { ok: false };
+      const payload = readPdfPayload(filePath);
+      if (!payload) return { ok: false };
+      return {
+        ok: true,
+        name: payload.name,
+        filePath: payload.filePath,
+        bytes: payload.bytes,
+      };
+    });
 
     ipcMain.handle('pm:shell-action', (_event, action) => {
       if (!mainWindow || mainWindow.isDestroyed()) return { ok: false };

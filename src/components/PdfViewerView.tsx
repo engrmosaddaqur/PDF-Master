@@ -15,9 +15,11 @@ import {
   Eye,
   EyeOff,
   FileCheck2,
+  FileText,
   FolderPlus,
   HardDriveDownload,
   Home,
+  Info,
   Layers,
   ListTree,
   Loader2,
@@ -26,6 +28,8 @@ import {
   Minimize2,
   Moon,
   MoreVertical,
+  PanelLeft,
+  PanelRight,
   Printer,
   RotateCcw,
   RotateCw,
@@ -71,7 +75,10 @@ import {
   shareBufferNativeOrWeb,
 } from '../services/deviceFileActions';
 import { usePdfPinchZoom } from '../hooks/usePdfPinchZoom';
-import type { WorkspaceCommandType } from '../services/desktopBridge';
+import {
+  emitWorkspaceTelemetry,
+  type WorkspaceCommandType,
+} from '../services/desktopBridge';
 
 interface PdfViewerViewProps {
   doc: DocumentRecord;
@@ -540,6 +547,10 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
   const [showFormListModal, setShowFormListModal] = useState(false);
   const [savingForm, setSavingForm] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
+  const [showLeftRail, setShowLeftRail] = useState(true);
+  const [showRightPane, setShowRightPane] = useState(true);
+  const [leftRailTab, setLeftRailTab] = useState<'thumbs' | 'outline' | 'bookmarks'>('thumbs');
+  const [viewerContextMenu, setViewerContextMenu] = useState<{ x: number; y: number } | null>(null);
 
   // Password-protected PDF session unlock
   const [unlockedSession, setUnlockedSession] = useState<{
@@ -747,9 +758,9 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     };
   }, [doc.id, effectivePdfBytes, extraRotation]);
 
-  // Lazy-load PDF Outline when navigation drawer opens
+  // Lazy-load PDF Outline when navigation drawer or left rail opens
   useEffect(() => {
-    if (!showNavDrawer || outlineLoaded) return;
+    if ((!showNavDrawer && !(showLeftRail && leftRailTab === 'outline')) || outlineLoaded) return;
     let active = true;
     extractPdfOutline(effectivePdfBytes)
       .then((entries) => {
@@ -764,7 +775,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     return () => {
       active = false;
     };
-  }, [showNavDrawer, outlineLoaded, effectivePdfBytes]);
+  }, [showNavDrawer, showLeftRail, leftRailTab, outlineLoaded, effectivePdfBytes]);
 
   // Lazy-extract all page texts only when user opens search
   useEffect(() => {
@@ -1334,14 +1345,53 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     setReadingMode((m) => (m === 'normal' ? 'sepia' : m === 'sepia' ? 'night' : 'normal'));
   };
 
-  const viewerCommandRef = useRef<(cmd: WorkspaceCommandType) => void>(() => {});
-  viewerCommandRef.current = (cmd) => {
+  // Broadcast active viewer state to the bottom Desktop Status Bar
+  useEffect(() => {
+    emitWorkspaceTelemetry({
+      currentPage,
+      pageCount: doc.pageCount,
+      scale,
+      viewMode,
+      readingMode,
+      pageWidthPt: defaultPageDims.width,
+      pageHeightPt: defaultPageDims.height,
+      hasUnsavedChanges: false,
+    });
+  }, [
+    currentPage,
+    doc.pageCount,
+    scale,
+    viewMode,
+    readingMode,
+    defaultPageDims.width,
+    defaultPageDims.height,
+  ]);
+
+  // Dismiss viewer right-click context menu on Escape
+  useEffect(() => {
+    if (!viewerContextMenu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setViewerContextMenu(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [viewerContextMenu]);
+
+  const viewerCommandRef = useRef<
+    (cmd: WorkspaceCommandType, payload?: { scale?: number }) => void
+  >(() => {});
+  viewerCommandRef.current = (cmd, payload) => {
     switch (cmd) {
       case 'zoomIn':
         setScale((s) => Math.min(4.0, Number((s + 0.15).toFixed(2))));
         break;
       case 'zoomOut':
         setScale((s) => Math.max(0.35, Number((s - 0.15).toFixed(2))));
+        break;
+      case 'setScale':
+        if (typeof payload?.scale === 'number' && !Number.isNaN(payload.scale)) {
+          setScale(Math.max(0.35, Math.min(3.5, Number(payload.scale.toFixed(2)))));
+        }
         break;
       case 'fitWidth':
         handleFitWidth();
@@ -1383,13 +1433,24 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
       case 'toggleFullscreen':
         setIsFullscreen((v) => !v);
         break;
+      case 'toggleLeftRail':
+        setShowLeftRail((v) => !v);
+        break;
+      case 'toggleRightRail':
+        setShowRightPane((v) => !v);
+        break;
+      case 'openProperties':
+        window.dispatchEvent(new CustomEvent('pm-open-properties'));
+        break;
     }
   };
 
   useEffect(() => {
     const onCmd = (e: Event) => {
-      const cmd = (e as CustomEvent<{ command?: WorkspaceCommandType }>).detail?.command;
-      if (cmd) viewerCommandRef.current(cmd);
+      const detail = (
+        e as CustomEvent<{ command?: WorkspaceCommandType; payload?: { scale?: number } }>
+      ).detail;
+      if (detail?.command) viewerCommandRef.current(detail.command, detail.payload);
     };
     window.addEventListener('pm-workspace-command', onCmd);
     return () => window.removeEventListener('pm-workspace-command', onCmd);
@@ -1477,7 +1538,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     <div
       ref={viewerRootRef}
       style={{ touchAction: 'pan-x pan-y' }}
-      className={`fixed inset-x-0 bottom-0 top-[var(--pm-desktop-top,0px)] z-40 flex flex-col ${
+      className={`fixed inset-x-0 bottom-[var(--pm-desktop-bottom,0px)] top-[var(--pm-desktop-top,0px)] z-40 flex flex-col ${
         readingMode === 'night'
           ? 'bg-[#090D16]'
           : readingMode === 'sepia'
@@ -1485,22 +1546,331 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
           : 'bg-[#E5E9F0] dark:bg-[#0D1118]'
       }`}
     >
-      {/* Top Bar */}
+      {/* Unified Single-Row Desktop Acrobat Context Ribbon (md+) */}
       {!isFullscreen && (
-        <header className="flex items-center justify-between gap-2 px-3 py-2 md:py-1.5 bg-white/95 dark:bg-[#171B24] backdrop-blur-md border-b border-slate-200 dark:border-[#272F3D] shrink-0">
+        <div className="hidden md:flex items-center justify-between gap-2 px-3 h-[42px] bg-[#F5F7FA] dark:bg-[#161A23] border-b border-slate-300/80 dark:border-[#252D3B] shrink-0 relative">
+          {/* Left: Panel Toggle, Close/Back, Page Navigation, Zoom & Fit */}
+          <div className="flex items-center gap-1.5 min-w-0">
+            <button
+              type="button"
+              onClick={handleClose}
+              title={language === 'bn' ? 'হোমে ফিরে যান' : 'Back to Home'}
+              className="h-7 px-2 rounded-[4px] hover:bg-slate-200/70 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200 flex items-center gap-1 text-[11.5px] font-medium shrink-0"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">{language === 'bn' ? 'বন্ধ' : 'Close'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowLeftRail((v) => !v)}
+              title={language === 'bn' ? 'বাম নেভিগেশন প্যানেল' : 'Toggle Left Navigation Rail'}
+              className={`hidden lg:flex h-7 w-7 items-center justify-center rounded-[4px] transition-colors shrink-0 ${
+                showLeftRail
+                  ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
+              }`}
+            >
+              <PanelLeft className="w-3.5 h-3.5" />
+            </button>
+
+            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] shrink-0" />
+
+            {/* Page Prev / Jump / Next */}
+            <div className="flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => jumpToPage(currentPage - 1)}
+                disabled={currentPage <= 1}
+                aria-label="Previous page"
+                className="h-7 w-6 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10 disabled:opacity-35"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const parsed = parseInt(pageJumpInput, 10);
+                  if (!Number.isNaN(parsed)) jumpToPage(parsed);
+                }}
+                className="flex items-center gap-1 text-[11.5px] font-mono-nums text-slate-600 dark:text-slate-300"
+              >
+                <input
+                  type="number"
+                  min={1}
+                  max={doc.pageCount}
+                  value={pageJumpInput}
+                  onChange={(e) => setPageJumpInput(e.target.value)}
+                  onBlur={() => {
+                    const parsed = parseInt(pageJumpInput, 10);
+                    if (!Number.isNaN(parsed) && parsed !== currentPage) {
+                      jumpToPage(parsed);
+                    } else {
+                      setPageJumpInput(String(currentPage));
+                    }
+                  }}
+                  aria-label="Jump to page number"
+                  className="w-10 h-6 px-1 text-center rounded-[4px] bg-white dark:bg-[#10141C] text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-[#2C3546]"
+                />
+                <span>/ {doc.pageCount}</span>
+              </form>
+              <button
+                type="button"
+                onClick={() => jumpToPage(currentPage + 1)}
+                disabled={currentPage >= doc.pageCount}
+                aria-label="Next page"
+                className="h-7 w-6 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10 disabled:opacity-35"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] shrink-0" />
+
+            {/* Zoom & Fit Controls */}
+            <div className="flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setScale((s) => Math.max(0.35, Number((s - 0.15).toFixed(2))))}
+                title="Zoom Out (Ctrl+-)"
+                className="h-7 w-7 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10"
+              >
+                <ZoomOut className="w-3.5 h-3.5" />
+              </button>
+              <span className="w-11 text-center font-mono-nums text-[11.5px] font-semibold text-slate-700 dark:text-slate-200">
+                {Math.round(scale * 100)}%
+              </span>
+              <button
+                type="button"
+                onClick={() => setScale((s) => Math.min(4.0, Number((s + 0.15).toFixed(2))))}
+                title="Zoom In (Ctrl+=)"
+                className="h-7 w-7 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={handleFitWidth}
+                className="h-7 px-2 rounded-[4px] text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-white/10 whitespace-nowrap"
+              >
+                {t.viewer.fitWidth}
+              </button>
+              <button
+                type="button"
+                onClick={handleFitPage}
+                className="hidden xl:inline-flex items-center h-7 px-2 rounded-[4px] text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-white/10 whitespace-nowrap"
+              >
+                {t.viewer.fitPage}
+              </button>
+            </div>
+
+            <span className="hidden xl:inline-block h-4 w-px bg-slate-300 dark:bg-[#2A3242] shrink-0" />
+
+            {/* View Layout + Eye-Comfort + Text Select */}
+            <div className="hidden xl:flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setViewMode('continuous')}
+                title={t.viewer.continuous}
+                className={`h-7 px-2 rounded-[4px] text-[11px] font-medium ${
+                  viewMode === 'continuous'
+                    ? 'bg-white dark:bg-[#242B38] text-[#2563EB] dark:text-cyan-400 shadow-xs border border-slate-300/70 dark:border-[#323C4F]'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
+                }`}
+              >
+                {t.viewer.continuous}
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('single')}
+                title={t.viewer.single}
+                className={`h-7 px-2 rounded-[4px] text-[11px] font-medium ${
+                  viewMode === 'single'
+                    ? 'bg-white dark:bg-[#242B38] text-[#2563EB] dark:text-cyan-400 shadow-xs border border-slate-300/70 dark:border-[#323C4F]'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
+                }`}
+              >
+                {t.viewer.single}
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('double')}
+                title={language === 'bn' ? '২-পৃষ্ঠা স্প্রেড' : '2-Page Spread'}
+                className={`h-7 px-2 rounded-[4px] text-[11px] font-medium flex items-center gap-1 ${
+                  viewMode === 'double'
+                    ? 'bg-white dark:bg-[#242B38] text-[#2563EB] dark:text-cyan-400 shadow-xs border border-slate-300/70 dark:border-[#323C4F]'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
+                }`}
+              >
+                <Columns2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={cycleReadingMode}
+                title={t.viewer.normalMode}
+                className="h-7 w-7 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10"
+              >
+                {readingMode === 'night' ? (
+                  <Moon className="w-3.5 h-3.5 text-cyan-400" />
+                ) : readingMode === 'sepia' ? (
+                  <BookOpen className="w-3.5 h-3.5 text-amber-600" />
+                ) : (
+                  <Sun className="w-3.5 h-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setTextSelectEnabled((v) => !v)}
+                title={t.viewer.textSelect}
+                className={`h-7 px-2 rounded-[4px] text-[11px] font-medium flex items-center gap-1 ${
+                  textSelectEnabled
+                    ? 'bg-[#2563EB] text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
+                }`}
+              >
+                <TextCursorInput className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Right: Acrobat Document Actions */}
+          <div className="flex items-center gap-1 shrink-0">
+            {formFields.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setFormFillMode((v) => !v)}
+                className={`h-7 px-2 rounded-[4px] text-[11px] font-semibold flex items-center gap-1 ${
+                  formFillMode
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                }`}
+              >
+                <CheckSquare className="w-3.5 h-3.5" />
+                <span>
+                  {t.viewer.forms} ({uniqueFieldDescriptors.length})
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenEditor}
+              className="h-7 px-2.5 rounded-[4px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[11.5px] font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              <Edit3 className="w-3.5 h-3.5" />
+              <span>{t.viewer.editMode}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenOrganizer}
+              className="h-7 px-2 rounded-[4px] border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#1E2430] hover:bg-slate-100 dark:hover:bg-[#262E3D] text-[11.5px] font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">{t.viewer.organize}</span>
+            </button>
+            <button
+              type="button"
+              onClick={openCropModal}
+              title={t.viewer.cropPage}
+              className="h-7 px-2 rounded-[4px] border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#1E2430] hover:bg-slate-100 dark:hover:bg-[#262E3D] text-[11.5px] font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1"
+            >
+              <Crop className="w-3.5 h-3.5 text-cyan-500" />
+              <span className="hidden lg:inline">{t.viewer.cropPage}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleRotateSave}
+              title={t.viewer.rotate}
+              className="h-7 w-7 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10"
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void saveBufferToDeviceStorage(doc.pdfBytes, doc.name, 'application/pdf')}
+              title={t.viewer.saveToLocalStorage}
+              className="h-7 w-7 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10"
+            >
+              <HardDriveDownload className="w-3.5 h-3.5 text-[#2563EB]" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void handlePrintPdf()}
+              disabled={printingPdf}
+              title={language === 'bn' ? 'প্রিন্ট পিডিএফ' : 'Print PDF'}
+              className="h-7 w-7 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10 disabled:opacity-45"
+            >
+              <Printer className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowSearch((v) => !v)}
+              title="Find (Ctrl+F)"
+              className={`h-7 w-7 flex items-center justify-center rounded-[4px] ${
+                showSearch
+                  ? 'bg-[#2563EB]/15 text-[#2563EB]'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
+              }`}
+            >
+              <Search className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={toggleBookmark}
+              title={t.viewer.bookmark}
+              className={`h-7 w-7 flex items-center justify-center rounded-[4px] ${
+                isCurrentBookmarked
+                  ? 'text-[#2563EB]'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
+              }`}
+            >
+              <Bookmark className={`w-3.5 h-3.5 ${isCurrentBookmarked ? 'fill-current' : ''}`} />
+            </button>
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent('pm-open-properties'))}
+              title={language === 'bn' ? 'ডকুমেন্ট প্রোপার্টিজ (Ctrl+D)' : 'Document Properties (Ctrl+D)'}
+              className="h-7 w-7 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10"
+            >
+              <Info className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowRightPane((v) => !v)}
+              title={language === 'bn' ? 'ডানদিকের টুলস প্যানেল' : 'Toggle Quick-Tools Pane'}
+              className={`hidden xl:flex h-7 w-7 items-center justify-center rounded-[4px] transition-colors ${
+                showRightPane
+                  ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
+              }`}
+            >
+              <PanelRight className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsFullscreen(true)}
+              title="Fullscreen (F11)"
+              className="h-7 w-7 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile Top Bar (< md only) */}
+      {!isFullscreen && (
+        <header className="md:hidden flex items-center justify-between gap-2 px-3 py-2 bg-white/95 dark:bg-[#171B24] backdrop-blur-md border-b border-slate-200 dark:border-[#272F3D] shrink-0">
           <div className="flex items-center gap-1.5 min-w-0">
             <button
               onClick={handleClose}
               aria-label="Back"
-              className="min-h-[44px] min-w-[44px] md:min-h-[32px] md:min-w-[32px] flex items-center justify-center rounded-xl md:rounded-[5px] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10"
             >
-              <ArrowLeft className="w-5 h-5 md:w-4 md:h-4" />
+              <ArrowLeft className="w-5 h-5" />
             </button>
-            <div className="min-w-0 md:flex md:items-center md:gap-3">
-              <h1 className="text-sm md:text-[13px] font-bold text-[#142B4A] dark:text-white truncate max-w-[160px] sm:max-w-xs">
+            <div className="min-w-0">
+              <h1 className="text-sm font-bold text-[#142B4A] dark:text-white truncate max-w-[160px] sm:max-w-xs">
                 {doc.name}
               </h1>
-              <span className="hidden md:inline-block h-4 w-px bg-slate-200 dark:bg-[#2B3342]" />
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -1525,7 +1895,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
                     }
                   }}
                   aria-label="Jump to page number"
-                  className="w-11 px-1 py-0.5 text-center rounded md:rounded-[4px] bg-slate-100 dark:bg-[#10141C] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-[#2C3546]"
+                  className="w-11 px-1 py-0.5 text-center rounded bg-slate-100 dark:bg-[#10141C] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-[#2C3546]"
                 />
                 <span>
                   {t.viewer.of} {doc.pageCount} · {Math.round(scale * 100)}%
@@ -1534,45 +1904,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-0.5 md:gap-1 shrink-0 relative">
-            {/* Desktop Quick Acrobat Buttons */}
-            <div className="hidden md:flex items-center gap-1 mr-1 pr-2 border-r border-slate-200 dark:border-[#2B3342]">
-              <button
-                type="button"
-                onClick={onOpenEditor}
-                className="h-[30px] px-2.5 rounded-[5px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[11.5px] font-semibold flex items-center gap-1.5 transition-colors"
-              >
-                <Edit3 className="w-3.5 h-3.5" />
-                <span>{t.viewer.editMode}</span>
-              </button>
-              <button
-                type="button"
-                onClick={onOpenOrganizer}
-                className="h-[30px] px-2.5 rounded-[5px] border border-slate-200 dark:border-[#2C3546] bg-slate-50 dark:bg-[#1E2430] hover:bg-slate-100 dark:hover:bg-[#262E3D] text-[11.5px] font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition-colors"
-              >
-                <Layers className="w-3.5 h-3.5" />
-                <span>{t.viewer.organize}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void saveBufferToDeviceStorage(doc.pdfBytes, doc.name, 'application/pdf')}
-                title={t.viewer.saveToLocalStorage}
-                className="h-[30px] px-2.5 rounded-[5px] border border-slate-200 dark:border-[#2C3546] bg-slate-50 dark:bg-[#1E2430] hover:bg-slate-100 dark:hover:bg-[#262E3D] text-[11.5px] font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition-colors"
-              >
-                <HardDriveDownload className="w-3.5 h-3.5 text-[#2563EB]" />
-                <span>{language === 'bn' ? 'সেভ অ্যাজ' : 'Save As'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void handlePrintPdf()}
-                disabled={printingPdf}
-                title={language === 'bn' ? 'প্রিন্ট পিডিএফ' : 'Print PDF'}
-                className="h-[30px] px-2.5 rounded-[5px] border border-slate-200 dark:border-[#2C3546] bg-slate-50 dark:bg-[#1E2430] hover:bg-slate-100 dark:hover:bg-[#262E3D] text-[11.5px] font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition-colors disabled:opacity-50"
-              >
-                <Printer className="w-3.5 h-3.5" />
-                <span>{language === 'bn' ? 'প্রিন্ট' : 'Print'}</span>
-              </button>
-            </div>
+          <div className="flex items-center gap-0.5 shrink-0 relative">
 
             <button
               onClick={() => setShowNavDrawer(true)}
@@ -1853,9 +2185,9 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
         </div>
       )}
 
-      {/* Secondary Reading Controls */}
+      {/* Secondary Reading Controls (< md mobile only) */}
       {!isFullscreen && (
-        <div className="flex items-center gap-1.5 px-3 py-1.5 md:py-1 bg-[#F8FAFC] dark:bg-[#141821] border-b border-slate-200 dark:border-[#272F3D] overflow-x-auto no-scrollbar shrink-0">
+        <div className="md:hidden flex items-center gap-1.5 px-3 py-1.5 bg-[#F8FAFC] dark:bg-[#141821] border-b border-slate-200 dark:border-[#272F3D] overflow-x-auto no-scrollbar shrink-0">
           <div className="flex items-center bg-slate-100 dark:bg-[#1D232E] border border-slate-200/80 dark:border-[#2C3546] rounded-lg md:rounded-[5px] p-0.5 shrink-0">
             <button
               onClick={() => setViewMode('continuous')}
@@ -2092,53 +2424,204 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
         </div>
       )}
 
-      {/* PDF Canvas Viewport */}
-      <div
-        ref={(el) => {
-          containerRef.current = el;
-          setScrollRootEl(el);
-        }}
-        style={{
-          touchAction: 'pan-x pan-y',
-          overscrollBehavior: 'contain',
-          scrollBehavior: 'auto',
-          WebkitOverflowScrolling: 'touch',
-        }}
-        className={`flex-1 overflow-auto ${textSelectEnabled ? 'cursor-text' : 'cursor-grab'}`}
-      >
-        {viewMode === 'single' ? (
-          <div
-            ref={scrollContentRef}
-            className="min-w-full min-h-full w-fit px-3 sm:px-6 py-4 flex flex-col items-center"
-          >
-            <LazyPageCanvas
-              pdfBytes={effectivePdfBytes}
-              pageNumber={currentPage}
-              scale={scale}
-              renderScale={renderScale}
-              rotation={extraRotation}
-              readingMode={readingMode}
-              textSelectEnabled={textSelectEnabled}
-              searchQuery={searchQuery}
-              formFillMode={formFillMode}
-              pageFormFields={formFields.filter((f) => f.pageNumber === currentPage)}
-              formValues={formValues}
-              onFormValueChange={handleFormValueChange}
-              isBookmarked={isCurrentBookmarked}
-              defaultDims={defaultPageDims}
-              shouldRender
-              registerPageRef={registerPageRef}
-              onPasswordRequired={() => setNeedsPasswordUnlock(true)}
-            />
-          </div>
-        ) : viewMode === 'double' ? (
-          <div
-            ref={scrollContentRef}
-            className="min-w-full min-h-full w-fit px-3 sm:px-6 py-4 flex flex-col md:flex-row items-start justify-center gap-4"
-          >
-            {[currentPage, currentPage + 1]
-              .filter((p) => p >= 1 && p <= doc.pageCount)
-              .map((pNum) => (
+      {/* Docked Acrobat Three-Column Reader Workspace (Left Rail + Canvas + Right Quick-Tools) */}
+      <div className="flex-1 flex overflow-hidden relative">
+        {/* Docked Collapsible Left Navigation Rail (Thumbnails / Outline / Bookmarks) on lg+ */}
+        {!isFullscreen && showLeftRail && (
+          <aside className="hidden lg:flex w-[220px] shrink-0 flex-col bg-[#F5F7FA] dark:bg-[#141821] border-r border-slate-300/80 dark:border-[#252D3B] select-none">
+            <div className="p-1.5 border-b border-slate-200 dark:border-[#252D3B] grid grid-cols-3 gap-1">
+              <button
+                type="button"
+                onClick={() => setLeftRailTab('thumbs')}
+                className={`h-7 rounded-[4px] text-[11px] font-semibold transition-colors ${
+                  leftRailTab === 'thumbs'
+                    ? 'bg-white dark:bg-[#232A37] text-[#2563EB] dark:text-cyan-400 shadow-xs border border-slate-200 dark:border-[#323C4F]'
+                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-white/5'
+                }`}
+              >
+                {language === 'bn' ? 'পৃষ্ঠা' : 'Pages'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setLeftRailTab('outline')}
+                className={`h-7 rounded-[4px] text-[11px] font-semibold transition-colors ${
+                  leftRailTab === 'outline'
+                    ? 'bg-white dark:bg-[#232A37] text-[#2563EB] dark:text-cyan-400 shadow-xs border border-slate-200 dark:border-[#323C4F]'
+                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-white/5'
+                }`}
+              >
+                {t.viewer.outlineTab}
+              </button>
+              <button
+                type="button"
+                onClick={() => setLeftRailTab('bookmarks')}
+                className={`h-7 rounded-[4px] text-[11px] font-semibold transition-colors ${
+                  leftRailTab === 'bookmarks'
+                    ? 'bg-white dark:bg-[#232A37] text-[#2563EB] dark:text-cyan-400 shadow-xs border border-slate-200 dark:border-[#323C4F]'
+                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-white/5'
+                }`}
+              >
+                {language === 'bn' ? `বুক (${bookmarks.length})` : `Marks (${bookmarks.length})`}
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-2.5 space-y-2.5">
+              {leftRailTab === 'thumbs' ? (
+                <div className="grid grid-cols-2 gap-2">
+                  {Array.from({ length: doc.pageCount }, (_, i) => i + 1).map((pNum) => (
+                    <ThumbGridTile
+                      key={pNum}
+                      pdfBytes={effectivePdfBytes}
+                      pageNumber={pNum}
+                      isActive={currentPage === pNum}
+                      isBookmarked={bookmarks.includes(pNum)}
+                      onSelect={(p) => jumpToPage(p)}
+                    />
+                  ))}
+                </div>
+              ) : leftRailTab === 'outline' ? (
+                outlineEntries.length === 0 ? (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 text-center py-8">
+                    {t.viewer.noOutline}
+                  </p>
+                ) : (
+                  <div className="space-y-0.5">
+                    {outlineEntries.map((item, idx) => (
+                      <button
+                        key={`rail_${item.title}_${idx}`}
+                        type="button"
+                        onClick={() => jumpToPage(item.pageNumber)}
+                        style={{ paddingLeft: `${8 + item.level * 12}px` }}
+                        className="w-full py-1.5 pr-2 rounded-[4px] hover:bg-slate-200/70 dark:hover:bg-white/8 text-left flex items-center justify-between gap-2 text-[11.5px]"
+                      >
+                        <span className="truncate font-medium text-slate-700 dark:text-slate-200">
+                          {item.title}
+                        </span>
+                        <span className="font-mono-nums text-[10px] text-slate-400 shrink-0">
+                          P{item.pageNumber}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )
+              ) : bookmarks.length === 0 ? (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 text-center py-8">
+                  {language === 'bn'
+                    ? 'কোনো বুকমার্ক করা পৃষ্ঠা নেই।'
+                    : 'No bookmarked pages yet.'}
+                </p>
+              ) : (
+                <div className="space-y-1">
+                  {bookmarks.map((bp) => (
+                    <button
+                      key={`rail_bm_${bp}`}
+                      type="button"
+                      onClick={() => jumpToPage(bp)}
+                      className={`w-full px-2.5 py-2 rounded-[5px] flex items-center justify-between text-xs font-medium transition-colors ${
+                        currentPage === bp
+                          ? 'bg-[#2563EB] text-white'
+                          : 'bg-white dark:bg-[#1C222E] text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-[#252D3C]'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Bookmark className="w-3.5 h-3.5 fill-current" />
+                        <span>
+                          {language === 'bn' ? `পৃষ্ঠা ${bp}` : `Page ${bp}`}
+                        </span>
+                      </span>
+                      <span className="font-mono-nums text-[10.5px] opacity-80">P{bp}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </aside>
+        )}
+
+        {/* PDF Canvas Viewport */}
+        <div
+          ref={(el) => {
+            containerRef.current = el;
+            setScrollRootEl(el);
+          }}
+          onContextMenu={(e) => {
+            if (window.innerWidth >= 768) {
+              e.preventDefault();
+              setViewerContextMenu({
+                x: Math.min(e.clientX, window.innerWidth - 220),
+                y: Math.min(e.clientY, window.innerHeight - 280),
+              });
+            }
+          }}
+          style={{
+            touchAction: 'pan-x pan-y',
+            overscrollBehavior: 'contain',
+            scrollBehavior: 'auto',
+            WebkitOverflowScrolling: 'touch',
+          }}
+          className={`flex-1 overflow-auto ${textSelectEnabled ? 'cursor-text' : 'cursor-grab'}`}
+        >
+          {viewMode === 'single' ? (
+            <div
+              ref={scrollContentRef}
+              className="min-w-full min-h-full w-fit px-3 sm:px-6 py-4 flex flex-col items-center"
+            >
+              <LazyPageCanvas
+                pdfBytes={effectivePdfBytes}
+                pageNumber={currentPage}
+                scale={scale}
+                renderScale={renderScale}
+                rotation={extraRotation}
+                readingMode={readingMode}
+                textSelectEnabled={textSelectEnabled}
+                searchQuery={searchQuery}
+                formFillMode={formFillMode}
+                pageFormFields={formFields.filter((f) => f.pageNumber === currentPage)}
+                formValues={formValues}
+                onFormValueChange={handleFormValueChange}
+                isBookmarked={isCurrentBookmarked}
+                defaultDims={defaultPageDims}
+                shouldRender
+                registerPageRef={registerPageRef}
+                onPasswordRequired={() => setNeedsPasswordUnlock(true)}
+              />
+            </div>
+          ) : viewMode === 'double' ? (
+            <div
+              ref={scrollContentRef}
+              className="min-w-full min-h-full w-fit px-3 sm:px-6 py-4 flex flex-col md:flex-row items-start justify-center gap-4"
+            >
+              {[currentPage, currentPage + 1]
+                .filter((p) => p >= 1 && p <= doc.pageCount)
+                .map((pNum) => (
+                  <LazyPageCanvas
+                    key={pNum}
+                    pdfBytes={effectivePdfBytes}
+                    pageNumber={pNum}
+                    scale={scale}
+                    renderScale={renderScale}
+                    rotation={extraRotation}
+                    readingMode={readingMode}
+                    textSelectEnabled={textSelectEnabled}
+                    searchQuery={searchQuery}
+                    formFillMode={formFillMode}
+                    pageFormFields={formFields.filter((f) => f.pageNumber === pNum)}
+                    formValues={formValues}
+                    onFormValueChange={handleFormValueChange}
+                    isBookmarked={bookmarks.includes(pNum)}
+                    defaultDims={defaultPageDims}
+                    shouldRender
+                    registerPageRef={registerPageRef}
+                    onPasswordRequired={() => setNeedsPasswordUnlock(true)}
+                  />
+                ))}
+            </div>
+          ) : (
+            <div
+              ref={scrollContentRef}
+              className="min-w-full min-h-full w-fit px-3 sm:px-6 py-4 flex flex-col items-center"
+            >
+              {Array.from({ length: doc.pageCount }, (_, i) => i + 1).map((pNum) => (
                 <LazyPageCanvas
                   key={pNum}
                   pdfBytes={effectivePdfBytes}
@@ -2155,46 +2638,239 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
                   onFormValueChange={handleFormValueChange}
                   isBookmarked={bookmarks.includes(pNum)}
                   defaultDims={defaultPageDims}
-                  shouldRender
+                  shouldRender={pNum <= 2 || visiblePages.has(pNum) || Math.abs(pNum - currentPage) <= 1}
                   registerPageRef={registerPageRef}
                   onPasswordRequired={() => setNeedsPasswordUnlock(true)}
                 />
               ))}
-          </div>
-        ) : (
-          <div
-            ref={scrollContentRef}
-            className="min-w-full min-h-full w-fit px-3 sm:px-6 py-4 flex flex-col items-center"
-          >
-            {Array.from({ length: doc.pageCount }, (_, i) => i + 1).map((pNum) => (
-              <LazyPageCanvas
-                key={pNum}
-                pdfBytes={effectivePdfBytes}
-                pageNumber={pNum}
-                scale={scale}
-                renderScale={renderScale}
-                rotation={extraRotation}
-                readingMode={readingMode}
-                textSelectEnabled={textSelectEnabled}
-                searchQuery={searchQuery}
-                formFillMode={formFillMode}
-                pageFormFields={formFields.filter((f) => f.pageNumber === pNum)}
-                formValues={formValues}
-                onFormValueChange={handleFormValueChange}
-                isBookmarked={bookmarks.includes(pNum)}
-                defaultDims={defaultPageDims}
-                shouldRender={pNum <= 2 || visiblePages.has(pNum) || Math.abs(pNum - currentPage) <= 1}
-                registerPageRef={registerPageRef}
-                onPasswordRequired={() => setNeedsPasswordUnlock(true)}
-              />
-            ))}
-          </div>
+            </div>
+          )}
+        </div>
+
+        {/* Docked Right Acrobat Quick-Tools Pane (xl+) */}
+        {!isFullscreen && showRightPane && (
+          <aside className="hidden xl:flex w-[188px] shrink-0 flex-col bg-[#F5F7FA] dark:bg-[#141821] border-l border-slate-300/80 dark:border-[#252D3B] select-none">
+            <div className="px-3 py-2 border-b border-slate-200 dark:border-[#252D3B] flex items-center justify-between">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                {language === 'bn' ? 'ডকুমেন্ট টুলস' : 'Quick Tools'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowRightPane(false)}
+                aria-label="Hide tools pane"
+                className="w-5 h-5 rounded hover:bg-slate-200 dark:hover:bg-white/10 flex items-center justify-center text-slate-500"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+            <div className="p-2 space-y-1 overflow-y-auto flex-1">
+              {[
+                {
+                  id: 'edit',
+                  label: t.viewer.editMode,
+                  icon: <Edit3 className="w-3.5 h-3.5 text-[#2563EB]" />,
+                  onClick: onOpenEditor,
+                },
+                {
+                  id: 'org',
+                  label: t.viewer.organize,
+                  icon: <Layers className="w-3.5 h-3.5 text-indigo-500" />,
+                  onClick: onOpenOrganizer,
+                },
+                {
+                  id: 'crop',
+                  label: t.viewer.cropPage,
+                  icon: <Crop className="w-3.5 h-3.5 text-cyan-500" />,
+                  onClick: openCropModal,
+                },
+                {
+                  id: 'rotate',
+                  label: t.viewer.rotate,
+                  icon: <RotateCw className="w-3.5 h-3.5 text-amber-500" />,
+                  onClick: handleRotateSave,
+                },
+                {
+                  id: 'copy',
+                  label: t.viewer.copyText,
+                  icon: <Copy className="w-3.5 h-3.5 text-emerald-500" />,
+                  onClick: () => setShowTextModal(true),
+                },
+                {
+                  id: 'print',
+                  label: language === 'bn' ? 'প্রিন্ট পিডিএফ' : 'Print PDF',
+                  icon: <Printer className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300" />,
+                  onClick: () => void handlePrintPdf(),
+                },
+                {
+                  id: 'save',
+                  label: language === 'bn' ? 'ডিস্কে সেভ করুন' : 'Save Copy As...',
+                  icon: <HardDriveDownload className="w-3.5 h-3.5 text-[#2563EB]" />,
+                  onClick: () =>
+                    void saveBufferToDeviceStorage(doc.pdfBytes, doc.name, 'application/pdf'),
+                },
+                {
+                  id: 'share',
+                  label: t.viewer.share,
+                  icon: <Share2 className="w-3.5 h-3.5 text-violet-500" />,
+                  onClick: () => void handleShare(),
+                },
+                {
+                  id: 'props',
+                  label: language === 'bn' ? 'প্রোপার্টিজ...' : 'Properties...',
+                  icon: <Info className="w-3.5 h-3.5 text-slate-500" />,
+                  onClick: () => window.dispatchEvent(new CustomEvent('pm-open-properties')),
+                },
+              ].map((tool) => (
+                <button
+                  key={tool.id}
+                  type="button"
+                  onClick={tool.onClick}
+                  className="w-full px-2.5 py-2 rounded-[5px] bg-white dark:bg-[#1B202B] hover:bg-slate-100 dark:hover:bg-[#232A38] border border-slate-200/80 dark:border-[#293141] flex items-center gap-2 text-left text-[11.5px] font-medium text-slate-700 dark:text-slate-200 transition-colors"
+                >
+                  <span className="shrink-0">{tool.icon}</span>
+                  <span className="truncate">{tool.label}</span>
+                </button>
+              ))}
+
+              {isExternalSession && onSaveExternalToVault && (
+                <button
+                  type="button"
+                  onClick={() => void onSaveExternalToVault(doc)}
+                  className="w-full mt-2 px-2.5 py-2 rounded-[5px] bg-emerald-600 hover:bg-emerald-700 text-white flex items-center gap-2 text-left text-[11.5px] font-semibold transition-colors"
+                >
+                  <FolderPlus className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{t.viewer.saveToVault}</span>
+                </button>
+              )}
+            </div>
+          </aside>
         )}
       </div>
 
-      {/* Bottom Action & Page Navigation Bar */}
+      {/* Desktop Right-Click Canvas Context Menu */}
+      {viewerContextMenu && (
+        <>
+          <div
+            className="fixed inset-0 z-[75]"
+            onClick={() => setViewerContextMenu(null)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setViewerContextMenu(null);
+            }}
+          />
+          <div
+            style={{ left: viewerContextMenu.x, top: viewerContextMenu.y }}
+            className="fixed z-[80] w-52 rounded-md bg-white dark:bg-[#1E2430] border border-slate-300 dark:border-[#323B4D] shadow-2xl py-1 text-[12px]"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setViewerContextMenu(null);
+                setShowTextModal(true);
+              }}
+              className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              <span>{t.viewer.copyText}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setViewerContextMenu(null);
+                setTextSelectEnabled((v) => !v);
+              }}
+              className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2"
+            >
+              <TextCursorInput className="w-3.5 h-3.5" />
+              <span>{t.viewer.textSelect}</span>
+            </button>
+            <div className="my-1 border-t border-slate-200 dark:border-[#2C3546]" />
+            <button
+              type="button"
+              onClick={() => {
+                setViewerContextMenu(null);
+                setScale((s) => Math.min(4.0, Number((s + 0.15).toFixed(2))));
+              }}
+              className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+              <span>{language === 'bn' ? 'জুম ইন' : 'Zoom In'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setViewerContextMenu(null);
+                setScale((s) => Math.max(0.35, Number((s - 0.15).toFixed(2))));
+              }}
+              className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+              <span>{language === 'bn' ? 'জুম আউট' : 'Zoom Out'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setViewerContextMenu(null);
+                handleFitWidth();
+              }}
+              className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+              <span>{t.viewer.fitWidth}</span>
+            </button>
+            <div className="my-1 border-t border-slate-200 dark:border-[#2C3546]" />
+            <button
+              type="button"
+              onClick={() => {
+                setViewerContextMenu(null);
+                void handleRotateSave();
+              }}
+              className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2"
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+              <span>{t.viewer.rotate}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setViewerContextMenu(null);
+                openCropModal();
+              }}
+              className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2"
+            >
+              <Crop className="w-3.5 h-3.5" />
+              <span>{t.viewer.cropPage}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setViewerContextMenu(null);
+                void handlePrintPdf();
+              }}
+              className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>{language === 'bn' ? 'প্রিন্ট পিডিএফ' : 'Print PDF'}</span>
+            </button>
+            <div className="my-1 border-t border-slate-200 dark:border-[#2C3546]" />
+            <button
+              type="button"
+              onClick={() => {
+                setViewerContextMenu(null);
+                window.dispatchEvent(new CustomEvent('pm-open-properties'));
+              }}
+              className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2"
+            >
+              <Info className="w-3.5 h-3.5" />
+              <span>{language === 'bn' ? 'ডকুমেন্ট প্রোপার্টিজ...' : 'Document Properties...'}</span>
+            </button>
+          </div>
+        </>
+      )}
+
+      {/* Bottom Action & Page Navigation Bar (Mobile < md only) */}
       {!isFullscreen && (
-        <footer className="bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 px-3 py-2 pb-safe shrink-0">
+        <footer className="md:hidden bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 px-3 py-2 pb-safe shrink-0">
           {doc.pageCount > 1 && (
             <div className="flex items-center justify-between gap-3 pb-2 mb-2 border-b border-slate-100 dark:border-slate-800">
               <button

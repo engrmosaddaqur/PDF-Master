@@ -10,7 +10,7 @@ const pkgJson = JSON.parse(readFileSync(path.resolve(__dirname, 'package.json'),
 export default defineConfig(() => {
   return {
     define: {
-      __APP_VERSION__: JSON.stringify(pkgJson.version || '1.2.0'),
+      __APP_VERSION__: JSON.stringify(pkgJson.version || '1.0.0'),
     },
     worker: {
       format: 'es' as const,

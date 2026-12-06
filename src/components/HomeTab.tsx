@@ -11,6 +11,7 @@ import {
   Folder,
   Image as ImageIcon,
   LayoutGrid,
+  List,
   Loader2,
   Minimize2,
   RefreshCw,
@@ -29,7 +30,7 @@ import type {
   DocumentRecord,
 } from '../types';
 import { getT } from '../i18n/translations';
-import { formatRelativeTime } from '../services/storageService';
+import { formatBytes, formatRelativeTime } from '../services/storageService';
 import { PdfMasterLogo } from './Logo';
 
 interface HomeTabProps {
@@ -60,6 +61,7 @@ export const HomeTab: React.FC<HomeTabProps> = ({
   const t = getT(language);
   const [search, setSearch] = useState('');
   const [backingUp, setBackingUp] = useState(false);
+  const [recentLayout, setRecentLayout] = useState<'grid' | 'table'>('grid');
 
   const activeDocs = useMemo(
     () => docs.filter((d) => !d.isTrashed).sort((a, b) => b.lastOpenedAt - a.lastOpenedAt),
@@ -208,43 +210,47 @@ export const HomeTab: React.FC<HomeTabProps> = ({
 
   return (
     <div className="space-y-6 pb-8">
-      {/* Top Hero Header (Blue-to-Navy Gradient Banner matching Screenshot) */}
-      <section className="-mx-4 md:mx-0 px-5 pt-5 pb-6 md:rounded-3xl bg-gradient-to-b from-[#1E40AF] via-[#15285A] to-[#0A0F1A] dark:from-[#1B3A7A] dark:via-[#111E3F] dark:to-[#0A0F1A] text-white space-y-5 shadow-lg shadow-blue-950/20">
-        <PdfMasterLogo
-          size={44}
-          showWordmark
-          showTagline
-          inverse
-          tagline={t.tagline}
-        />
+      {/* Top Hero Header (Mobile Full Banner / Desktop Compact Acrobat Welcome Strip) */}
+      <section className="-mx-4 md:mx-0 px-5 pt-5 pb-6 md:px-5 md:py-4 md:rounded-xl bg-gradient-to-b from-[#1E40AF] via-[#15285A] to-[#0A0F1A] dark:from-[#1B3A7A] dark:via-[#111E3F] dark:to-[#0A0F1A] text-white space-y-5 md:space-y-3 shadow-lg shadow-blue-950/20">
+        <div className="md:flex md:items-center md:justify-between md:gap-4 space-y-4 md:space-y-0">
+          <div className="space-y-3 md:space-y-1">
+            <PdfMasterLogo
+              size={44}
+              showWordmark
+              showTagline
+              inverse
+              tagline={t.tagline}
+            />
 
-        <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight leading-snug max-w-md">
-          {language === 'bn'
-            ? 'আপনার সব ডকুমেন্ট, এক জায়গায়'
-            : 'Your documents, all in one place'}
-        </h1>
+            <h1 className="font-display text-2xl sm:text-3xl md:text-xl font-extrabold tracking-tight leading-snug max-w-md md:max-w-lg">
+              {language === 'bn'
+                ? 'আপনার সব ডকুমেন্ট, এক জায়গায়'
+                : 'Your documents, all in one place'}
+            </h1>
+          </div>
 
-        <div className="flex items-center gap-2.5 min-h-[48px] px-4 rounded-full bg-[#0A0F1A]/75 border border-white/15 backdrop-blur-md">
-          <Search className="w-4 h-4 text-slate-400 shrink-0" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder={
-              language === 'bn' ? 'আপনার ডকুমেন্ট খুঁজুন' : 'Search your documents'
-            }
-            className="flex-1 bg-transparent text-sm text-white placeholder:text-slate-400 focus:outline-none"
-          />
-          {search && (
-            <button
-              type="button"
-              onClick={() => setSearch('')}
-              aria-label={language === 'bn' ? 'সার্চ মুছুন' : 'Clear search'}
-              className="min-h-[30px] min-w-[30px] flex items-center justify-center rounded-full text-slate-300 hover:text-white hover:bg-white/10"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          )}
+          <div className="flex items-center gap-2.5 min-h-[48px] md:min-h-[40px] md:w-80 lg:w-96 px-4 md:px-3.5 rounded-full md:rounded-lg bg-[#0A0F1A]/75 border border-white/15 backdrop-blur-md">
+            <Search className="w-4 h-4 text-slate-400 shrink-0" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={
+                language === 'bn' ? 'আপনার ডকুমেন্ট খুঁজুন' : 'Search your documents'
+              }
+              className="flex-1 bg-transparent text-sm md:text-xs text-white placeholder:text-slate-400 focus:outline-none"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                aria-label={language === 'bn' ? 'সার্চ মুছুন' : 'Clear search'}
+                className="min-h-[30px] min-w-[30px] flex items-center justify-center rounded-full text-slate-300 hover:text-white hover:bg-white/10"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
         </div>
       </section>
 
@@ -321,18 +327,48 @@ export const HomeTab: React.FC<HomeTabProps> = ({
         </div>
       </section>
 
-      {/* Recent Documents Portrait Carousel / Grid */}
+      {/* Recent Documents Portrait Carousel / Grid / Desktop Table */}
       <section className="space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
             {language === 'bn' ? 'সাম্প্রতিক ডকুমেন্ট' : 'Recent documents'}
           </h2>
-          <button
-            onClick={() => onNavigateFiles('recent')}
-            className="min-h-[36px] px-2 text-xs font-semibold text-[#3B82F6] hover:text-[#60A5FA]"
-          >
-            {language === 'bn' ? 'সব দেখুন' : 'See all'}
-          </button>
+          <div className="flex items-center gap-2">
+            {filteredDocs.length > 0 && (
+              <div className="hidden md:flex items-center p-0.5 rounded-md bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B]">
+                <button
+                  type="button"
+                  onClick={() => setRecentLayout('grid')}
+                  title={language === 'bn' ? 'গ্রিড ভিউ' : 'Grid View'}
+                  className={`h-6 px-2 rounded-[4px] flex items-center gap-1 text-[11px] font-semibold ${
+                    recentLayout === 'grid'
+                      ? 'bg-[#2563EB] text-white'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <LayoutGrid className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRecentLayout('table')}
+                  title={language === 'bn' ? 'তালিকা ভিউ' : 'Table View'}
+                  className={`h-6 px-2 rounded-[4px] flex items-center gap-1 text-[11px] font-semibold ${
+                    recentLayout === 'table'
+                      ? 'bg-[#2563EB] text-white'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <List className="w-3 h-3" />
+                </button>
+              </div>
+            )}
+            <button
+              onClick={() => onNavigateFiles('recent')}
+              className="min-h-[36px] px-2 text-xs font-semibold text-[#3B82F6] hover:text-[#60A5FA]"
+            >
+              {language === 'bn' ? 'সব দেখুন' : 'See all'}
+            </button>
+          </div>
         </div>
 
         {filteredDocs.length === 0 ? (
@@ -366,38 +402,96 @@ export const HomeTab: React.FC<HomeTabProps> = ({
             </div>
           </div>
         ) : (
-          <div className="flex gap-3 overflow-x-auto no-scrollbar pb-1 md:grid md:grid-cols-4 lg:grid-cols-5">
-            {filteredDocs.map((doc) => (
-              <button
-                key={doc.id}
-                onClick={() => onOpenWorkspace({ type: 'viewer', docId: doc.id })}
-                className="w-40 md:w-auto shrink-0 rounded-2xl bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] hover:border-[#3B82F6]/50 p-2.5 text-left transition-colors active:scale-[0.98]"
-              >
-                <div className="aspect-[3/4] w-full rounded-xl bg-white border border-slate-200 dark:border-slate-700/60 overflow-hidden relative flex items-center justify-center mb-2.5">
-                  {doc.thumbnailDataUrl ? (
-                    <img
-                      src={doc.thumbnailDataUrl}
-                      alt={doc.name}
-                      loading="lazy"
-                      decoding="async"
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <FileText className="w-8 h-8 text-slate-300" />
-                  )}
-                  <span className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded-md bg-rose-500 text-white text-[9.5px] font-extrabold tracking-wide shadow-xs">
-                    PDF
-                  </span>
-                </div>
-                <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                  {doc.name}
-                </p>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                  {formatRelativeTime(doc.updatedAt, language)}
-                </p>
-              </button>
-            ))}
-          </div>
+          <>
+            {recentLayout === 'table' && (
+              <div className="hidden md:block rounded-lg bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] overflow-hidden shadow-xs">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="bg-[#F5F7FA] dark:bg-[#161E2E] border-b border-slate-200 dark:border-[#242F44] text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      <th className="px-3 py-2">{language === 'bn' ? 'নাম' : 'Name'}</th>
+                      <th className="px-3 py-2 w-20">{language === 'bn' ? 'পৃষ্ঠা' : 'Pages'}</th>
+                      <th className="px-3 py-2 w-24">{language === 'bn' ? 'আকার' : 'Size'}</th>
+                      <th className="px-3 py-2 w-36">{language === 'bn' ? 'সময়' : 'Opened'}</th>
+                      <th className="px-3 py-2 w-24 text-right">{language === 'bn' ? 'কাজ' : 'Actions'}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-[#1E293B] text-xs">
+                    {filteredDocs.map((doc) => (
+                      <tr key={`home_tbl_${doc.id}`} className="hover:bg-slate-50 dark:hover:bg-[#182135]">
+                        <td className="px-3 py-2">
+                          <button
+                            type="button"
+                            onClick={() => onOpenWorkspace({ type: 'viewer', docId: doc.id })}
+                            className="flex items-center gap-2 text-left max-w-md group"
+                          >
+                            <FileText className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                            <span className="font-semibold text-slate-900 dark:text-white truncate group-hover:text-[#2563EB] dark:group-hover:text-cyan-400">
+                              {doc.name}
+                            </span>
+                          </button>
+                        </td>
+                        <td className="px-3 py-2 font-mono-nums text-slate-600 dark:text-slate-300">
+                          {doc.pageCount}
+                        </td>
+                        <td className="px-3 py-2 font-mono-nums text-slate-600 dark:text-slate-300">
+                          {formatBytes(doc.sizeBytes)}
+                        </td>
+                        <td className="px-3 py-2 font-mono-nums text-slate-500 dark:text-slate-400">
+                          {formatRelativeTime(doc.lastOpenedAt || doc.updatedAt, language)}
+                        </td>
+                        <td className="px-3 py-2 text-right">
+                          <button
+                            type="button"
+                            onClick={() => onOpenWorkspace({ type: 'editor', docId: doc.id })}
+                            className="h-6 px-2 rounded bg-[#2563EB]/10 hover:bg-[#2563EB] text-[#2563EB] hover:text-white text-[11px] font-semibold transition-colors"
+                          >
+                            {language === 'bn' ? 'এডিট' : 'Edit'}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            <div
+              className={`flex gap-3 overflow-x-auto no-scrollbar pb-1 md:grid md:grid-cols-4 lg:grid-cols-5 ${
+                recentLayout === 'table' ? 'md:hidden' : ''
+              }`}
+            >
+              {filteredDocs.map((doc) => (
+                <button
+                  key={doc.id}
+                  onClick={() => onOpenWorkspace({ type: 'viewer', docId: doc.id })}
+                  className="w-40 md:w-auto shrink-0 rounded-2xl bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] hover:border-[#3B82F6]/50 p-2.5 text-left transition-colors active:scale-[0.98]"
+                >
+                  <div className="aspect-[3/4] w-full rounded-xl bg-white border border-slate-200 dark:border-slate-700/60 overflow-hidden relative flex items-center justify-center mb-2.5">
+                    {doc.thumbnailDataUrl ? (
+                      <img
+                        src={doc.thumbnailDataUrl}
+                        alt={doc.name}
+                        loading="lazy"
+                        decoding="async"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <FileText className="w-8 h-8 text-slate-300" />
+                    )}
+                    <span className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded-md bg-rose-500 text-white text-[9.5px] font-extrabold tracking-wide shadow-xs">
+                      PDF
+                    </span>
+                  </div>
+                  <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                    {doc.name}
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                    {formatRelativeTime(doc.updatedAt, language)}
+                  </p>
+                </button>
+              ))}
+            </div>
+          </>
         )}
       </section>
 

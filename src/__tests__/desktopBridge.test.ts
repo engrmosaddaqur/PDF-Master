@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  type ActiveWorkspaceTelemetry,
   dispatchWorkspaceCommand,
+  emitWorkspaceTelemetry,
   isElectronDesktop,
   toArrayBufferFromDesktopBytes,
 } from '../services/desktopBridge';
@@ -29,13 +31,40 @@ describe('desktopBridge helpers', () => {
     win.desktopPdfBridge = prev;
   });
 
-  it('dispatches pm-workspace-command CustomEvent cleanly', () => {
+  it('dispatches pm-workspace-command CustomEvent with optional scale payload cleanly', () => {
     const listener = vi.fn();
     window.addEventListener('pm-workspace-command', listener);
     dispatchWorkspaceCommand('zoomIn');
+    dispatchWorkspaceCommand('setScale', { scale: 1.5 });
     window.removeEventListener('pm-workspace-command', listener);
+    expect(listener).toHaveBeenCalledTimes(2);
+    const ev1 = listener.mock.calls[0][0] as CustomEvent<{ command: string }>;
+    const ev2 = listener.mock.calls[1][0] as CustomEvent<{
+      command: string;
+      payload?: { scale?: number };
+    }>;
+    expect(ev1.detail.command).toBe('zoomIn');
+    expect(ev2.detail.command).toBe('setScale');
+    expect(ev2.detail.payload?.scale).toBe(1.5);
+  });
+
+  it('emits pm-workspace-telemetry CustomEvent cleanly', () => {
+    const listener = vi.fn();
+    window.addEventListener('pm-workspace-telemetry', listener);
+    const sample: ActiveWorkspaceTelemetry = {
+      currentPage: 3,
+      pageCount: 12,
+      scale: 1.25,
+      viewMode: 'continuous',
+      readingMode: 'normal',
+      pageWidthPt: 595,
+      pageHeightPt: 842,
+      hasUnsavedChanges: true,
+    };
+    emitWorkspaceTelemetry(sample);
+    window.removeEventListener('pm-workspace-telemetry', listener);
     expect(listener).toHaveBeenCalledTimes(1);
-    const ev = listener.mock.calls[0][0] as CustomEvent<{ command: string }>;
-    expect(ev.detail.command).toBe('zoomIn');
+    const ev = listener.mock.calls[0][0] as CustomEvent<ActiveWorkspaceTelemetry>;
+    expect(ev.detail).toEqual(sample);
   });
 });

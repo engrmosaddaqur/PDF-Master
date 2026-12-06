@@ -3,6 +3,41 @@ export interface DesktopWindowState {
   isFullscreen: boolean;
 }
 
+export interface DesktopRecentFile {
+  path: string;
+  name: string;
+  openedAt: number;
+}
+
+export interface DesktopTabItem {
+  id: string;
+  title: string;
+  docId?: string;
+  workspaceType:
+    | 'viewer'
+    | 'editor'
+    | 'organizer'
+    | 'scanner'
+    | 'ocr'
+    | 'wordCreator'
+    | 'compare'
+    | 'toolRunner';
+  toolId?: string;
+  dirty?: boolean;
+  filePath?: string;
+}
+
+export interface ActiveWorkspaceTelemetry {
+  currentPage: number;
+  pageCount: number;
+  scale: number;
+  viewMode: 'continuous' | 'single' | 'double';
+  readingMode: 'normal' | 'sepia' | 'night';
+  pageWidthPt?: number;
+  pageHeightPt?: number;
+  hasUnsavedChanges?: boolean;
+}
+
 export type DesktopShellAction =
   | 'reload'
   | 'forceReload'
@@ -14,7 +49,7 @@ export interface DesktopPdfBridge {
   isDesktop?: boolean;
   platform?: string;
   appVersion?: string;
-  consumePendingPdf?: () => Promise<{ name: string; bytes: unknown } | null>;
+  consumePendingPdf?: () => Promise<{ name: string; filePath?: string; bytes: unknown } | null>;
   saveFile?: (
     name: string,
     data: Uint8Array
@@ -25,11 +60,21 @@ export interface DesktopPdfBridge {
   windowToggleMaximize?: () => Promise<{ isMaximized: boolean }>;
   windowClose?: () => Promise<{ ok: boolean }>;
   getWindowState?: () => Promise<DesktopWindowState>;
-  openPdfDialog?: () => Promise<{ canceled: boolean; name?: string; bytes?: unknown }>;
+  openPdfDialog?: () => Promise<{
+    canceled: boolean;
+    name?: string;
+    filePath?: string;
+    bytes?: unknown;
+  }>;
+  getRecentFiles?: () => Promise<DesktopRecentFile[]>;
+  openRecentFile?: (
+    filePath: string
+  ) => Promise<{ ok: boolean; name?: string; filePath?: string; bytes?: unknown }>;
+  clearRecentFiles?: () => Promise<{ ok: boolean }>;
   invokeShellAction?: (action: DesktopShellAction) => Promise<{ ok: boolean }>;
   onWindowStateChange?: (cb: (state: DesktopWindowState) => void) => () => void;
   onOpenExternalPdf?: (
-    cb: (payload: { name: string; bytes: unknown }) => void
+    cb: (payload: { name: string; filePath?: string; bytes: unknown }) => void
   ) => () => void;
   onDesktopAction?: (cb: (action: string) => void) => () => void;
 }
@@ -39,6 +84,7 @@ export type WorkspaceCommandType =
   | 'zoomOut'
   | 'fitWidth'
   | 'fitPage'
+  | 'setScale'
   | 'print'
   | 'search'
   | 'rotate'
@@ -53,6 +99,9 @@ export type WorkspaceCommandType =
   | 'viewDouble'
   | 'cycleReadingMode'
   | 'toggleBookmarks'
+  | 'toggleLeftRail'
+  | 'toggleRightRail'
+  | 'openProperties'
   | 'toggleFullscreen';
 
 export function getDesktopBridge(): DesktopPdfBridge | undefined {
@@ -69,9 +118,19 @@ export function isElectronDesktop(): boolean {
   );
 }
 
-export function dispatchWorkspaceCommand(command: WorkspaceCommandType): void {
+export function dispatchWorkspaceCommand(
+  command: WorkspaceCommandType,
+  payload?: { scale?: number }
+): void {
   if (typeof window === 'undefined') return;
-  window.dispatchEvent(new CustomEvent('pm-workspace-command', { detail: { command } }));
+  window.dispatchEvent(
+    new CustomEvent('pm-workspace-command', { detail: { command, payload } })
+  );
+}
+
+export function emitWorkspaceTelemetry(telemetry: ActiveWorkspaceTelemetry): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent('pm-workspace-telemetry', { detail: telemetry }));
 }
 
 export function toArrayBufferFromDesktopBytes(raw: unknown): ArrayBuffer | null {

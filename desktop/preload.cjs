@@ -2,7 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 const fs = require('fs');
 const path = require('path');
 
-let appVersion = '1.2.0';
+let appVersion = '1.0.0';
 try {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -25,6 +25,9 @@ contextBridge.exposeInMainWorld('desktopPdfBridge', {
   windowClose: () => ipcRenderer.invoke('pm:window-close'),
   getWindowState: () => ipcRenderer.invoke('pm:window-state'),
   openPdfDialog: () => ipcRenderer.invoke('pm:open-pdf-dialog'),
+  getRecentFiles: () => ipcRenderer.invoke('pm:get-recent-files'),
+  openRecentFile: (filePath) => ipcRenderer.invoke('pm:open-recent-file', filePath),
+  clearRecentFiles: () => ipcRenderer.invoke('pm:clear-recent-files'),
   invokeShellAction: (action) => ipcRenderer.invoke('pm:shell-action', action),
   onWindowStateChange: (callback) => {
     if (typeof callback !== 'function') return () => {};

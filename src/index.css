@@ -7,6 +7,7 @@
     --font-body: 'DM Sans', 'Noto Sans Bengali', system-ui, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, monospace;
     --pm-desktop-top: 0px;
+    --pm-desktop-bottom: 0px;
   }
 
   *, *::before, *::after {
@@ -24,14 +25,16 @@
     scroll-behavior: auto;
   }
 
-  /* Reserve top space for Adobe-style Desktop Title + Menu Bar when active */
+  /* Reserve top & bottom space for Adobe-style Desktop Title/Menu Bar + Status Bar */
   html.pm-electron-shell {
     --pm-desktop-top: 64px;
+    --pm-desktop-bottom: 24px;
   }
 
   @media (min-width: 768px) {
     html.pm-desktop-chrome {
       --pm-desktop-top: 64px;
+      --pm-desktop-bottom: 24px;
     }
   }
 
