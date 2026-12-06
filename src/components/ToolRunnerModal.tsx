@@ -1,18 +1,23 @@
 import React, { useEffect, useState } from 'react';
+import JSZip from 'jszip';
 import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
   ArrowUpDown,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Crop,
   Download,
   Edit3,
   Eye,
   EyeOff,
+  FileText,
   FolderOpen,
   Info,
+  Layers,
   Loader2,
   Lock,
   Play,
@@ -171,6 +176,18 @@ function dataUrlToArrayBuffer(dataUrl: string): ArrayBuffer {
   return bytes.buffer;
 }
 
+function sanitizeOutputFilename(raw: string, fallback: string, ext: string): string {
+  const cleaned = raw
+    .replace(/[\\/:*?"<>|]+/g, '_')
+    .trim();
+  const base = cleaned || fallback;
+  const suffix = ext.startsWith('.') ? ext : `.${ext}`;
+  const lower = base.toLowerCase();
+  return lower.endsWith(suffix.toLowerCase()) ? base : `${base}${suffix}`;
+}
+
+const BATCH_SUPPORTED_TOOLS = new Set(['compress', 'rotate', 'watermark', 'protectVault']);
+
 export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
   toolId,
   language,
@@ -236,8 +253,16 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
   const [cropLeftPct, setCropLeftPct] = useState(5);
   const [cropScope, setCropScope] = useState<'all' | 'specific'>('all');
   const [cropPagesInput, setCropPagesInput] = useState('1');
+  const [cropPreviewPage, setCropPreviewPage] = useState(1);
   const [cropPreviewUrl, setCropPreviewUrl] = useState<string | null>(null);
   const [cropPreviewLoading, setCropPreviewLoading] = useState(false);
+  const [customOutputName, setCustomOutputName] = useState('');
+  const [outputNameTouched, setOutputNameTouched] = useState(false);
+  const [batchMode, setBatchMode] = useState(false);
+  const [batchDocIds, setBatchDocIds] = useState<string[]>(
+    preselectedDocId ? [preselectedDocId] : available[0] ? [available[0].id] : []
+  );
+  const [batchSearch, setBatchSearch] = useState('');
   const [targetPaperSize, setTargetPaperSize] = useState<PaperSizeKey>('A4');
   const [targetOrientation, setTargetOrientation] = useState<'portrait' | 'landscape'>('portrait');
   const [customWidthMm, setCustomWidthMm] = useState(210);
@@ -274,6 +299,10 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
   const [previewUrls, setPreviewUrls] = useState<string[]>([]);
 
   const primaryDoc = available.find((d) => d.id === selectedIds[0]);
+  const isBatchSupported =
+    BATCH_SUPPORTED_TOOLS.has(toolId) &&
+    !(toolId === 'protectVault' && protectMode === 'vault-aes');
+  const batchDocs = available.filter((d) => batchDocIds.includes(d.id));
 
   useEffect(() => {
     setResultMsg(null);
@@ -282,7 +311,19 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
     setResultZip(null);
     setResultOfficeFile(null);
     setPreviewUrls([]);
+    setCropPreviewPage(1);
+    setBatchMode(false);
+    setOutputNameTouched(false);
   }, [toolId]);
+
+  useEffect(() => {
+    setCropPreviewPage(1);
+    setOutputNameTouched(false);
+  }, [primaryDoc?.id]);
+
+  const safeCropPage = primaryDoc
+    ? Math.max(1, Math.min(primaryDoc.pageCount || 1, cropPreviewPage))
+    : 1;
 
   useEffect(() => {
     if (toolId !== 'cropPdf' || !primaryDoc) {
@@ -291,7 +332,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
     }
     let active = true;
     setCropPreviewLoading(true);
-    renderPageToDataUrl(primaryDoc.pdfBytes, 1, 1.1, 'image/jpeg')
+    renderPageToDataUrl(primaryDoc.pdfBytes, safeCropPage, 1.1, 'image/jpeg')
       .then((url) => {
         if (active) setCropPreviewUrl(url);
       })
@@ -304,7 +345,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
     return () => {
       active = false;
     };
-  }, [toolId, primaryDoc?.id, primaryDoc?.pdfBytes]);
+  }, [toolId, primaryDoc?.id, primaryDoc?.pdfBytes, safeCropPage]);
 
   useEffect(() => {
     if (toolId === 'editMetadata' && primaryDoc) {
@@ -328,6 +369,68 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
 
   const [recentExternalDocId, setRecentExternalDocId] = useState<string>('');
   const [uploadedImageUrls, setUploadedImageUrls] = useState<string[]>([]);
+
+  const expectedExt = (() => {
+    if ((toolId === 'split' && splitMode === 'each-zip') || toolId === 'extractImages') return '.zip';
+    if (toolId === 'extractText') return '.txt';
+    if (toolId === 'pdfToDocx') return '.docx';
+    if (toolId === 'pdfToXlsx') return '.xlsx';
+    if (toolId === 'pdfToPptx') return '.pptx';
+    return '.pdf';
+  })();
+
+  const defaultOutputFilename = (() => {
+    const baseDocName = primaryDoc?.name || 'Document.pdf';
+    if (toolId === 'merge') return 'Merged_Document.pdf';
+    if (toolId === 'split') {
+      if (splitMode === 'each-zip') return baseDocName.replace(/\.pdf$/i, '_split_pages.zip');
+      if (splitMode === 'odd') return baseDocName.replace(/\.pdf$/i, '_odd_pages.pdf');
+      if (splitMode === 'even') return baseDocName.replace(/\.pdf$/i, '_even_pages.pdf');
+      return baseDocName.replace(/\.pdf$/i, `_pages_${(splitRange || '1').replace(/\s+/g, '')}.pdf`);
+    }
+    if (toolId === 'compress') return baseDocName.replace(/\.pdf$/i, '_compressed.pdf');
+    if (toolId === 'rotate') return baseDocName.replace(/\.pdf$/i, `_rot${rotateAngle}.pdf`);
+    if (toolId === 'cropPdf') return baseDocName.replace(/\.pdf$/i, '_cropped.pdf');
+    if (toolId === 'pageSetup') return baseDocName.replace(/\.pdf$/i, `_${targetPaperSize}_${targetOrientation}.pdf`);
+    if (toolId === 'watermark') return baseDocName.replace(/\.pdf$/i, '_watermarked.pdf');
+    if (toolId === 'pageNumbers') return baseDocName.replace(/\.pdf$/i, '_numbered.pdf');
+    if (toolId === 'headerFooter') return baseDocName.replace(/\.pdf$/i, '_headers.pdf');
+    if (toolId === 'protectVault') return baseDocName.replace(/\.pdf$/i, '_protected.pdf');
+    if (toolId === 'unlockPdf') {
+      const src = uploadedFiles[0]?.name || baseDocName;
+      return src.replace(/\.pdf$/i, '_unlocked.pdf');
+    }
+    if (toolId === 'extractImages') return baseDocName.replace(/\.pdf$/i, '_pages.zip');
+    if (toolId === 'extractText') return baseDocName.replace(/\.pdf$/i, '.txt');
+    if (toolId === 'repairPdf') return baseDocName.replace(/\.pdf$/i, '_repaired.pdf');
+    if (toolId === 'imagesToPdf') {
+      const rDoc = available.find((d) => d.id === recentExternalDocId);
+      return uploadedFiles.length > 0
+        ? 'Images_Document.pdf'
+        : rDoc
+        ? rDoc.name.replace(/\.pdf$/i, '_images.pdf')
+        : 'Images_Document.pdf';
+    }
+    if (toolId === 'pdfToDocx') return baseDocName.replace(/\.pdf$/i, '.docx');
+    if (toolId === 'pdfToXlsx') return baseDocName.replace(/\.pdf$/i, '.xlsx');
+    if (toolId === 'pdfToPptx') return baseDocName.replace(/\.pdf$/i, '.pptx');
+    if (toolId === 'wordToPdf' || toolId === 'excelToPdf' || toolId === 'pptToPdf') {
+      const f = uploadedFiles[0];
+      if (f) return f.name.replace(/\.(docx?|xlsx?|csv|pptx?)$/i, '.pdf');
+      const rDoc = available.find((d) => d.id === recentExternalDocId);
+      return rDoc ? rDoc.name.replace(/\.pdf$/i, '_converted.pdf') : 'Converted_Document.pdf';
+    }
+    return baseDocName;
+  })();
+
+  useEffect(() => {
+    if (!outputNameTouched) {
+      setCustomOutputName(defaultOutputFilename);
+    }
+  }, [defaultOutputFilename, outputNameTouched]);
+
+  const resolveOutputFilename = (fallback: string, ext = expectedExt) =>
+    sanitizeOutputFilename(customOutputName, fallback, ext);
 
   useEffect(() => {
     if (toolId !== 'imagesToPdf' || uploadedFiles.length === 0) {
@@ -464,6 +567,129 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
     setPreviewUrls([]);
 
     try {
+      if (isBatchSupported && batchMode) {
+        if (batchDocs.length === 0) {
+          throw new Error(
+            language === 'bn'
+              ? 'ব্যাচ প্রসেসিংয়ের জন্য কমপক্ষে ১টি পিডিএফ নির্বাচন করুন।'
+              : 'Select at least 1 PDF for Batch processing.'
+          );
+        }
+        if (toolId === 'watermark' && !watermarkText.trim()) {
+          throw new Error(
+            language === 'bn' ? 'ওয়াটারমার্ক টেক্সট লিখুন।' : 'Enter watermark text before applying.'
+          );
+        }
+        if (toolId === 'protectVault' && passwordInput.length < 4) {
+          throw new Error(
+            language === 'bn'
+              ? 'কমপক্ষে ৪ অক্ষরের পাসওয়ার্ড দিন।'
+              : 'Enter a password (min 4 characters).'
+          );
+        }
+
+        const batchZip = new JSZip();
+        const usedZipNames = new Set<string>();
+        let totalOrigBytes = 0;
+        let totalOutBytes = 0;
+        let lastCreatedDoc: DocumentRecord | null = null;
+
+        for (const docItem of batchDocs) {
+          totalOrigBytes += docItem.sizeBytes;
+          let outBytes: ArrayBuffer;
+          let outName: string;
+          let note: string;
+
+          if (toolId === 'compress') {
+            const safeTargetKb = Math.max(40, Math.min(25000, Number(targetKb) || 500));
+            const res = await compressPdfWithReport(
+              docItem.pdfBytes,
+              compressMode,
+              compressMode === 'target-size' ? safeTargetKb * 1024 : undefined
+            );
+            outBytes = res.bytes;
+            outName = docItem.name.replace(/\.pdf$/i, '_compressed.pdf');
+            note = compressMode === 'target-size' ? `Target <= ${safeTargetKb} KB` : `Compressed (${compressMode})`;
+          } else if (toolId === 'rotate') {
+            const targetPages =
+              rotateScope === 'specific'
+                ? parsePageRanges(rotatePagesInput, docItem.pageCount)
+                : undefined;
+            const effectivePages =
+              rotateScope === 'specific' && (!targetPages || targetPages.length === 0)
+                ? [1]
+                : targetPages;
+            outBytes = await rotateAllPages(docItem.pdfBytes, rotateAngle, effectivePages);
+            outName = docItem.name.replace(/\.pdf$/i, `_rot${rotateAngle}.pdf`);
+            note = effectivePages
+              ? `Rotated ${effectivePages.length} page(s) by ${rotateAngle}°`
+              : `Rotated all pages ${rotateAngle}°`;
+          } else if (toolId === 'watermark') {
+            outBytes = await addWatermarkToPdf(docItem.pdfBytes, {
+              text: watermarkText.trim(),
+              opacity: watermarkOpacity,
+              fontSize: watermarkFontSize,
+              color: watermarkColor,
+              angle: watermarkAngle,
+            });
+            outName = docItem.name.replace(/\.pdf$/i, '_watermarked.pdf');
+            note = 'Added watermark';
+          } else {
+            outBytes = await encryptPdfWithPassword(docItem.pdfBytes, passwordInput);
+            outName = docItem.name.replace(/\.pdf$/i, '_protected.pdf');
+            note = 'Password-protected PDF (RC4-128)';
+          }
+
+          totalOutBytes += outBytes.byteLength;
+          lastCreatedDoc = await saveNewPdf(
+            outBytes,
+            outName,
+            'edited',
+            note,
+            toolId === 'protectVault' ? docItem.pageCount : undefined
+          );
+
+          let zipEntryName = outName;
+          let dupIndex = 2;
+          while (usedZipNames.has(zipEntryName.toLowerCase())) {
+            zipEntryName = outName.replace(/\.pdf$/i, `_${dupIndex}.pdf`);
+            dupIndex += 1;
+          }
+          usedZipNames.add(zipEntryName.toLowerCase());
+          batchZip.file(zipEntryName, cloneBuffer(outBytes));
+        }
+
+        if (toolId === 'protectVault') setPasswordInput('');
+        if (batchDocs.length === 1 && lastCreatedDoc) {
+          setResultDoc(lastCreatedDoc);
+        } else {
+          setResultDoc(null);
+        }
+        const zipBuf = await batchZip.generateAsync({ type: 'arraybuffer' });
+        const zipName = `Batch_${toolId}_${new Date().toISOString().slice(0, 10)}.zip`;
+        setResultZip({ bytes: zipBuf, name: zipName });
+        await saveBufferToDeviceStorage(zipBuf, zipName, 'application/zip');
+
+        if (toolId === 'compress') {
+          const pct = Math.max(
+            0,
+            Math.round(((totalOrigBytes - totalOutBytes) / Math.max(1, totalOrigBytes)) * 100)
+          );
+          setResultMsg(
+            language === 'bn'
+              ? `ব্যাচ কমপ্রেস সম্পন্ন: ${batchDocs.length}টি ফাইল ${formatBytes(totalOrigBytes)} থেকে ${formatBytes(totalOutBytes)} (${pct}% কমেছে), ভল্ট ও ZIP-এ সেভ হয়েছে।`
+              : `Batch complete: ${batchDocs.length} PDF(s) compressed from ${formatBytes(totalOrigBytes)} to ${formatBytes(totalOutBytes)} (${pct}% smaller), saved to Vault & ZIP.`
+          );
+        } else {
+          setResultMsg(
+            language === 'bn'
+              ? `ব্যাচ প্রসেস সম্পন্ন: ${batchDocs.length}টি পিডিএফ ভল্টে সেভ এবং ${zipName} তৈরি হয়েছে।`
+              : `Batch complete: ${batchDocs.length} PDF(s) processed, saved to Vault, and bundled into ${zipName}.`
+          );
+        }
+        return;
+      }
+
       if (toolId === 'merge') {
         if (mergeQueue.length < 2) {
           throw new Error(
@@ -474,7 +700,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         }
         const buffers = mergeQueue.map((item) => item.pdfBytes);
         const merged = await mergePdfs(buffers);
-        const outName = `Merged_${Date.now().toString().slice(-4)}.pdf`;
+        const outName = resolveOutputFilename(`Merged_${Date.now().toString().slice(-4)}.pdf`, '.pdf');
         await saveNewPdf(merged, outName, 'edited', `Merged ${buffers.length} PDFs`);
         const totalPages = mergeQueue.reduce((acc, m) => acc + m.pageCount, 0);
         setResultMsg(
@@ -489,7 +715,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         if (splitMode === 'each-zip') {
           const allPages = Array.from({ length: primaryDoc.pageCount }, (_, i) => i + 1);
           const zipBytes = await splitPdfPagesAsZip(primaryDoc.pdfBytes, allPages, primaryDoc.name);
-          const zipName = primaryDoc.name.replace(/\.pdf$/i, '_split_pages.zip');
+          const zipName = resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_split_pages.zip'), '.zip');
           await saveBufferToDeviceStorage(zipBytes, zipName, 'application/zip');
           setResultZip({ bytes: zipBytes, name: zipName });
           setResultMsg(
@@ -520,7 +746,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
               : `_pages_${splitRange.replace(/\s+/g, '')}.pdf`;
           await saveNewPdf(
             splitBytes,
-            primaryDoc.name.replace(/\.pdf$/i, suffix),
+            resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, suffix), '.pdf'),
             'edited',
             `Split ${pagesToKeep.length} page(s)`
           );
@@ -542,7 +768,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         );
         await saveNewPdf(
           compressed,
-          primaryDoc.name.replace(/\.pdf$/i, '_compressed.pdf'),
+          resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_compressed.pdf'), '.pdf'),
           'edited',
           compressMode === 'target-size' ? `Target <= ${safeTargetKb} KB` : `Compressed (${compressMode})`
         );
@@ -581,7 +807,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         const out = await rotateAllPages(primaryDoc.pdfBytes, rotateAngle, targetPages);
         await saveNewPdf(
           out,
-          primaryDoc.name.replace(/\.pdf$/i, `_rot${rotateAngle}.pdf`),
+          resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, `_rot${rotateAngle}.pdf`), '.pdf'),
           'edited',
           targetPages
             ? `Rotated ${targetPages.length} page(s) by ${rotateAngle}°`
@@ -626,7 +852,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         );
         await saveNewPdf(
           out,
-          primaryDoc.name.replace(/\.pdf$/i, '_cropped.pdf'),
+          resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_cropped.pdf'), '.pdf'),
           'edited',
           targetPages ? `Cropped ${targetPages.length} page(s)` : 'Cropped all pages'
         );
@@ -648,7 +874,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         );
         await saveNewPdf(
           out,
-          primaryDoc.name.replace(/\.pdf$/i, `_${targetPaperSize}_${targetOrientation}.pdf`),
+          resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, `_${targetPaperSize}_${targetOrientation}.pdf`), '.pdf'),
           'edited',
           `Changed page size to ${targetPaperSize} (${targetOrientation})`
         );
@@ -673,7 +899,12 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           color: watermarkColor,
           angle: watermarkAngle,
         });
-        await saveNewPdf(out, primaryDoc.name.replace(/\.pdf$/i, '_watermarked.pdf'), 'edited', 'Added watermark');
+        await saveNewPdf(
+          out,
+          resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_watermarked.pdf'), '.pdf'),
+          'edited',
+          'Added watermark'
+        );
         setResultMsg(
           language === 'bn'
             ? 'ওয়াটারমার্ক যোগ করে নতুন পিডিএফ সেভ হয়েছে।'
@@ -688,7 +919,12 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           skipFirstPage: pageNumSkipFirst,
           fontSize: pageNumFontSize,
         });
-        await saveNewPdf(out, primaryDoc.name.replace(/\.pdf$/i, '_numbered.pdf'), 'edited', 'Added page numbers');
+        await saveNewPdf(
+          out,
+          resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_numbered.pdf'), '.pdf'),
+          'edited',
+          'Added page numbers'
+        );
         setResultMsg(
           language === 'bn'
             ? 'পৃষ্ঠা নম্বর সফলভাবে যোগ ও সেভ হয়েছে।'
@@ -710,7 +946,12 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           fontSize: headerFooterFontSize,
           color: headerFooterColor,
         });
-        await saveNewPdf(out, primaryDoc.name.replace(/\.pdf$/i, '_headers.pdf'), 'edited', 'Added header/footer');
+        await saveNewPdf(
+          out,
+          resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_headers.pdf'), '.pdf'),
+          'edited',
+          'Added header/footer'
+        );
         setResultMsg(
           language === 'bn'
             ? 'হেডার ও ফুটার সফলভাবে যোগ ও সেভ হয়েছে।'
@@ -729,7 +970,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         }
         if (protectMode === 'pdf-standard') {
           const protectedBytes = await encryptPdfWithPassword(primaryDoc.pdfBytes, passwordInput);
-          const outName = primaryDoc.name.replace(/\.pdf$/i, '_protected.pdf');
+          const outName = resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_protected.pdf'), '.pdf');
           await saveNewPdf(
             protectedBytes,
             outName,
@@ -781,7 +1022,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         const unlocked = await unlockPasswordProtectedPdf(sourceBytes, passwordInput);
         await saveNewPdf(
           unlocked,
-          sourceName.replace(/\.pdf$/i, '_unlocked.pdf'),
+          resolveOutputFilename(sourceName.replace(/\.pdf$/i, '_unlocked.pdf'), '.pdf'),
           'edited',
           'Unlocked password PDF'
         );
@@ -801,7 +1042,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           exportImgFormat,
           renderScale
         );
-        const zipName = primaryDoc.name.replace(/\.pdf$/i, '_pages.zip');
+        const zipName = resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_pages.zip'), '.zip');
         setPreviewUrls(previewImages);
         setResultZip({ bytes: zipBuffer, name: zipName });
         await saveBufferToDeviceStorage(
@@ -827,7 +1068,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         const buf = new TextEncoder().encode(fullText).buffer;
         await saveBufferToDeviceStorage(
           buf,
-          primaryDoc.name.replace(/\.pdf$/i, '.txt'),
+          resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '.txt'), '.txt'),
           'text/plain;charset=utf-8'
         );
         setResultMsg(
@@ -865,7 +1106,12 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           throw new Error(language === 'bn' ? 'একটি পিডিএফ নির্বাচন করুন।' : 'Select a PDF.');
         }
         const out = await repairPdfBytes(primaryDoc.pdfBytes);
-        await saveNewPdf(out, primaryDoc.name.replace(/\.pdf$/i, '_repaired.pdf'), 'edited', 'Rebuilt PDF structure');
+        await saveNewPdf(
+          out,
+          resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_repaired.pdf'), '.pdf'),
+          'edited',
+          'Rebuilt PDF structure'
+        );
         setResultMsg(
           language === 'bn'
             ? 'ক্ষতিগ্রস্ত পিডিএফ কাঠামো মেরামত করে নতুন ফাইল সেভ হয়েছে।'
@@ -874,7 +1120,12 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
       } else if (toolId === 'imagesToPdf') {
         if (uploadedFiles.length > 0) {
           const pdfBytes = await imagesToPdf(uploadedFiles, { fitMode: imageFitMode });
-          await saveNewPdf(pdfBytes, `Images_${Date.now().toString().slice(-4)}.pdf`, 'converted', 'Converted from images');
+          await saveNewPdf(
+            pdfBytes,
+            resolveOutputFilename(`Images_${Date.now().toString().slice(-4)}.pdf`, '.pdf'),
+            'converted',
+            'Converted from images'
+          );
           setResultMsg(
             language === 'bn'
               ? `${uploadedFiles.length}টি ছবি দিয়ে পিডিএফ তৈরি ও সেভ হয়েছে।`
@@ -899,7 +1150,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           const pdfBytes = await imagesToPdf(imgFiles, { fitMode: imageFitMode });
           await saveNewPdf(
             pdfBytes,
-            rDoc.name.replace(/\.pdf$/i, '_images.pdf'),
+            resolveOutputFilename(rDoc.name.replace(/\.pdf$/i, '_images.pdf'), '.pdf'),
             'converted',
             `Converted ${imgFiles.length} pages to image PDF`
           );
@@ -926,7 +1177,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             preservePageBreaks: docxPageBreaks,
           }
         );
-        const outName = primaryDoc.name.replace(/\.pdf$/i, '.docx');
+        const outName = resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '.docx'), '.docx');
         const mime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
         setResultOfficeFile({ bytes: docxBuf, name: outName, mime });
         await saveBufferToDeviceStorage(docxBuf, outName, mime);
@@ -949,7 +1200,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           mergeSheets: xlsxMergeSheets,
           useOcr: xlsxUseOcr,
         });
-        const outName = primaryDoc.name.replace(/\.pdf$/i, '.xlsx');
+        const outName = resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '.xlsx'), '.xlsx');
         const mime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
         setResultOfficeFile({ bytes: xlsxBuf, name: outName, mime });
         await saveBufferToDeviceStorage(xlsxBuf, outName, mime);
@@ -968,7 +1219,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           mode: pptxMode,
           useOcr: pptxUseOcr,
         });
-        const outName = primaryDoc.name.replace(/\.pdf$/i, '.pptx');
+        const outName = resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '.pptx'), '.pptx');
         const mime = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
         setResultOfficeFile({ bytes: pptxBuf, name: outName, mime });
         await saveBufferToDeviceStorage(pptxBuf, outName, mime);
@@ -1045,7 +1296,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           );
           await saveNewPdf(
             outBytes,
-            rDoc.name.replace(/\.pdf$/i, '_converted.pdf'),
+            resolveOutputFilename(rDoc.name.replace(/\.pdf$/i, '_converted.pdf'), '.pdf'),
             'converted',
             'Converted from Recent Document'
           );
@@ -1064,7 +1315,12 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           }
           if (/\.(xlsx?|csv)$/i.test(file.name)) {
             const pdfBytes = await xlsxFileToPdf(file);
-            await saveNewPdf(pdfBytes, file.name.replace(/\.(xlsx?|csv)$/i, '.pdf'), 'converted', 'Converted from Excel');
+            await saveNewPdf(
+              pdfBytes,
+              resolveOutputFilename(file.name.replace(/\.(xlsx?|csv)$/i, '.pdf'), '.pdf'),
+              'converted',
+              'Converted from Excel'
+            );
             setResultMsg(
               language === 'bn'
                 ? 'এক্সেল স্প্রেডশিট সফলভাবে পিডিএফে রূপান্তর ও সেভ হয়েছে।'
@@ -1072,7 +1328,12 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             );
           } else if (/\.pptx?$/i.test(file.name)) {
             const pdfBytes = await pptxFileToPdf(file);
-            await saveNewPdf(pdfBytes, file.name.replace(/\.pptx?$/i, '.pdf'), 'converted', 'Converted from PowerPoint');
+            await saveNewPdf(
+              pdfBytes,
+              resolveOutputFilename(file.name.replace(/\.pptx?$/i, '.pdf'), '.pdf'),
+              'converted',
+              'Converted from PowerPoint'
+            );
             setResultMsg(
               language === 'bn'
                 ? 'পাওয়ারপয়েন্ট প্রেজেন্টেশন সফলভাবে পিডিএফে রূপান্তর ও সেভ হয়েছে।'
@@ -1085,7 +1346,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             const now = Date.now();
             const record: DocumentRecord = {
               id: `doc_${now}`,
-              name: file.name.replace(/\.docx?$/i, '.pdf'),
+              name: resolveOutputFilename(file.name.replace(/\.docx?$/i, '.pdf'), '.pdf'),
               origin: 'converted',
               createdAt: now,
               updatedAt: now,
@@ -1124,7 +1385,12 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           throw new Error(language === 'bn' ? 'একটি .XLSX বা .CSV ফাইল বাছুন।' : 'Select an .XLSX or .CSV file.');
         }
         const pdfBytes = await xlsxFileToPdf(file);
-        await saveNewPdf(pdfBytes, file.name.replace(/\.(xlsx?|csv)$/i, '.pdf'), 'converted', 'Converted from Excel');
+        await saveNewPdf(
+          pdfBytes,
+          resolveOutputFilename(file.name.replace(/\.(xlsx?|csv)$/i, '.pdf'), '.pdf'),
+          'converted',
+          'Converted from Excel'
+        );
         setResultMsg(
           language === 'bn'
             ? 'এক্সেল স্প্রেডশিট সফলভাবে পিডিএফে রূপান্তর হয়েছে।'
@@ -1136,7 +1402,12 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           throw new Error(language === 'bn' ? 'একটি .PPTX ফাইল বাছুন।' : 'Select a .PPTX file.');
         }
         const pdfBytes = await pptxFileToPdf(file);
-        await saveNewPdf(pdfBytes, file.name.replace(/\.pptx?$/i, '.pdf'), 'converted', 'Converted from PowerPoint');
+        await saveNewPdf(
+          pdfBytes,
+          resolveOutputFilename(file.name.replace(/\.pptx?$/i, '.pdf'), '.pdf'),
+          'converted',
+          'Converted from PowerPoint'
+        );
         setResultMsg(
           language === 'bn'
             ? 'পাওয়ারপয়েন্ট প্রেজেন্টেশন সফলভাবে পিডিএফে রূপান্তর হয়েছে।'
@@ -1650,14 +1921,205 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
               />
             </div>
           ) : (
-            <PdfSourcePicker
-              language={language}
-              docs={docs}
-              selectedDocId={selectedIds[0]}
-              label={language === 'bn' ? 'ডকুমেন্ট নির্বাচন করুন' : 'Select Document'}
-              onImportDoc={onSaveResultDoc}
-              onSelectDoc={(d) => setSelectedIds([d.id])}
-            />
+            <div className="space-y-3">
+              {BATCH_SUPPORTED_TOOLS.has(toolId) &&
+                !(toolId === 'protectVault' && protectMode === 'vault-aes') && (
+                  <div className="flex items-center justify-between gap-2 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setBatchMode(false)}
+                      className={`flex-1 min-h-[36px] px-2.5 rounded-lg font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                        !batchMode
+                          ? 'bg-white dark:bg-slate-900 text-[#142B4A] dark:text-white shadow-xs'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>{language === 'bn' ? 'একক ফাইল' : 'Single File'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBatchMode(true);
+                        if (batchDocIds.length === 0 && primaryDoc) {
+                          setBatchDocIds([primaryDoc.id]);
+                        }
+                      }}
+                      className={`flex-1 min-h-[36px] px-2.5 rounded-lg font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                        batchMode
+                          ? 'bg-[#2563EB] text-white shadow-xs'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      <Layers className="w-3.5 h-3.5" />
+                      <span>{language === 'bn' ? 'ব্যাচ (একাধিক)' : 'Batch (Multiple)'}</span>
+                    </button>
+                  </div>
+                )}
+
+              {isBatchSupported && batchMode ? (
+                <div className="space-y-2.5">
+                  <label className="flex items-center justify-center gap-2 p-3 rounded-2xl border-2 border-dashed border-[#2563EB]/45 bg-[#2563EB]/5 hover:bg-[#2563EB]/10 cursor-pointer transition-colors text-xs">
+                    <FolderOpen className="w-4 h-4 text-[#2563EB] shrink-0" />
+                    <span className="font-bold text-[#142B4A] dark:text-white">
+                      {language === 'bn'
+                        ? 'ডিভাইস থেকে একাধিক পিডিএফ যোগ করুন'
+                        : 'Import Multiple PDFs from Device'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="application/pdf,.pdf"
+                      multiple
+                      onChange={async (e) => {
+                        const files = Array.from(e.target.files || []);
+                        e.target.value = '';
+                        if (!files.length) return;
+                        const importedIds: string[] = [];
+                        for (const f of files) {
+                          try {
+                            const buf = await f.arrayBuffer();
+                            const info = await getPdfDocumentInfo(buf).catch(() => ({ pageCount: 1 }));
+                            const thumb = await renderPageThumbnail(buf, 1, 200).catch(() => undefined);
+                            const now = Date.now();
+                            const rec: DocumentRecord = {
+                              id: `doc_batch_${now}_${Math.random().toString(36).slice(2, 6)}`,
+                              name: f.name,
+                              origin: 'imported',
+                              createdAt: now,
+                              updatedAt: now,
+                              lastOpenedAt: now,
+                              sizeBytes: buf.byteLength,
+                              pageCount: info.pageCount,
+                              isStarred: false,
+                              isShared: false,
+                              isTrashed: false,
+                              folderId: null,
+                              thumbnailDataUrl: thumb,
+                              pdfBytes: cloneBuffer(buf),
+                              versions: [
+                                {
+                                  id: `ver_${now}`,
+                                  timestamp: now,
+                                  note: 'Imported for batch processing',
+                                  sizeBytes: buf.byteLength,
+                                  pdfBytes: cloneBuffer(buf),
+                                },
+                              ],
+                            };
+                            await onSaveResultDoc(rec);
+                            importedIds.push(rec.id);
+                          } catch {
+                            setErrorMsg(
+                              language === 'bn'
+                                ? `${f.name} ফাইলটি PDF হিসেবে পড়া যায়নি।`
+                                : `Could not read ${f.name} as PDF.`
+                            );
+                          }
+                        }
+                        if (importedIds.length > 0) {
+                          setBatchDocIds((prev) => Array.from(new Set([...prev, ...importedIds])));
+                        }
+                      }}
+                      className="hidden"
+                    />
+                  </label>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-[#142B4A] dark:text-slate-200">
+                        {language === 'bn'
+                          ? `${batchDocs.length}টি ফাইল নির্বাচিত`
+                          : `${batchDocs.length} selected`}
+                      </span>
+                      {available.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setBatchDocIds(
+                              batchDocs.length === available.length ? [] : available.map((d) => d.id)
+                            )
+                          }
+                          className="px-2 py-1 rounded-lg bg-[#2563EB]/10 text-[#2563EB] text-[11px] font-bold"
+                        >
+                          {batchDocs.length === available.length
+                            ? language === 'bn'
+                              ? 'সব বাদ'
+                              : 'Clear'
+                            : language === 'bn'
+                            ? 'সব নির্বাচন'
+                            : 'Select All'}
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 flex-1 max-w-[170px]">
+                      <Search className="w-3 h-3 text-slate-400 shrink-0" />
+                      <input
+                        type="text"
+                        value={batchSearch}
+                        onChange={(e) => setBatchSearch(e.target.value)}
+                        placeholder={language === 'bn' ? 'খুঁজুন...' : 'Filter...'}
+                        className="w-full bg-transparent text-[11px] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="max-h-48 overflow-y-auto space-y-1.5">
+                    {recentSorted
+                      .filter((d) =>
+                        batchSearch.trim()
+                          ? d.name.toLowerCase().includes(batchSearch.toLowerCase())
+                          : true
+                      )
+                      .map((d) => {
+                        const picked = batchDocIds.includes(d.id);
+                        return (
+                          <button
+                            key={d.id}
+                            type="button"
+                            onClick={() =>
+                              setBatchDocIds((prev) =>
+                                prev.includes(d.id)
+                                  ? prev.filter((id) => id !== d.id)
+                                  : [...prev, d.id]
+                              )
+                            }
+                            className={`w-full min-h-[44px] px-3 py-1.5 rounded-xl border text-left flex items-center justify-between gap-2 text-xs transition-colors ${
+                              picked
+                                ? 'border-[#2563EB] bg-[#2563EB]/10 text-[#142B4A] dark:text-white'
+                                : 'border-slate-200 dark:border-slate-700 hover:border-[#2563EB]/40'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <p className="font-semibold truncate">{d.name}</p>
+                              <p className="text-[10.5px] font-mono-nums text-slate-500">
+                                {d.pageCount}p · {formatBytes(d.sizeBytes)}
+                              </p>
+                            </div>
+                            <span
+                              className={`w-5 h-5 rounded-md flex items-center justify-center shrink-0 border ${
+                                picked
+                                  ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                                  : 'border-slate-300 dark:border-slate-600'
+                              }`}
+                            >
+                              {picked && <Check className="w-3.5 h-3.5" />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+              ) : (
+                <PdfSourcePicker
+                  language={language}
+                  docs={docs}
+                  selectedDocId={selectedIds[0]}
+                  label={language === 'bn' ? 'ডকুমেন্ট নির্বাচন করুন' : 'Select Document'}
+                  onImportDoc={onSaveResultDoc}
+                  onSelectDoc={(d) => setSelectedIds([d.id])}
+                />
+              )}
+            </div>
           )}
 
           {/* Tool-specific controls */}
@@ -1963,7 +2425,36 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           {toolId === 'cropPdf' && (
             <div className="space-y-3 text-xs">
               {primaryDoc && (
-                <div className="rounded-2xl bg-slate-950 p-3 flex items-center justify-center min-h-[180px]">
+                <div className="rounded-2xl bg-slate-950 p-3 flex flex-col items-center justify-center min-h-[180px] gap-2.5">
+                  {primaryDoc.pageCount > 1 && (
+                    <div className="flex items-center justify-between w-full max-w-xs px-2 py-1 rounded-xl bg-slate-900/90 border border-slate-800 text-slate-200">
+                      <button
+                        type="button"
+                        disabled={safeCropPage <= 1}
+                        onClick={() => setCropPreviewPage((p) => Math.max(1, p - 1))}
+                        aria-label="Previous crop preview page"
+                        className="p-1 rounded-lg hover:bg-slate-800 disabled:opacity-35"
+                      >
+                        <ChevronLeft className="w-4 h-4" />
+                      </button>
+                      <span className="font-mono-nums text-[11px] font-bold">
+                        {language === 'bn'
+                          ? `প্রিভিউ পৃষ্ঠা ${safeCropPage} / ${primaryDoc.pageCount}`
+                          : `Preview Page ${safeCropPage} / ${primaryDoc.pageCount}`}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={safeCropPage >= primaryDoc.pageCount}
+                        onClick={() =>
+                          setCropPreviewPage((p) => Math.min(primaryDoc.pageCount, p + 1))
+                        }
+                        aria-label="Next crop preview page"
+                        className="p-1 rounded-lg hover:bg-slate-800 disabled:opacity-35"
+                      >
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+                    </div>
+                  )}
                   {cropPreviewLoading ? (
                     <div className="flex flex-col items-center gap-1.5 text-slate-400">
                       <Loader2 className="w-5 h-5 animate-spin text-[#06B6D4]" />
@@ -1973,7 +2464,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                     <div className="relative inline-block overflow-hidden rounded border border-slate-700 shadow-lg">
                       <img
                         src={cropPreviewUrl}
-                        alt="Crop preview"
+                        alt={`Crop preview page ${safeCropPage}`}
                         className="block max-h-[210px] w-auto object-contain"
                       />
                       <div
@@ -2646,7 +3137,10 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setProtectMode('vault-aes')}
+                    onClick={() => {
+                      setProtectMode('vault-aes');
+                      setBatchMode(false);
+                    }}
                     className={`min-h-[42px] px-2.5 rounded-xl font-semibold border transition-colors ${
                       protectMode === 'vault-aes'
                         ? 'bg-[#2563EB] text-white border-[#2563EB]'
@@ -2752,17 +3246,41 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             </div>
           )}
 
+          {!(isBatchSupported && batchMode) &&
+            toolId !== 'editMetadata' &&
+            !(toolId === 'protectVault' && protectMode === 'vault-aes') && (
+              <div className="space-y-1 text-xs">
+                <label className="block font-semibold text-slate-500">
+                  {language === 'bn' ? 'আউটপুট ফাইলের নাম' : 'Output Filename'}
+                </label>
+                <input
+                  type="text"
+                  value={customOutputName}
+                  onChange={(e) => {
+                    setCustomOutputName(e.target.value);
+                    setOutputNameTouched(true);
+                  }}
+                  placeholder={defaultOutputFilename}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-medium"
+                />
+              </div>
+            )}
+
           {(() => {
             const missingHint =
               toolId === 'merge' && mergeQueue.length < 2
                 ? language === 'bn'
                   ? `মার্জ শুরু করতে কমপক্ষে ২টি পিডিএফ যোগ করুন (বর্তমানে ${mergeQueue.length}টি)।`
                   : `Add at least 2 PDFs above to enable Merge (${mergeQueue.length}/2 added).`
+                : isBatchSupported && batchMode && batchDocs.length === 0
+                ? language === 'bn'
+                  ? 'ব্যাচ শুরু করতে কমপক্ষে ১টি পিডিএফ নির্বাচন করুন।'
+                  : 'Select at least 1 PDF above for Batch processing.'
                 : needsExternalFile && uploadedFiles.length === 0 && !recentExternalDocId
                 ? language === 'bn'
                   ? 'শুরু করতে ডিভাইস স্টোরেজ থেকে ফাইল বা নিচ থেকে রিসেন্ট ডকুমেন্ট বাছুন।'
                   : 'Pick a file from Device Storage or choose a Recent File above to continue.'
-                : !needsExternalFile && toolId !== 'merge' && !primaryDoc && !(toolId === 'unlockPdf' && uploadedFiles[0])
+                : !needsExternalFile && toolId !== 'merge' && !(isBatchSupported && batchMode) && !primaryDoc && !(toolId === 'unlockPdf' && uploadedFiles[0])
                 ? language === 'bn'
                   ? 'উপরে থেকে একটি পিডিএফ ফাইল নির্বাচন বা ইমপোর্ট করুন।'
                   : 'Import or select a PDF document above to get started.'
@@ -2786,6 +3304,10 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                 ? language === 'bn'
                   ? 'কাজ চলছে...'
                   : 'Processing...'
+                : isBatchSupported && batchMode
+                ? `${language === 'bn' ? 'ব্যাচ চালান:' : 'Batch Run:'} ${batchDocs.length} ${
+                    language === 'bn' ? 'ফাইল' : batchDocs.length === 1 ? 'PDF' : 'PDFs'
+                  }`
                 : toolId === 'merge' && mergeQueue.length >= 2
                 ? `${language === 'bn' ? 'মার্জ করুন:' : 'Merge'} ${mergeQueue.length} ${
                     language === 'bn' ? 'ফাইল' : 'PDFs'

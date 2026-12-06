@@ -918,6 +918,38 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
   // Keyboard shortcuts (Ctrl+F search, Ctrl+P print, Ctrl +/-/0 zoom) + arrow/page navigation
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (showCropModal && !applyingCrop) {
+          e.preventDefault();
+          setShowCropModal(false);
+          return;
+        }
+        if (showFormListModal) {
+          e.preventDefault();
+          setShowFormListModal(false);
+          return;
+        }
+        if (showNavDrawer) {
+          e.preventDefault();
+          setShowNavDrawer(false);
+          return;
+        }
+        if (showTextModal) {
+          e.preventDefault();
+          setShowTextModal(false);
+          return;
+        }
+        if (showMoreMenu) {
+          e.preventDefault();
+          setShowMoreMenu(false);
+          return;
+        }
+        if (showSearch) {
+          e.preventDefault();
+          setShowSearch(false);
+          return;
+        }
+      }
       if (showTextModal || showNavDrawer || showFormListModal || showCropModal) return;
       const mod = e.ctrlKey || e.metaKey;
       if (mod) {
@@ -2246,7 +2278,15 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
                           }
                           className="w-4 h-4 accent-[#2563EB]"
                         />
-                        <span>{val.checked ? 'Checked' : 'Unchecked'}</span>
+                        <span>
+                          {val.checked
+                            ? language === 'bn'
+                              ? 'টিক দেওয়া'
+                              : 'Checked'
+                            : language === 'bn'
+                            ? 'টিক ছাড়া'
+                            : 'Unchecked'}
+                        </span>
                       </label>
                     ) : field.kind === 'dropdown' || field.kind === 'radio' ? (
                       <select
@@ -2254,7 +2294,9 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
                         onChange={(e) => handleFormValueChange(field.name, { value: e.target.value })}
                         className="w-full min-h-[40px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
                       >
-                        <option value="">-- Select --</option>
+                        <option value="">
+                          {language === 'bn' ? '-- নির্বাচন করুন --' : '-- Select --'}
+                        </option>
                         {(field.options || []).map((opt) => (
                           <option key={opt} value={opt}>
                             {opt}

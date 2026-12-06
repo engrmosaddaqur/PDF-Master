@@ -2486,13 +2486,17 @@ export async function resizePdfPages(
     const visW = isSwapped ? srcH : srcW;
     const visH = isSwapped ? srcW : srcH;
 
+    const newPage = outDoc.addPage([targetW, targetH]);
+    newPage.drawRectangle({ x: 0, y: 0, width: targetW, height: targetH, color: rgb(1, 1, 1) });
+
+    if (!srcPage.node.Contents()) {
+      continue;
+    }
+
     const embedded = await outDoc.embedPage(srcPage);
     const scaleFactor = Math.min(targetW / Math.max(1, visW), targetH / Math.max(1, visH));
     const drawW = srcW * scaleFactor;
     const drawH = srcH * scaleFactor;
-
-    const newPage = outDoc.addPage([targetW, targetH]);
-    newPage.drawRectangle({ x: 0, y: 0, width: targetW, height: targetH, color: rgb(1, 1, 1) });
 
     if (rot === 0) {
       newPage.drawPage(embedded, {

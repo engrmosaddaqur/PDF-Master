@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Camera,
@@ -13,6 +13,7 @@ import {
   Image as ImageIcon,
   Info,
   LayoutGrid,
+  Loader2,
   Plus,
   PlusCircle,
   Search,
@@ -39,16 +40,21 @@ import {
 import {
   deleteAllDocuments,
   deleteDocumentForever,
+  deleteFolder,
   exportVaultZipBackup,
   formatBytes,
   formatRelativeTime,
   getAllDocuments,
   getAllFolders,
+  getAllSignatures,
   isBackupDue,
   loadSettings,
+  type ParsedVaultBackup,
+  pruneDocumentVersions,
   saveDocument,
   saveFolder,
   saveSettings,
+  saveSignature,
   seedInitialDocumentsIfNeeded,
 } from './services/storageService';
 import { Directory, Filesystem } from '@capacitor/filesystem';
@@ -65,14 +71,31 @@ import { FilesTab } from './components/FilesTab';
 import { ToolsTab } from './components/ToolsTab';
 import { CreateTab } from './components/CreateTab';
 import { SettingsTab } from './components/SettingsTab';
-import { PdfViewerView } from './components/PdfViewerView';
-import { PdfEditorView } from './components/PdfEditorView';
-import { PageOrganizerView } from './components/PageOrganizerView';
-import { ScannerView } from './components/ScannerView';
-import { OcrView } from './components/OcrView';
-import { WordCreatorView } from './components/WordCreatorView';
-import { CompareView } from './components/CompareView';
-import { ToolRunnerModal } from './components/ToolRunnerModal';
+
+const PdfViewerView = lazy(() =>
+  import('./components/PdfViewerView').then((m) => ({ default: m.PdfViewerView }))
+);
+const PdfEditorView = lazy(() =>
+  import('./components/PdfEditorView').then((m) => ({ default: m.PdfEditorView }))
+);
+const PageOrganizerView = lazy(() =>
+  import('./components/PageOrganizerView').then((m) => ({ default: m.PageOrganizerView }))
+);
+const ScannerView = lazy(() =>
+  import('./components/ScannerView').then((m) => ({ default: m.ScannerView }))
+);
+const OcrView = lazy(() =>
+  import('./components/OcrView').then((m) => ({ default: m.OcrView }))
+);
+const WordCreatorView = lazy(() =>
+  import('./components/WordCreatorView').then((m) => ({ default: m.WordCreatorView }))
+);
+const CompareView = lazy(() =>
+  import('./components/CompareView').then((m) => ({ default: m.CompareView }))
+);
+const ToolRunnerModal = lazy(() =>
+  import('./components/ToolRunnerModal').then((m) => ({ default: m.ToolRunnerModal }))
+);
 
 export default function App() {
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
@@ -106,6 +129,15 @@ export default function App() {
     };
 
     applyTheme();
+    const desktopBridge = (
+      window as unknown as {
+        desktopPdfBridge?: {
+          setLanguage?: (lang: 'en' | 'bn') => Promise<void>;
+        };
+      }
+    ).desktopPdfBridge;
+    void desktopBridge?.setLanguage?.(settings.language);
+
     if (settings.theme === 'auto' && window.matchMedia) {
       const mq = window.matchMedia('(prefers-color-scheme: dark)');
       mq.addEventListener('change', applyTheme);
@@ -309,6 +341,7 @@ export default function App() {
           onOpenExternalPdf?: (
             cb: (payload: { name: string; bytes: unknown }) => void
           ) => () => void;
+          onDesktopAction?: (cb: (action: string) => void) => () => void;
         };
       }
     ).desktopPdfBridge;
@@ -325,6 +358,19 @@ export default function App() {
       const buf = toArrayBufferSafe(payload?.bytes);
       if (buf && buf.byteLength > 0) {
         void openExternalPdfBuffer(payload?.name || 'document.pdf', buf);
+      }
+    });
+    const unsubDesktopAction = desktopBridge?.onDesktopAction?.((action) => {
+      if (action === 'wordCreator') {
+        setCreatorTemplateHtml(undefined);
+        setWorkspace({ type: 'wordCreator' });
+      } else if (action === 'scanner') {
+        setWorkspace({ type: 'scanner' });
+      } else if (action === 'ocr') {
+        setWorkspace({ type: 'ocr' });
+      } else if (action === 'settings') {
+        setWorkspace({ type: 'none' });
+        setActiveTab('settings');
       }
     });
 
@@ -350,6 +396,7 @@ export default function App() {
     return () => {
       window.removeEventListener('pm-open-external-pdf', onNativePdfEvent);
       unsubDesktop?.();
+      unsubDesktopAction?.();
     };
   }, []);
 
@@ -518,23 +565,50 @@ export default function App() {
     setDocs([]);
   };
 
-  const handleCreateFolder = async (name: string) => {
+  const handleCreateFolder = async (name: string, color = '#2563EB') => {
     const folder: FolderRecord = {
       id: `fld_${Date.now()}`,
       name,
       createdAt: Date.now(),
-      color: '#2563EB',
+      color,
     };
     await saveFolder(folder);
     setFolders((prev) => [...prev, folder]);
   };
 
-  const handleRestoreBackupDocs = async (restored: DocumentRecord[]) => {
-    for (const d of restored) {
+  const handleUpdateFolder = async (folder: FolderRecord) => {
+    await saveFolder(folder);
+    setFolders((prev) => prev.map((f) => (f.id === folder.id ? folder : f)));
+  };
+
+  const handleDeleteFolder = async (folderId: string) => {
+    await deleteFolder(folderId);
+    setFolders((prev) => prev.filter((f) => f.id !== folderId));
+    const affected = docs.filter((d) => d.folderId === folderId);
+    for (const d of affected) {
+      await upsertDoc({ ...d, folderId: null, updatedAt: Date.now() });
+    }
+  };
+
+  const handlePruneOldVersions = async () => {
+    const res = await pruneDocumentVersions(docs, 1);
+    setDocs(res.updatedDocs);
+    return { prunedCount: res.prunedCount, freedBytes: res.freedBytes };
+  };
+
+  const handleRestoreBackupDocs = async (payload: ParsedVaultBackup) => {
+    for (const f of payload.folders) {
+      await saveFolder(f);
+    }
+    for (const sig of payload.signatures) {
+      await saveSignature(sig);
+    }
+    for (const d of payload.documents) {
       await saveDocument(d);
     }
-    const all = await getAllDocuments();
-    setDocs(all);
+    const [allDocs, allFolders] = await Promise.all([getAllDocuments(), getAllFolders()]);
+    setDocs(allDocs);
+    setFolders(allFolders);
   };
 
   const openDocumentInViewer = async (doc: DocumentRecord) => {
@@ -630,13 +704,14 @@ export default function App() {
                 backupDue={isBackupDue(settings, docs.length)}
                 onBackupNow={async () => {
                   try {
-                    const res = await exportVaultZipBackup(docs);
+                    const signatures = await getAllSignatures().catch(() => []);
+                    const res = await exportVaultZipBackup(docs, folders, signatures);
                     updateSettings({ lastBackupAt: Date.now() });
                     emitAppToast({
                       message:
                         settings.language === 'bn'
-                          ? `ZIP ব্যাকআপ সম্পন্ন (${res.docCount}টি ফাইল)`
-                          : `Exported Vault ZIP backup (${res.docCount} files)`,
+                          ? `ZIP ব্যাকআপ সম্পন্ন (${res.docCount}টি ফাইল, ${res.folderCount}টি ফোল্ডার)`
+                          : `Exported Vault ZIP backup (${res.docCount} files, ${res.folderCount} folders)`,
                       variant: 'success',
                     });
                   } catch {
@@ -686,7 +761,10 @@ export default function App() {
                 onSaveNewDoc={upsertDoc}
                 onDuplicateDoc={handleDuplicateDoc}
                 onDeleteForever={handleDeleteForever}
+                onEmptyTrash={handleEmptyTrash}
                 onCreateFolder={handleCreateFolder}
+                onUpdateFolder={handleUpdateFolder}
+                onDeleteFolder={handleDeleteFolder}
               />
             )}
 
@@ -723,9 +801,11 @@ export default function App() {
               <SettingsTab
                 settings={settings}
                 docs={docs}
+                folders={folders}
                 onUpdateSettings={updateSettings}
                 onEmptyTrash={handleEmptyTrash}
                 onDeleteAllFiles={handleDeleteAllFiles}
+                onPruneOldVersions={handlePruneOldVersions}
                 onRestoreBackupDocs={handleRestoreBackupDocs}
               />
             )}
@@ -853,152 +933,165 @@ export default function App() {
         </div>
       )}
 
-      {/* Active Full-Screen Mobile Workspaces */}
-      {workspace.type === 'viewer' && activeDocForWorkspace && (
-        <PdfViewerView
-          key={activeDocForWorkspace.id}
-          doc={activeDocForWorkspace}
-          language={settings.language}
-          defaultViewMode={settings.defaultViewMode}
-          isExternalSession={isExternalViewerActive}
-          onClose={() => {
-            setExternalDoc(null);
-            setWorkspace({ type: 'none' });
-          }}
-          onUpdateDoc={async (updated) => {
-            if (isExternalViewerActive) {
-              setExternalDoc(updated);
-            } else {
-              await upsertDoc(updated);
-            }
-          }}
-          onSaveExternalToVault={async (doc) => {
-            const persisted = await promoteExternalDocToVault(doc);
-            emitAppToast({
-              message:
-                settings.language === 'bn'
-                  ? `অ্যাপ ভল্টে সেভ হয়েছে: ${persisted.name}`
-                  : `Saved to App Vault: ${persisted.name}`,
-              variant: 'success',
-            });
-          }}
-          onOpenFullApp={() => {
-            setExternalDoc(null);
-            setWorkspace({ type: 'none' });
-          }}
-          onOpenEditor={async () => {
-            const target = isExternalViewerActive
-              ? await promoteExternalDocToVault(activeDocForWorkspace)
-              : activeDocForWorkspace;
-            setWorkspace({ type: 'editor', docId: target.id });
-          }}
-          onOpenOrganizer={async () => {
-            const target = isExternalViewerActive
-              ? await promoteExternalDocToVault(activeDocForWorkspace)
-              : activeDocForWorkspace;
-            setWorkspace({ type: 'organizer', docId: target.id });
-          }}
-        />
-      )}
-
-      {workspace.type === 'editor' && activeDocForWorkspace && (
-        <PdfEditorView
-          key={activeDocForWorkspace.id}
-          doc={activeDocForWorkspace}
-          language={settings.language}
-          onClose={() => setWorkspace({ type: 'none' })}
-          onSaveNewVersion={upsertDoc}
-          onSaveAsCopy={upsertDoc}
-        />
-      )}
-
-      {workspace.type === 'organizer' && activeDocForWorkspace && (
-        <PageOrganizerView
-          doc={activeDocForWorkspace}
-          allDocs={docs}
-          language={settings.language}
-          onClose={() => setWorkspace({ type: 'none' })}
-          onSaveDocument={upsertDoc}
-          onCreateExtractedDoc={upsertDoc}
-          onImportDoc={upsertDoc}
-        />
-      )}
-
-      {workspace.type === 'scanner' && (
-        <ScannerView
-          language={settings.language}
-          autoCropDefault={settings.scannerAutoCrop}
-          defaultFilter={settings.scannerDefaultFilter}
-          onClose={() => setWorkspace({ type: 'none' })}
-          onSaveScannedPdf={async (newDoc, nextAction) => {
-            await upsertDoc(newDoc);
-            if (nextAction === true || nextAction === 'ocr') {
-              setWorkspace({ type: 'ocr', docId: newDoc.id });
-            } else if (nextAction === 'editor') {
-              setWorkspace({ type: 'editor', docId: newDoc.id });
-            } else {
-              setWorkspace({ type: 'viewer', docId: newDoc.id });
-            }
-          }}
-          onOpenInWordCreator={(html) => {
-            setCreatorTemplateHtml(html);
-            setWorkspace({ type: 'wordCreator' });
-          }}
-        />
-      )}
-
-      {workspace.type === 'ocr' && (
-        <OcrView
-          language={settings.language}
-          docs={docs}
-          initialDocId={workspace.docId}
-          onImportDoc={upsertDoc}
-          onClose={() => setWorkspace({ type: 'none' })}
-          onSaveSearchablePdf={upsertDoc}
-          onOpenInWordCreator={(html) => {
-            setCreatorTemplateHtml(html);
-            setWorkspace({ type: 'wordCreator' });
-          }}
-        />
-      )}
-
-      {workspace.type === 'wordCreator' && (
-        <WordCreatorView
-          key={
-            activeDocForWorkspace?.id ||
-            (creatorTemplateHtml ? `tpl_${creatorTemplateHtml.length}` : 'new')
+      {/* Active Full-Screen Mobile Workspaces (Lazy-Loaded) */}
+      {workspace.type !== 'none' && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-[#0A0F1A]/90 backdrop-blur-sm text-white">
+              <Loader2 className="w-8 h-8 animate-spin text-[#3B82F6]" />
+              <span className="text-xs font-semibold tracking-wide">
+                {settings.language === 'bn' ? 'ওয়ার্কস্পেস লোড হচ্ছে...' : 'Loading workspace...'}
+              </span>
+            </div>
           }
-          language={settings.language}
-          defaultPageSize={settings.defaultPageSize}
-          existingDoc={activeDocForWorkspace}
-          initialHtml={creatorTemplateHtml}
-          onClose={() => setWorkspace({ type: 'none' })}
-          onSaveDocument={upsertDoc}
-        />
-      )}
+        >
+          {workspace.type === 'viewer' && activeDocForWorkspace && (
+            <PdfViewerView
+              key={activeDocForWorkspace.id}
+              doc={activeDocForWorkspace}
+              language={settings.language}
+              defaultViewMode={settings.defaultViewMode}
+              isExternalSession={isExternalViewerActive}
+              onClose={() => {
+                setExternalDoc(null);
+                setWorkspace({ type: 'none' });
+              }}
+              onUpdateDoc={async (updated) => {
+                if (isExternalViewerActive) {
+                  setExternalDoc(updated);
+                } else {
+                  await upsertDoc(updated);
+                }
+              }}
+              onSaveExternalToVault={async (doc) => {
+                const persisted = await promoteExternalDocToVault(doc);
+                emitAppToast({
+                  message:
+                    settings.language === 'bn'
+                      ? `অ্যাপ ভল্টে সেভ হয়েছে: ${persisted.name}`
+                      : `Saved to App Vault: ${persisted.name}`,
+                  variant: 'success',
+                });
+              }}
+              onOpenFullApp={() => {
+                setExternalDoc(null);
+                setWorkspace({ type: 'none' });
+              }}
+              onOpenEditor={async () => {
+                const target = isExternalViewerActive
+                  ? await promoteExternalDocToVault(activeDocForWorkspace)
+                  : activeDocForWorkspace;
+                setWorkspace({ type: 'editor', docId: target.id });
+              }}
+              onOpenOrganizer={async () => {
+                const target = isExternalViewerActive
+                  ? await promoteExternalDocToVault(activeDocForWorkspace)
+                  : activeDocForWorkspace;
+                setWorkspace({ type: 'organizer', docId: target.id });
+              }}
+            />
+          )}
 
-      {workspace.type === 'compare' && (
-        <CompareView
-          language={settings.language}
-          docs={docs}
-          initialDocA={workspace.docIdA}
-          initialDocB={workspace.docIdB}
-          onImportDoc={upsertDoc}
-          onClose={() => setWorkspace({ type: 'none' })}
-        />
-      )}
+          {workspace.type === 'editor' && activeDocForWorkspace && (
+            <PdfEditorView
+              key={activeDocForWorkspace.id}
+              doc={activeDocForWorkspace}
+              language={settings.language}
+              onClose={() => setWorkspace({ type: 'none' })}
+              onSaveNewVersion={upsertDoc}
+              onSaveAsCopy={upsertDoc}
+            />
+          )}
 
-      {workspace.type === 'toolRunner' && (
-        <ToolRunnerModal
-          toolId={workspace.toolId}
-          language={settings.language}
-          docs={docs}
-          preselectedDocId={workspace.preselectedDocId}
-          onClose={() => setWorkspace({ type: 'none' })}
-          onSaveResultDoc={upsertDoc}
-          onUpdateExistingDoc={upsertDoc}
-          onOpenResultDoc={(doc, target) => setWorkspace({ type: target, docId: doc.id })}
-        />
+          {workspace.type === 'organizer' && activeDocForWorkspace && (
+            <PageOrganizerView
+              doc={activeDocForWorkspace}
+              allDocs={docs}
+              language={settings.language}
+              onClose={() => setWorkspace({ type: 'none' })}
+              onSaveDocument={upsertDoc}
+              onCreateExtractedDoc={upsertDoc}
+              onImportDoc={upsertDoc}
+            />
+          )}
+
+          {workspace.type === 'scanner' && (
+            <ScannerView
+              language={settings.language}
+              autoCropDefault={settings.scannerAutoCrop}
+              defaultFilter={settings.scannerDefaultFilter}
+              onClose={() => setWorkspace({ type: 'none' })}
+              onSaveScannedPdf={async (newDoc, nextAction) => {
+                await upsertDoc(newDoc);
+                if (nextAction === true || nextAction === 'ocr') {
+                  setWorkspace({ type: 'ocr', docId: newDoc.id });
+                } else if (nextAction === 'editor') {
+                  setWorkspace({ type: 'editor', docId: newDoc.id });
+                } else {
+                  setWorkspace({ type: 'viewer', docId: newDoc.id });
+                }
+              }}
+              onOpenInWordCreator={(html) => {
+                setCreatorTemplateHtml(html);
+                setWorkspace({ type: 'wordCreator' });
+              }}
+            />
+          )}
+
+          {workspace.type === 'ocr' && (
+            <OcrView
+              language={settings.language}
+              docs={docs}
+              initialDocId={workspace.docId}
+              onImportDoc={upsertDoc}
+              onClose={() => setWorkspace({ type: 'none' })}
+              onSaveSearchablePdf={upsertDoc}
+              onOpenInWordCreator={(html) => {
+                setCreatorTemplateHtml(html);
+                setWorkspace({ type: 'wordCreator' });
+              }}
+            />
+          )}
+
+          {workspace.type === 'wordCreator' && (
+            <WordCreatorView
+              key={
+                activeDocForWorkspace?.id ||
+                (creatorTemplateHtml ? `tpl_${creatorTemplateHtml.length}` : 'new')
+              }
+              language={settings.language}
+              defaultPageSize={settings.defaultPageSize}
+              existingDoc={activeDocForWorkspace}
+              initialHtml={creatorTemplateHtml}
+              onClose={() => setWorkspace({ type: 'none' })}
+              onSaveDocument={upsertDoc}
+            />
+          )}
+
+          {workspace.type === 'compare' && (
+            <CompareView
+              language={settings.language}
+              docs={docs}
+              initialDocA={workspace.docIdA}
+              initialDocB={workspace.docIdB}
+              onImportDoc={upsertDoc}
+              onClose={() => setWorkspace({ type: 'none' })}
+            />
+          )}
+
+          {workspace.type === 'toolRunner' && (
+            <ToolRunnerModal
+              toolId={workspace.toolId}
+              language={settings.language}
+              docs={docs}
+              preselectedDocId={workspace.preselectedDocId}
+              onClose={() => setWorkspace({ type: 'none' })}
+              onSaveResultDoc={upsertDoc}
+              onUpdateExistingDoc={upsertDoc}
+              onOpenResultDoc={(doc, target) => setWorkspace({ type: target, docId: doc.id })}
+            />
+          )}
+        </Suspense>
       )}
 
       {/* Document Picker Modal for Edit PDF / Sign / Organize Pages */}

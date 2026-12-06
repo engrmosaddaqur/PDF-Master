@@ -49,6 +49,36 @@ let mainWindow = null;
 let staticServer = null;
 let serverUrl = '';
 let pendingPdfPayload = null;
+let currentLanguage = 'en';
+
+function getDesktopPrefsPath() {
+  try {
+    return path.join(app.getPath('userData'), 'desktop-prefs.json');
+  } catch {
+    return null;
+  }
+}
+
+function loadDesktopPrefs() {
+  try {
+    const p = getDesktopPrefsPath();
+    if (!p || !fs.existsSync(p)) return {};
+    return JSON.parse(fs.readFileSync(p, 'utf8')) || {};
+  } catch {
+    return {};
+  }
+}
+
+function saveDesktopPrefs(patch) {
+  try {
+    const p = getDesktopPrefsPath();
+    if (!p) return;
+    const prev = loadDesktopPrefs();
+    fs.writeFileSync(p, JSON.stringify({ ...prev, ...patch }, null, 2), 'utf8');
+  } catch {
+    // Non-fatal
+  }
+}
 
 function extractPdfPathFromArgs(argv) {
   if (!Array.isArray(argv)) return null;
@@ -166,21 +196,34 @@ async function startStaticServer() {
 
 function buildAppMenu() {
   const shortVer = APP_VERSION.split('.').slice(0, 2).join('.');
+  const isBn = currentLanguage === 'bn';
+  const sendAction = (action) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('pm-desktop-action', action);
+    }
+  };
   const template = [
     {
-      label: 'File',
+      label: isBn ? 'ফাইল' : 'File',
       submenu: [
         {
-          label: 'Open PDF...',
+          label: isBn ? 'পিডিএফ খুলুন...' : 'Open PDF...',
           accelerator: 'CmdOrCtrl+O',
           click: async () => {
             if (!mainWindow) return;
+            const prefs = loadDesktopPrefs();
+            const defaultPath =
+              prefs.lastOpenDir && fs.existsSync(prefs.lastOpenDir)
+                ? prefs.lastOpenDir
+                : app.getPath('documents');
             const res = await dialog.showOpenDialog(mainWindow, {
-              title: 'Open PDF File',
+              title: isBn ? 'পিডিএফ ফাইল খুলুন' : 'Open PDF File',
+              defaultPath,
               filters: [{ name: 'PDF Documents', extensions: ['pdf'] }],
               properties: ['openFile'],
             });
             if (!res.canceled && res.filePaths[0]) {
+              saveDesktopPrefs({ lastOpenDir: path.dirname(res.filePaths[0]) });
               const payload = readPdfPayload(res.filePaths[0]);
               if (payload) {
                 mainWindow.webContents.send('pm-open-external-pdf', payload);
@@ -188,25 +231,44 @@ function buildAppMenu() {
             }
           },
         },
+        {
+          label: isBn ? 'নতুন ডকুমেন্ট তৈরি' : 'New Word Document',
+          accelerator: 'CmdOrCtrl+N',
+          click: () => sendAction('wordCreator'),
+        },
+        {
+          label: isBn ? 'ডকুমেন্ট স্ক্যান' : 'Scan Document',
+          click: () => sendAction('scanner'),
+        },
+        {
+          label: isBn ? 'OCR টেক্সট' : 'OCR Text',
+          click: () => sendAction('ocr'),
+        },
         { type: 'separator' },
-        { role: 'quit', label: 'Exit' },
+        { role: 'quit', label: isBn ? 'বন্ধ করুন' : 'Exit' },
       ],
     },
     {
-      label: 'View',
+      label: isBn ? 'ভিউ' : 'View',
       submenu: [
-        { role: 'reload' },
-        { role: 'forceReload' },
-        { role: 'togglefullscreen' },
+        { role: 'reload', label: isBn ? 'রিলোড' : 'Reload' },
+        { role: 'forceReload', label: isBn ? 'ফোর্স রিলোড' : 'Force Reload' },
+        { role: 'togglefullscreen', label: isBn ? 'পূর্ণ স্ক্রিন' : 'Toggle Full Screen' },
         { type: 'separator' },
-        { role: 'toggleDevTools' },
+        { role: 'toggleDevTools', label: isBn ? 'ডেভেলপার টুলস' : 'Toggle Developer Tools' },
       ],
     },
     {
-      label: 'Help',
+      label: isBn ? 'সহায়তা' : 'Help',
       submenu: [
         {
-          label: `About PDF MASTER v${shortVer}`,
+          label: isBn ? 'সেটিংস' : 'Settings',
+          accelerator: 'CmdOrCtrl+,',
+          click: () => sendAction('settings'),
+        },
+        { type: 'separator' },
+        {
+          label: isBn ? `PDF MASTER v${shortVer} সম্পর্কে` : `About PDF MASTER v${shortVer}`,
           click: () => {
             if (!mainWindow) return;
             dialog.showMessageBox(mainWindow, {
@@ -307,8 +369,17 @@ if (!gotLock) {
       return out;
     });
 
+    ipcMain.handle('pm:set-language', (_event, lang) => {
+      currentLanguage = lang === 'bn' ? 'bn' : 'en';
+      buildAppMenu();
+      return { ok: true };
+    });
+
     ipcMain.handle('pm:save-file', async (_event, filename, rawBytes) => {
-      const defaultDir = app.getPath('documents') || app.getPath('downloads');
+      const prefs = loadDesktopPrefs();
+      const fallbackDir = app.getPath('documents') || app.getPath('downloads');
+      const defaultDir =
+        prefs.lastSaveDir && fs.existsSync(prefs.lastSaveDir) ? prefs.lastSaveDir : fallbackDir;
       const targetWindow = mainWindow || BrowserWindow.getFocusedWindow();
       const safeName = typeof filename === 'string' && filename.trim() ? filename.trim() : 'document.pdf';
       const ext = path.extname(safeName).replace(/^\./, '').toLowerCase();
@@ -329,7 +400,7 @@ if (!gotLock) {
         : [{ name: 'All Files', extensions: ['*'] }];
 
       const dialogOptions = {
-        title: 'Save to Local Storage',
+        title: currentLanguage === 'bn' ? 'লোকাল স্টোরেজে সেভ করুন' : 'Save to Local Storage',
         defaultPath: path.join(defaultDir, safeName),
         filters,
       };
@@ -341,6 +412,8 @@ if (!gotLock) {
       if (res.canceled || !res.filePath) {
         return { canceled: true, saved: false };
       }
+
+      saveDesktopPrefs({ lastSaveDir: path.dirname(res.filePath) });
 
       const nodeBuffer = Buffer.isBuffer(rawBytes)
         ? rawBytes

@@ -14,6 +14,8 @@ import {
   Link2,
   List,
   ListOrdered,
+  ListTree,
+  Loader2,
   Outdent,
   Redo2,
   Save,
@@ -31,6 +33,7 @@ import {
   BorderStyle,
   Document,
   HeadingLevel,
+  ImageRun,
   Packer,
   PageBreak,
   Paragraph,
@@ -107,27 +110,55 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
   const [showPageSettings, setShowPageSettings] = useState(false);
   const [showOutline, setShowOutline] = useState(false);
   const [headings, setHeadings] = useState<string[]>([]);
+  const [estimatedPages, setEstimatedPages] = useState(1);
+  const [isDirty, setIsDirty] = useState(false);
+  const [showExitConfirm, setShowExitConfirm] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showLinkModal, setShowLinkModal] = useState(false);
   const [linkUrl, setLinkUrl] = useState('https://');
   const savedRangeRef = useRef<Range | null>(null);
+  const pageSheetRef = useRef<HTMLDivElement | null>(null);
+
+  const updateMetrics = () => {
+    const ed = editorRef.current;
+    if (!ed) return;
+    const h = Array.from(ed.querySelectorAll('h1,h2,h3')).map((el) =>
+      (el.textContent || '').trim()
+    );
+    setHeadings(h.filter(Boolean));
+
+    const manualBreaks = ed.querySelectorAll('hr.pdf-page-break').length;
+    const sheetWidth = pageSheetRef.current?.clientWidth || 595;
+    const paper = PAPER_DIMENSIONS[settings.paperSize];
+    const rw = settings.paperSize === 'Custom' ? Math.max(40, settings.customWidthMm || 210) : paper.widthMm;
+    const rh = settings.paperSize === 'Custom' ? Math.max(40, settings.customHeightMm || 297) : paper.heightMm;
+    const pw = settings.orientation === 'portrait' ? Math.min(rw, rh) : Math.max(rw, rh);
+    const ph = settings.orientation === 'portrait' ? Math.max(rw, rh) : Math.min(rw, rh);
+    const singlePageHeightPx = Math.max(240, (sheetWidth * ph) / Math.max(1, pw));
+    const marginV = ((settings.marginTopMm + settings.marginBottomMm) / Math.max(1, pw)) * sheetWidth;
+    const usablePagePx = Math.max(160, singlePageHeightPx - marginV - 40);
+    const heightPages = Math.max(1, Math.ceil(ed.scrollHeight / usablePagePx));
+    setEstimatedPages(Math.max(1, heightPages, manualBreaks + 1));
+  };
 
   useEffect(() => {
     setSavedDoc(existingDoc);
+    setIsDirty(false);
     if (editorRef.current) {
       editorRef.current.innerHTML = existingDoc?.editableHtml || initialHtml || DEFAULT_HTML;
-      refreshOutline();
+      updateMetrics();
     }
   }, [existingDoc?.id, initialHtml]);
 
+  useEffect(() => {
+    updateMetrics();
+  }, [settings.paperSize, settings.orientation, settings.customWidthMm, settings.customHeightMm, settings.marginTopMm, settings.marginBottomMm, lineSpacing]);
+
   const refreshOutline = () => {
-    if (!editorRef.current) return;
-    const h = Array.from(editorRef.current.querySelectorAll('h1,h2,h3')).map(
-      (el) => (el.textContent || '').trim()
-    );
-    setHeadings(h.filter(Boolean));
+    updateMetrics();
+    setIsDirty(true);
   };
 
   const exec = (cmd: string, value?: string) => {
@@ -137,9 +168,12 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
   };
 
   const insertTable = () => {
+    const c1 = language === 'bn' ? 'কলাম ১' : 'Column 1';
+    const c2 = language === 'bn' ? 'কলাম ২' : 'Column 2';
+    const c3 = language === 'bn' ? 'কলাম ৩' : 'Column 3';
     const html = `<table style="width:100%;border-collapse:collapse;margin:12px 0;">
-      <tr><th style="border:1px solid #cbd5e1;padding:6px;background:#eff6ff;">Column 1</th><th style="border:1px solid #cbd5e1;padding:6px;background:#eff6ff;">Column 2</th><th style="border:1px solid #cbd5e1;padding:6px;background:#eff6ff;">Column 3</th></tr>
-      <tr><td style="border:1px solid #cbd5e1;padding:6px;">Data A</td><td style="border:1px solid #cbd5e1;padding:6px;">Data B</td><td style="border:1px solid #cbd5e1;padding:6px;">Data C</td></tr>
+      <tr><th style="border:1px solid #cbd5e1;padding:6px;background:#eff6ff;">${c1}</th><th style="border:1px solid #cbd5e1;padding:6px;background:#eff6ff;">${c2}</th><th style="border:1px solid #cbd5e1;padding:6px;background:#eff6ff;">${c3}</th></tr>
+      <tr><td style="border:1px solid #cbd5e1;padding:6px;">—</td><td style="border:1px solid #cbd5e1;padding:6px;">—</td><td style="border:1px solid #cbd5e1;padding:6px;">—</td></tr>
     </table><p><br/></p>`;
     exec('insertHTML', html);
   };
@@ -163,6 +197,14 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
     };
     reader.readAsDataURL(file);
     e.target.value = '';
+  };
+
+  const handleCloseAttempt = () => {
+    if (isDirty) {
+      setShowExitConfirm(true);
+    } else {
+      onClose();
+    }
   };
 
   const handleSaveAndExport = async (action: 'saveVault' | 'downloadPdf' | 'downloadDocx') => {
@@ -197,7 +239,49 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
           color?: string;
         }
 
-        const collectRuns = (node: Node, style: RunStyle): TextRun[] => {
+        const imageRunFromElement = async (imgEl: HTMLImageElement): Promise<ImageRun | null> => {
+          const src = imgEl.getAttribute('src') || '';
+          if (!src) return null;
+          try {
+            let bytes: Uint8Array;
+            let imgType: 'png' | 'jpg' | 'gif' | 'bmp' = 'png';
+            if (src.startsWith('data:')) {
+              const mimeMatch = /^data:image\/([a-z0-9+.-]+);base64,/i.exec(src);
+              const rawFmt = (mimeMatch?.[1] || 'png').toLowerCase();
+              if (rawFmt === 'jpeg' || rawFmt === 'jpg') imgType = 'jpg';
+              else if (rawFmt === 'gif') imgType = 'gif';
+              else if (rawFmt === 'bmp') imgType = 'bmp';
+              const b64 = src.split(',')[1] || '';
+              const bin = atob(b64);
+              bytes = new Uint8Array(bin.length);
+              for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            } else {
+              const resp = await fetch(src);
+              const ab = await resp.arrayBuffer();
+              bytes = new Uint8Array(ab);
+              if (/\.jpe?g(\?|$)/i.test(src)) imgType = 'jpg';
+            }
+            const natW = imgEl.naturalWidth || imgEl.width || 480;
+            const natH = imgEl.naturalHeight || imgEl.height || 320;
+            const maxW = 540;
+            const scale = natW > maxW ? maxW / natW : 1;
+            return new ImageRun({
+              type: imgType,
+              data: bytes,
+              transformation: {
+                width: Math.max(32, Math.round(natW * scale)),
+                height: Math.max(32, Math.round(natH * scale)),
+              },
+            });
+          } catch {
+            return null;
+          }
+        };
+
+        const collectRuns = async (
+          node: Node,
+          style: RunStyle
+        ): Promise<Array<TextRun | ImageRun>> => {
           if (node.nodeType === Node.TEXT_NODE) {
             const text = node.textContent || '';
             if (!text) return [];
@@ -215,6 +299,10 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
           const el = node as HTMLElement;
           const tag = el.tagName.toUpperCase();
           if (tag === 'BR') return [new TextRun({ break: 1 })];
+          if (tag === 'IMG') {
+            const ir = await imageRunFromElement(el as HTMLImageElement);
+            return ir ? [ir] : [];
+          }
           const nextStyle: RunStyle = { ...style };
           if (tag === 'B' || tag === 'STRONG' || tag === 'TH') nextStyle.bold = true;
           if (tag === 'I' || tag === 'EM') nextStyle.italics = true;
@@ -230,10 +318,10 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
             const c = cssColorToHex(el.style.color);
             if (c) nextStyle.color = c;
           }
-          const out: TextRun[] = [];
-          el.childNodes.forEach((child) => {
-            out.push(...collectRuns(child, nextStyle));
-          });
+          const out: Array<TextRun | ImageRun> = [];
+          for (const child of Array.from(el.childNodes)) {
+            out.push(...(await collectRuns(child, nextStyle)));
+          }
           return out;
         };
 
@@ -246,7 +334,7 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
         };
 
         const docChildren: Array<Paragraph | Table> = [];
-        const pushNode = (node: Node) => {
+        const pushNode = async (node: Node): Promise<void> => {
           if (node.nodeType === Node.TEXT_NODE) {
             const txt = (node.textContent || '').trim();
             if (txt) {
@@ -262,8 +350,20 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
             docChildren.push(new Paragraph({ children: [new PageBreak()] }));
             return;
           }
+          if (tag === 'IMG') {
+            const ir = await imageRunFromElement(el as HTMLImageElement);
+            if (ir) {
+              docChildren.push(
+                new Paragraph({
+                  alignment: AlignmentType.CENTER,
+                  children: [ir],
+                })
+              );
+            }
+            return;
+          }
           if (tag === 'H1' || tag === 'H2' || tag === 'H3') {
-            const runs = collectRuns(el, { bold: true });
+            const runs = await collectRuns(el, { bold: true });
             docChildren.push(
               new Paragraph({
                 heading:
@@ -280,8 +380,9 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
           }
           if (tag === 'UL' || tag === 'OL') {
             const items = Array.from(el.children).filter((c) => c.tagName.toUpperCase() === 'LI');
-            items.forEach((li, idx) => {
-              const runs = collectRuns(li, {});
+            for (let idx = 0; idx < items.length; idx++) {
+              const li = items[idx];
+              const runs = await collectRuns(li, {});
               if (tag === 'UL') {
                 docChildren.push(
                   new Paragraph({
@@ -297,36 +398,39 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
                   })
                 );
               }
-            });
+            }
             return;
           }
           if (tag === 'TABLE') {
             const trEls = Array.from(el.querySelectorAll('tr'));
             if (trEls.length > 0) {
-              const rows = trEls.map(
-                (tr) =>
-                  new TableRow({
-                    children: Array.from(tr.children)
-                      .filter((c) => c.tagName === 'TD' || c.tagName === 'TH')
-                      .map((cell) => {
-                        const isTh = cell.tagName === 'TH';
-                        const runs = collectRuns(cell, { bold: isTh });
-                        return new TableCell({
-                          children: [
-                            new Paragraph({
-                              children: runs.length ? runs : [new TextRun('')],
-                            }),
-                          ],
-                          borders: {
-                            top: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
-                            bottom: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
-                            left: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
-                            right: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
-                          },
-                        });
-                      }),
-                  })
-              );
+              const rows: TableRow[] = [];
+              for (const tr of trEls) {
+                const cellEls = Array.from(tr.children).filter(
+                  (c) => c.tagName === 'TD' || c.tagName === 'TH'
+                );
+                const cells: TableCell[] = [];
+                for (const cell of cellEls) {
+                  const isTh = cell.tagName === 'TH';
+                  const runs = await collectRuns(cell, { bold: isTh });
+                  cells.push(
+                    new TableCell({
+                      children: [
+                        new Paragraph({
+                          children: runs.length ? runs : [new TextRun('')],
+                        }),
+                      ],
+                      borders: {
+                        top: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
+                        bottom: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
+                        left: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
+                        right: { style: BorderStyle.SINGLE, size: 1, color: 'CBD5E1' },
+                      },
+                    })
+                  );
+                }
+                rows.push(new TableRow({ children: cells }));
+              }
               if (rows.length > 0) {
                 docChildren.push(
                   new Table({
@@ -345,11 +449,13 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
             )
           );
           if (hasNestedBlocks) {
-            el.childNodes.forEach((child) => pushNode(child));
+            for (const child of Array.from(el.childNodes)) {
+              await pushNode(child);
+            }
             return;
           }
 
-          const runs = collectRuns(el, {});
+          const runs = await collectRuns(el, {});
           docChildren.push(
             new Paragraph({
               alignment: resolveAlign(el),
@@ -358,7 +464,9 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
           );
         };
 
-        editorRef.current?.childNodes.forEach((n) => pushNode(n));
+        for (const n of Array.from(editorRef.current?.childNodes || [])) {
+          await pushNode(n);
+        }
         if (docChildren.length === 0) {
           docChildren.push(new Paragraph({ children: [new TextRun(editorRef.current?.innerText || '')] }));
         }
@@ -438,6 +546,7 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
 
       await onSaveDocument(record);
       setSavedDoc(record);
+      setIsDirty(false);
 
       if (action === 'downloadPdf') {
         await saveBufferToDeviceStorage(pdfBytes, fileName, 'application/pdf');
@@ -447,12 +556,33 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
         );
         setTimeout(() => setSavedNotice(null), 2400);
       }
+      return true;
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to export document.');
+      return false;
     } finally {
       setSaving(false);
     }
   };
+
+  // Global keyboard shortcuts (Ctrl+S save, Esc close modals/drawer)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (!saving) void handleSaveAndExport('saveVault');
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (showLinkModal) setShowLinkModal(false);
+        else if (showPageSettings) setShowPageSettings(false);
+        else if (showExitConfirm) setShowExitConfirm(false);
+        else if (showOutline) setShowOutline(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
   const basePaperDim = PAPER_DIMENSIONS[settings.paperSize];
   const rawWidthMm =
@@ -471,7 +601,6 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
     settings.orientation === 'portrait'
       ? Math.max(rawWidthMm, rawHeightMm)
       : Math.min(rawWidthMm, rawHeightMm);
-  const aspectRatio = `${pageWidthMm} / ${pageHeightMm}`;
   const maxPagePx = settings.orientation === 'portrait' ? 595 : 842;
 
   return (
@@ -480,7 +609,8 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
       <header className="flex items-center justify-between gap-2 px-3 py-2 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 shrink-0">
         <div className="flex items-center gap-1 min-w-0 flex-1">
           <button
-            onClick={onClose}
+            onClick={handleCloseAttempt}
+            aria-label="Back"
             className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl shrink-0"
           >
             <ArrowLeft className="w-5 h-5" />
@@ -488,17 +618,36 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
           <input
             type="text"
             value={docTitle}
-            onChange={(e) => setDocTitle(e.target.value)}
+            onChange={(e) => {
+              setDocTitle(e.target.value);
+              setIsDirty(true);
+            }}
             className="min-w-0 flex-1 bg-transparent font-display text-sm font-bold text-[#142B4A] dark:text-white focus:outline-none truncate"
           />
+          {isDirty && (
+            <span
+              title={language === 'bn' ? 'অসংরক্ষিত পরিবর্তন' : 'Unsaved changes'}
+              className="w-2 h-2 rounded-full bg-amber-500 shrink-0 mr-1"
+            />
+          )}
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
           <button
+            type="button"
             onClick={() => setShowOutline((v) => !v)}
-            className="min-h-[40px] px-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold hidden sm:block"
+            aria-label={language === 'bn' ? 'সূচিপত্র' : 'Document Outline'}
+            className={`min-h-[40px] px-2.5 rounded-xl text-xs font-semibold flex items-center gap-1 ${
+              showOutline
+                ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-[#60A5FA]'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
+            }`}
           >
-            {language === 'bn' ? `সূচিপত্র (${headings.length})` : `Outline (${headings.length})`}
+            <ListTree className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden sm:inline">
+              {language === 'bn' ? `সূচিপত্র (${headings.length})` : `Outline (${headings.length})`}
+            </span>
+            <span className="sm:hidden font-mono-nums">{headings.length}</span>
           </button>
           <button
             onClick={() => setShowPageSettings(true)}
@@ -524,7 +673,7 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
             disabled={saving}
             className="min-h-[42px] px-3.5 rounded-xl bg-[#2563EB] text-white text-xs font-semibold flex items-center gap-1.5"
           >
-            <Save className="w-4 h-4" />
+            {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
             <span>{saving ? '...' : t.editor.save}</span>
           </button>
         </div>
@@ -576,11 +725,11 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
           }}
           className="h-9 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs shrink-0"
         >
-          <option value="2">Small</option>
-          <option value="3">Normal</option>
-          <option value="4">Medium</option>
-          <option value="5">Large</option>
-          <option value="6">Title</option>
+          <option value="2">{language === 'bn' ? 'ছোট' : 'Small'}</option>
+          <option value="3">{language === 'bn' ? 'সাধারণ' : 'Normal'}</option>
+          <option value="4">{language === 'bn' ? 'মাঝারি' : 'Medium'}</option>
+          <option value="5">{language === 'bn' ? 'বড়' : 'Large'}</option>
+          <option value="6">{language === 'bn' ? 'শিরোনাম' : 'Title'}</option>
         </select>
 
         <button onClick={() => exec('formatBlock', '<h1>')} className="h-9 px-2 rounded-lg text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0">H1</button>
@@ -635,40 +784,56 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
         <button onClick={insertPageBreak} className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0" aria-label="Page Break"><ScissorsLineDashed className="w-4 h-4" /></button>
       </div>
 
-      {/* Paper Canvas & Optional Outline */}
-      <div className="flex-1 overflow-auto p-3 sm:p-6 flex justify-center items-start gap-6">
+      {/* Paper Canvas & Responsive Outline (Drawer on mobile, Sidebar on desktop) */}
+      <div className="flex-1 overflow-auto p-3 sm:p-6 flex justify-center items-start gap-6 relative">
         {showOutline && (
-          <aside className="hidden md:block w-56 shrink-0 bg-white dark:bg-slate-900 rounded-2xl p-4 h-fit border border-slate-200 dark:border-slate-800">
-            <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">
-              {language === 'bn' ? 'ডকুমেন্ট সূচিপত্র' : 'Document Outline'}
-            </h3>
-            {headings.length === 0 ? (
-              <p className="text-xs text-slate-400">
-                {language === 'bn'
-                  ? 'সূচিপত্র তৈরি করতে H1 বা H2 শিরোনাম দিন।'
-                  : 'Add H1 or H2 headings to build an outline.'}
-              </p>
-            ) : (
-              <ul className="space-y-1 text-xs text-slate-700 dark:text-slate-300">
-                {headings.map((h, i) => (
-                  <li key={i}>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const els = Array.from(
-                          editorRef.current?.querySelectorAll('h1,h2,h3') || []
-                        ).filter((el) => (el.textContent || '').trim().length > 0);
-                        els[i]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                      }}
-                      className="w-full text-left px-2 py-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 truncate font-medium transition-colors"
-                    >
-                      {h}
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </aside>
+          <>
+            <div
+              className="md:hidden fixed inset-0 z-40 bg-black/50 backdrop-blur-xs"
+              onClick={() => setShowOutline(false)}
+            />
+            <aside className="fixed md:static left-3 right-3 top-20 md:left-auto md:right-auto md:top-auto z-50 md:z-auto md:w-56 shrink-0 bg-white dark:bg-slate-900 rounded-2xl p-4 h-fit max-h-[65vh] overflow-y-auto border border-slate-200 dark:border-slate-800 shadow-2xl md:shadow-none">
+              <div className="flex items-center justify-between mb-2">
+                <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider">
+                  {language === 'bn' ? 'ডকুমেন্ট সূচিপত্র' : 'Document Outline'}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setShowOutline(false)}
+                  className="md:hidden p-1 rounded-lg text-slate-400"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              {headings.length === 0 ? (
+                <p className="text-xs text-slate-400">
+                  {language === 'bn'
+                    ? 'সূচিপত্র তৈরি করতে H1 বা H2 শিরোনাম দিন।'
+                    : 'Add H1 or H2 headings to build an outline.'}
+                </p>
+              ) : (
+                <ul className="space-y-1 text-xs text-slate-700 dark:text-slate-300">
+                  {headings.map((h, i) => (
+                    <li key={i}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const els = Array.from(
+                            editorRef.current?.querySelectorAll('h1,h2,h3') || []
+                          ).filter((el) => (el.textContent || '').trim().length > 0);
+                          els[i]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                          if (window.innerWidth < 768) setShowOutline(false);
+                        }}
+                        className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 truncate font-medium transition-colors"
+                      >
+                        {h}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </aside>
+          </>
         )}
 
         <div className="w-full flex flex-col items-center shrink-0" style={{ maxWidth: `${maxPagePx}px` }}>
@@ -684,10 +849,11 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
           )}
 
           <div
-            className="w-full rounded-md shadow-xl transition-colors flex flex-col justify-between box-border"
+            ref={pageSheetRef}
+            className="w-full rounded-md shadow-xl transition-colors flex flex-col justify-between box-border relative"
             style={{
               backgroundColor: settings.backgroundColor,
-              aspectRatio,
+              minHeight: `${Math.round((maxPagePx * pageHeightMm) / Math.max(1, pageWidthMm))}px`,
               paddingTop: `${(settings.marginTopMm / pageWidthMm) * 100}%`,
               paddingBottom: `${(settings.marginBottomMm / pageWidthMm) * 100}%`,
               paddingLeft: `${(settings.marginLeftMm / pageWidthMm) * 100}%`,
@@ -713,7 +879,13 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
             {(settings.footerText || settings.pageNumbering) && (
               <div className="text-[11px] text-slate-400 border-t border-slate-100 pt-2 mt-3 flex items-center justify-between">
                 <span>{settings.footerText}</span>
-                {settings.pageNumbering && <span className="font-mono-nums">Page 1</span>}
+                {settings.pageNumbering && (
+                  <span className="font-mono-nums">
+                    {language === 'bn'
+                      ? `আনুমানিক ${estimatedPages} পৃষ্ঠা`
+                      : `Est. ${estimatedPages} ${estimatedPages === 1 ? 'Page' : 'Pages'}`}
+                  </span>
+                )}
               </div>
             )}
           </div>
@@ -978,13 +1150,16 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
               <button
                 onClick={() => {
                   if (linkUrl.trim()) {
+                    const normalizedUrl = /^(https?:|mailto:)/i.test(linkUrl.trim())
+                      ? linkUrl.trim()
+                      : `https://${linkUrl.trim()}`;
                     editorRef.current?.focus();
                     const sel = window.getSelection();
                     if (sel && savedRangeRef.current) {
                       sel.removeAllRanges();
                       sel.addRange(savedRangeRef.current);
                     }
-                    document.execCommand('createLink', false, linkUrl.trim());
+                    document.execCommand('createLink', false, normalizedUrl);
                     refreshOutline();
                   }
                   setShowLinkModal(false);
@@ -994,6 +1169,55 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
               >
                 {language === 'bn' ? 'লিংক যোগ করুন' : 'Insert Link'}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Unsaved Changes Exit Guard Modal */}
+      {showExitConfirm && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+          <div className="w-full max-w-sm rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 shadow-2xl space-y-4">
+            <h3 className="font-display text-base font-bold text-[#142B4A] dark:text-white">
+              {t.editor.unsavedTitle}
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              {language === 'bn'
+                ? 'এই ডকুমেন্টে অসংরক্ষিত পরিবর্তন রয়েছে। বের হওয়ার আগে সেভ করবেন?'
+                : 'You have unsaved edits in this document. Save before closing?'}
+            </p>
+            <div className="space-y-2">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={async () => {
+                  setShowExitConfirm(false);
+                  const ok = await handleSaveAndExport('saveVault');
+                  if (ok) onClose();
+                }}
+                className="w-full min-h-[44px] rounded-xl bg-[#2563EB] text-white text-xs font-semibold"
+              >
+                {saving ? t.editor.saving : t.editor.saveAndExit}
+              </button>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowExitConfirm(false);
+                    onClose();
+                  }}
+                  className="min-h-[44px] rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-300 text-xs font-semibold"
+                >
+                  {t.editor.discardExit}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowExitConfirm(false)}
+                  className="min-h-[44px] rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold"
+                >
+                  {t.editor.keepEditing}
+                </button>
+              </div>
             </div>
           </div>
         </div>

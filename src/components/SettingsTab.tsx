@@ -1,5 +1,4 @@
 import React, { useRef, useState } from 'react';
-import JSZip from 'jszip';
 import {
   BellRing,
   CheckCircle2,
@@ -16,15 +15,18 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { AppSettings, DocumentRecord, PaperSizeKey } from '../types';
+import type { AppSettings, DocumentRecord, FolderRecord, PaperSizeKey } from '../types';
 import { getT } from '../i18n/translations';
 import { PAPER_DIMENSIONS } from '../services/pdfEngine';
 import {
-  base64ToArrayBuffer,
+  calculateVaultStorageStats,
   exportVaultZipBackup,
   formatBytes,
   formatRelativeTime,
+  getAllSignatures,
   isBackupDue,
+  type ParsedVaultBackup,
+  parseVaultBackupFile,
 } from '../services/storageService';
 import {
   getOfflineOcrStatus,
@@ -36,10 +38,12 @@ import { PdfMasterLogo } from './Logo';
 interface SettingsTabProps {
   settings: AppSettings;
   docs: DocumentRecord[];
+  folders?: FolderRecord[];
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onEmptyTrash: () => Promise<void>;
   onDeleteAllFiles: () => Promise<void>;
-  onRestoreBackupDocs: (docs: DocumentRecord[]) => Promise<void>;
+  onPruneOldVersions?: () => Promise<{ prunedCount: number; freedBytes: number }>;
+  onRestoreBackupDocs: (payload: ParsedVaultBackup) => Promise<void>;
 }
 
 const DEFAULT_PAPER_CHOICES: PaperSizeKey[] = [
@@ -58,29 +62,35 @@ const DEFAULT_PAPER_CHOICES: PaperSizeKey[] = [
 export const SettingsTab: React.FC<SettingsTabProps> = ({
   settings,
   docs,
+  folders = [],
   onUpdateSettings,
   onEmptyTrash,
   onDeleteAllFiles,
+  onPruneOldVersions,
   onRestoreBackupDocs,
 }) => {
   const t = getT(settings.language);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const [backupNotice, setBackupNotice] = useState<string | null>(null);
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  const [pruningVersions, setPruningVersions] = useState(false);
   const [ocrPackStatus, setOcrPackStatus] = useState<OfflineOcrStatus>(() => getOfflineOcrStatus());
   const [downloadingOcr, setDownloadingOcr] = useState(false);
   const [ocrProgress, setOcrProgress] = useState(0);
 
-  const totalBytes = docs.reduce((sum, d) => sum + d.sizeBytes, 0);
-  const trashedCount = docs.filter((d) => d.isTrashed).length;
+  const storageStats = calculateVaultStorageStats(docs);
+  const trashedCount = storageStats.trashedCount;
   const backupDue = isBackupDue(settings, docs.length);
 
   const handleExportBackup = async () => {
     try {
-      await exportVaultZipBackup(docs);
+      const signatures = await getAllSignatures().catch(() => []);
+      const res = await exportVaultZipBackup(docs, folders, signatures);
       onUpdateSettings({ lastBackupAt: Date.now() });
       setBackupNotice(
-        settings.language === 'bn' ? 'ZIP ভল্ট ব্যাকআপ এক্সপোর্ট হয়েছে।' : 'ZIP Vault backup exported.'
+        settings.language === 'bn'
+          ? `ZIP ব্যাকআপ সম্পন্ন (${res.docCount} ফাইল, ${res.folderCount} ফোল্ডার)।`
+          : `ZIP backup exported (${res.docCount} files, ${res.folderCount} folders).`
       );
     } catch {
       setBackupNotice(
@@ -96,81 +106,12 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     if (!file) return;
     try {
       const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      const isZip =
-        file.name.toLowerCase().endsWith('.zip') ||
-        (bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b);
-
-      let restored: DocumentRecord[] = [];
-      if (isZip) {
-        const zip = await JSZip.loadAsync(buf);
-        const manifestFile = zip.file('manifest.json');
-        if (!manifestFile) throw new Error('Missing manifest.json');
-        const parsed = JSON.parse(await manifestFile.async('string'));
-        if (!Array.isArray(parsed.documents)) throw new Error('Invalid backup format');
-
-        for (const d of parsed.documents) {
-          const pdfEntry = d.pdfPath ? zip.file(d.pdfPath) : null;
-          if (!pdfEntry) continue;
-          const mainBuf = await pdfEntry.async('arraybuffer');
-          const baseEntry = d.basePdfPath ? zip.file(d.basePdfPath) : null;
-          const baseBuf = baseEntry ? await baseEntry.async('arraybuffer') : undefined;
-          const restoredVersions: DocumentRecord['versions'] = [];
-          for (const v of d.versions || []) {
-            const vEntry = v.pdfPath ? zip.file(v.pdfPath) : null;
-            if (!vEntry) continue;
-            const vBuf = await vEntry.async('arraybuffer');
-            restoredVersions.push({
-              id: v.id,
-              timestamp: v.timestamp,
-              note: v.note,
-              sizeBytes: v.sizeBytes,
-              pdfBytes: vBuf,
-              editorState: v.editorState,
-            });
-          }
-          restored.push({
-            ...d,
-            pdfBytes: mainBuf,
-            basePdfBytes: baseBuf,
-            versions: restoredVersions,
-          });
-        }
-      } else {
-        const text = new TextDecoder().decode(bytes);
-        const parsed = JSON.parse(text);
-        if (!Array.isArray(parsed.documents)) throw new Error('Invalid backup format');
-        restored = parsed.documents.map(
-          (
-            d: Omit<DocumentRecord, 'pdfBytes' | 'versions'> & {
-              pdfBase64: string;
-              versions?: Array<{
-                pdfBase64: string;
-                id: string;
-                timestamp: number;
-                note: string;
-                sizeBytes: number;
-              }>;
-            }
-          ) => ({
-            ...d,
-            pdfBytes: base64ToArrayBuffer(d.pdfBase64),
-            versions: (d.versions || []).map((v) => ({
-              id: v.id,
-              timestamp: v.timestamp,
-              note: v.note,
-              sizeBytes: v.sizeBytes,
-              pdfBytes: base64ToArrayBuffer(v.pdfBase64),
-            })),
-          })
-        );
-      }
-
-      await onRestoreBackupDocs(restored);
+      const parsed = await parseVaultBackupFile(buf, file.name);
+      await onRestoreBackupDocs(parsed);
       setBackupNotice(
         settings.language === 'bn'
-          ? `${restored.length}টি ডকুমেন্ট পুনরুদ্ধার হয়েছে।`
-          : `Restored ${restored.length} document(s).`
+          ? `${parsed.documents.length}টি ডকুমেন্ট ও ${parsed.folders.length}টি ফোল্ডার পুনরুদ্ধার হয়েছে।`
+          : `Restored ${parsed.documents.length} document(s) and ${parsed.folders.length} folder(s).`
       );
     } catch {
       setBackupNotice(
@@ -336,10 +277,16 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           <div>
             <p className="text-sm font-bold text-slate-900 dark:text-white font-mono-nums">
               {docs.length} {settings.language === 'bn' ? 'টি ফাইল সংরক্ষিত' : 'files stored'}
+              {folders.length > 0 &&
+                ` · ${folders.length} ${settings.language === 'bn' ? 'টি ফোল্ডার' : 'folders'}`}
             </p>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono-nums">
-              {formatBytes(totalBytes)}{' '}
-              {settings.language === 'bn' ? 'এই ডিভাইসে ব্যবহৃত' : 'used on this device'}
+              {formatBytes(storageStats.totalBytes)}{' '}
+              {settings.language === 'bn' ? 'মোট ব্যবহৃত' : 'total used'}
+              {storageStats.totalVersionBytes > 0 &&
+                ` (${formatBytes(storageStats.totalVersionBytes)} ${
+                  settings.language === 'bn' ? 'পুরনো সংস্করণ' : 'version history'
+                })`}
             </p>
           </div>
           <div className="text-right">
@@ -488,6 +435,38 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-3 pt-1">
+          {storageStats.oldVersionCount > 0 && onPruneOldVersions && (
+            <button
+              type="button"
+              disabled={pruningVersions}
+              onClick={async () => {
+                setPruningVersions(true);
+                try {
+                  const res = await onPruneOldVersions();
+                  setBackupNotice(
+                    settings.language === 'bn'
+                      ? `${res.prunedCount}টি পুরনো সংস্করণ মুছে ${formatBytes(res.freedBytes)} জায়গা খালি হয়েছে।`
+                      : `Cleared ${res.prunedCount} old version(s), freeing ${formatBytes(res.freedBytes)}.`
+                  );
+                  setTimeout(() => setBackupNotice(null), 3200);
+                } finally {
+                  setPruningVersions(false);
+                }
+              }}
+              className="min-h-[40px] px-2 text-xs font-bold text-[#3B82F6] hover:text-blue-400 flex items-center gap-1.5 disabled:opacity-50"
+            >
+              {pruningVersions ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <HardDrive className="w-4 h-4" />
+              )}
+              <span>
+                {settings.language === 'bn'
+                  ? `পুরনো সংস্করণ মুছুন (${storageStats.oldVersionCount})`
+                  : `Prune Old Versions (${storageStats.oldVersionCount})`}
+              </span>
+            </button>
+          )}
           {docs.length > 0 && (
             <button
               onClick={() => setConfirmDeleteAll(true)}

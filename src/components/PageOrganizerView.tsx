@@ -103,6 +103,35 @@ export const PageOrganizerView: React.FC<PageOrganizerViewProps> = ({
     loadThumbnails(workingBytes, doc.pageCount);
   }, [doc.id]);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+        if (e.key === 'Escape') {
+          setMoveModalFrom(null);
+          setShowInsertPicker(false);
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (!saving && tiles.length > 0) void handleSaveOrder();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        handleUndo();
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (moveModalFrom !== null) setMoveModalFrom(null);
+        else if (showInsertPicker) setShowInsertPicker(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
   const selectedIndices = tiles
     .map((t, idx) => (t.selected ? idx : -1))
     .filter((i) => i !== -1);

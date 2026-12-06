@@ -70,9 +70,67 @@ export function isBackupDue(settings: AppSettings, docsCount: number): boolean {
   return Date.now() - anchor >= intervalDays * 24 * 60 * 60 * 1000;
 }
 
+export interface ParsedVaultBackup {
+  documents: DocumentRecord[];
+  folders: FolderRecord[];
+  signatures: SavedSignature[];
+}
+
+export interface VaultStorageStats {
+  activeCount: number;
+  trashedCount: number;
+  oldVersionCount: number;
+  totalDocBytes: number;
+  totalVersionBytes: number;
+  totalBaseBytes: number;
+  totalBytes: number;
+}
+
+export function calculateVaultStorageStats(docs: DocumentRecord[]): VaultStorageStats {
+  let activeCount = 0;
+  let trashedCount = 0;
+  let oldVersionCount = 0;
+  let totalDocBytes = 0;
+  let totalVersionBytes = 0;
+  let totalBaseBytes = 0;
+
+  for (const d of docs) {
+    if (d.isTrashed) trashedCount += 1;
+    else activeCount += 1;
+
+    totalDocBytes += d.pdfBytes?.byteLength || d.sizeBytes || 0;
+    if (d.basePdfBytes) totalBaseBytes += d.basePdfBytes.byteLength;
+    const vers = d.versions || [];
+    if (vers.length > 1) oldVersionCount += vers.length - 1;
+    for (let i = 1; i < vers.length; i++) {
+      totalVersionBytes += vers[i]?.pdfBytes?.byteLength || vers[i]?.sizeBytes || 0;
+    }
+  }
+
+  return {
+    activeCount,
+    trashedCount,
+    oldVersionCount,
+    totalDocBytes,
+    totalVersionBytes,
+    totalBaseBytes,
+    totalBytes: totalDocBytes + totalVersionBytes + totalBaseBytes,
+  };
+}
+
 export async function exportVaultZipBackup(
-  docs: DocumentRecord[]
-): Promise<{ docCount: number; sizeBytes: number; filename: string }> {
+  docs: DocumentRecord[],
+  folders: FolderRecord[] = [],
+  signatures: SavedSignature[] = [],
+  options?: { skipDeviceSave?: boolean }
+): Promise<{
+  docCount: number;
+  folderCount: number;
+  signatureCount: number;
+  sizeBytes: number;
+  filename: string;
+  zipBuffer: ArrayBuffer;
+}> {
   const zip = new JSZip();
   const manifestDocs = docs.map((d) => {
     const mainPath = `pdfs/${d.id}.pdf`;
@@ -108,18 +166,162 @@ export async function exportVaultZipBackup(
     JSON.stringify({
       exportedAt: Date.now(),
       app: 'PDF MASTER',
-      format: 'zip-v2',
+      format: 'zip-v3',
       documents: manifestDocs,
+      folders,
+      signatures,
     })
   );
   const zipBuf = await zip.generateAsync({ type: 'arraybuffer' });
   const filename = `PDF-Master-Backup-${new Date().toISOString().slice(0, 10)}.zip`;
-  await saveBufferToDeviceStorage(zipBuf, filename, 'application/zip');
+  if (!options?.skipDeviceSave) {
+    await saveBufferToDeviceStorage(zipBuf, filename, 'application/zip');
+  }
   return {
     docCount: docs.length,
+    folderCount: folders.length,
+    signatureCount: signatures.length,
     sizeBytes: zipBuf.byteLength,
     filename,
+    zipBuffer: zipBuf,
   };
+}
+
+export async function parseVaultBackupFile(
+  buf: ArrayBuffer,
+  filename = ''
+): Promise<ParsedVaultBackup> {
+  const bytes = new Uint8Array(buf);
+  const isZip =
+    filename.toLowerCase().endsWith('.zip') ||
+    (bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b);
+
+  if (isZip) {
+    const zip = await JSZip.loadAsync(buf);
+    const manifestFile = zip.file('manifest.json');
+    if (!manifestFile) throw new Error('Missing manifest.json');
+    const parsed = JSON.parse(await manifestFile.async('string')) as {
+      documents?: Array<Record<string, unknown>>;
+      folders?: FolderRecord[];
+      signatures?: SavedSignature[];
+    };
+    if (!Array.isArray(parsed.documents)) throw new Error('Invalid backup format');
+
+    const restoredDocs: DocumentRecord[] = [];
+    for (const raw of parsed.documents) {
+      const pdfPath = typeof raw.pdfPath === 'string' ? raw.pdfPath : '';
+      const pdfEntry = pdfPath ? zip.file(pdfPath) : null;
+      if (!pdfEntry) continue;
+      const mainBuf = await pdfEntry.async('arraybuffer');
+      const basePdfPath = typeof raw.basePdfPath === 'string' ? raw.basePdfPath : '';
+      const baseEntry = basePdfPath ? zip.file(basePdfPath) : null;
+      const baseBuf = baseEntry ? await baseEntry.async('arraybuffer') : undefined;
+      const rawVersions = Array.isArray(raw.versions)
+        ? (raw.versions as Array<{
+            id: string;
+            timestamp: number;
+            note: string;
+            sizeBytes: number;
+            pdfPath?: string;
+            editorState?: PdfEditorState;
+          }>)
+        : [];
+      const restoredVersions: DocumentRecord['versions'] = [];
+      for (const v of rawVersions) {
+        const vEntry = v.pdfPath ? zip.file(v.pdfPath) : null;
+        if (!vEntry) continue;
+        const vBuf = await vEntry.async('arraybuffer');
+        restoredVersions.push({
+          id: v.id,
+          timestamp: v.timestamp,
+          note: v.note,
+          sizeBytes: v.sizeBytes,
+          pdfBytes: vBuf,
+          editorState: v.editorState,
+        });
+      }
+      const { pdfPath: _omit1, basePdfPath: _omit2, ...docMeta } = raw;
+      restoredDocs.push({
+        ...(docMeta as unknown as DocumentRecord),
+        pdfBytes: mainBuf,
+        basePdfBytes: baseBuf,
+        versions: restoredVersions,
+      });
+    }
+
+    return {
+      documents: restoredDocs,
+      folders: Array.isArray(parsed.folders) ? parsed.folders : [],
+      signatures: Array.isArray(parsed.signatures) ? parsed.signatures : [],
+    };
+  }
+
+  const text = new TextDecoder().decode(bytes);
+  const parsed = JSON.parse(text) as {
+    documents?: Array<
+      Omit<DocumentRecord, 'pdfBytes' | 'versions'> & {
+        pdfBase64: string;
+        versions?: Array<{
+          pdfBase64: string;
+          id: string;
+          timestamp: number;
+          note: string;
+          sizeBytes: number;
+        }>;
+      }
+    >;
+    folders?: FolderRecord[];
+    signatures?: SavedSignature[];
+  };
+  if (!Array.isArray(parsed.documents)) throw new Error('Invalid backup format');
+
+  return {
+    documents: parsed.documents.map((d) => ({
+      ...d,
+      pdfBytes: base64ToArrayBuffer(d.pdfBase64),
+      versions: (d.versions || []).map((v) => ({
+        id: v.id,
+        timestamp: v.timestamp,
+        note: v.note,
+        sizeBytes: v.sizeBytes,
+        pdfBytes: base64ToArrayBuffer(v.pdfBase64),
+      })),
+    })),
+    folders: Array.isArray(parsed.folders) ? parsed.folders : [],
+    signatures: Array.isArray(parsed.signatures) ? parsed.signatures : [],
+  };
+}
+
+export async function pruneDocumentVersions(
+  docs: DocumentRecord[],
+  keepLatest = 1
+): Promise<{ updatedDocs: DocumentRecord[]; prunedCount: number; freedBytes: number }> {
+  let prunedCount = 0;
+  let freedBytes = 0;
+  const updatedDocs: DocumentRecord[] = [];
+  const safeKeep = Math.max(1, keepLatest);
+
+  for (const d of docs) {
+    const versions = d.versions || [];
+    if (versions.length > safeKeep) {
+      const kept = versions.slice(0, safeKeep);
+      const removed = versions.slice(safeKeep);
+      prunedCount += removed.length;
+      for (const rv of removed) {
+        freedBytes += rv.pdfBytes?.byteLength || rv.sizeBytes || 0;
+      }
+      const nextDoc: DocumentRecord = {
+        ...d,
+        versions: kept,
+      };
+      await saveDocument(nextDoc);
+      updatedDocs.push(nextDoc);
+    } else {
+      updatedDocs.push(d);
+    }
+  }
+
+  return { updatedDocs, prunedCount, freedBytes };
 }
 
 function openVaultDB(): Promise<IDBDatabase> {
