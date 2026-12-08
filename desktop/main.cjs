@@ -1,4 +1,5 @@
 const { app, BrowserWindow, Menu, dialog, ipcMain, screen } = require('electron');
+const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
@@ -42,6 +43,8 @@ const MIME_TYPES = {
   '.xml': 'application/xml; charset=utf-8',
   '.map': 'application/json; charset=utf-8',
   '.bin': 'application/octet-stream',
+  '.bcmap': 'application/octet-stream',
+  '.pfb': 'application/octet-stream',
   '.traineddata': 'application/octet-stream',
 };
 
@@ -182,27 +185,36 @@ async function openPdfViaDialog() {
   if (!mainWindow || mainWindow.isDestroyed()) return { canceled: true };
   const isBn = currentLanguage === 'bn';
   const prefs = loadDesktopPrefs();
-  const defaultPath =
-    prefs.lastOpenDir && fs.existsSync(prefs.lastOpenDir)
-      ? prefs.lastOpenDir
-      : app.getPath('documents');
-  const res = await dialog.showOpenDialog(mainWindow, {
-    title: isBn ? 'পিডিএফ ফাইল খুলুন' : 'Open PDF File',
-    defaultPath,
-    filters: [{ name: 'PDF Documents', extensions: ['pdf'] }],
-    properties: ['openFile'],
-  });
-  if (res.canceled || !res.filePaths[0]) {
+  let defaultPath;
+  try {
+    defaultPath =
+      prefs.lastOpenDir && fs.existsSync(prefs.lastOpenDir)
+        ? prefs.lastOpenDir
+        : app.getPath('documents');
+  } catch {
+    defaultPath = undefined;
+  }
+  try {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: isBn ? 'পিডিএফ ফাইল খুলুন' : 'Open PDF File',
+      ...(defaultPath ? { defaultPath } : {}),
+      filters: [{ name: 'PDF Documents', extensions: ['pdf'] }],
+      properties: ['openFile'],
+    });
+    if (res.canceled || !res.filePaths[0]) {
+      return { canceled: true };
+    }
+    const payload = readPdfPayload(res.filePaths[0]);
+    if (!payload) return { canceled: true };
+    return {
+      canceled: false,
+      name: payload.name,
+      filePath: payload.filePath,
+      bytes: payload.bytes,
+    };
+  } catch {
     return { canceled: true };
   }
-  const payload = readPdfPayload(res.filePaths[0]);
-  if (!payload) return { canceled: true };
-  return {
-    canceled: false,
-    name: payload.name,
-    filePath: payload.filePath,
-    bytes: payload.bytes,
-  };
 }
 
 function listenOnPort(server, port) {
@@ -542,55 +554,152 @@ if (!gotLock) {
     });
 
     ipcMain.handle('pm:save-file', async (_event, filename, rawBytes) => {
-      const prefs = loadDesktopPrefs();
-      const fallbackDir = app.getPath('documents') || app.getPath('downloads');
-      const defaultDir =
-        prefs.lastSaveDir && fs.existsSync(prefs.lastSaveDir) ? prefs.lastSaveDir : fallbackDir;
-      const targetWindow = mainWindow || BrowserWindow.getFocusedWindow();
-      const safeName = typeof filename === 'string' && filename.trim() ? filename.trim() : 'document.pdf';
-      const ext = path.extname(safeName).replace(/^\./, '').toLowerCase();
-      const filterMap = {
-        pdf: { name: 'PDF Document', extensions: ['pdf'] },
-        docx: { name: 'Word Document', extensions: ['docx'] },
-        xlsx: { name: 'Excel Spreadsheet', extensions: ['xlsx'] },
-        txt: { name: 'Text File', extensions: ['txt'] },
-        png: { name: 'PNG Image', extensions: ['png'] },
-        jpg: { name: 'JPEG Image', extensions: ['jpg', 'jpeg'] },
-        jpeg: { name: 'JPEG Image', extensions: ['jpg', 'jpeg'] },
-        json: { name: 'JSON Backup', extensions: ['json'] },
-        zip: { name: 'ZIP Archive', extensions: ['zip'] },
-      };
-      const primaryFilter = filterMap[ext] || (ext ? { name: `${ext.toUpperCase()} File`, extensions: [ext] } : null);
-      const filters = primaryFilter
-        ? [primaryFilter, { name: 'All Files', extensions: ['*'] }]
-        : [{ name: 'All Files', extensions: ['*'] }];
+      try {
+        const prefs = loadDesktopPrefs();
+        let fallbackDir = '';
+        try {
+          fallbackDir = app.getPath('documents') || app.getPath('downloads');
+        } catch {
+          try {
+            fallbackDir = app.getPath('downloads');
+          } catch {
+            fallbackDir = process.cwd();
+          }
+        }
+        const defaultDir =
+          prefs.lastSaveDir && fs.existsSync(prefs.lastSaveDir) ? prefs.lastSaveDir : fallbackDir;
+        const targetWindow = mainWindow || BrowserWindow.getFocusedWindow();
+        const safeName = typeof filename === 'string' && filename.trim() ? filename.trim() : 'document.pdf';
+        const ext = path.extname(safeName).replace(/^\./, '').toLowerCase();
+        const filterMap = {
+          pdf: { name: 'PDF Document', extensions: ['pdf'] },
+          docx: { name: 'Word Document', extensions: ['docx'] },
+          xlsx: { name: 'Excel Spreadsheet', extensions: ['xlsx'] },
+          pptx: { name: 'PowerPoint Presentation', extensions: ['pptx'] },
+          csv: { name: 'CSV File', extensions: ['csv'] },
+          txt: { name: 'Text File', extensions: ['txt'] },
+          png: { name: 'PNG Image', extensions: ['png'] },
+          jpg: { name: 'JPEG Image', extensions: ['jpg', 'jpeg'] },
+          jpeg: { name: 'JPEG Image', extensions: ['jpg', 'jpeg'] },
+          webp: { name: 'WebP Image', extensions: ['webp'] },
+          json: { name: 'JSON Backup', extensions: ['json'] },
+          zip: { name: 'ZIP Archive', extensions: ['zip'] },
+        };
+        const primaryFilter = filterMap[ext] || (ext ? { name: `${ext.toUpperCase()} File`, extensions: [ext] } : null);
+        const filters = primaryFilter
+          ? [primaryFilter, { name: 'All Files', extensions: ['*'] }]
+          : [{ name: 'All Files', extensions: ['*'] }];
 
-      const dialogOptions = {
-        title: currentLanguage === 'bn' ? 'লোকাল স্টোরেজে সেভ করুন' : 'Save to Local Storage',
-        defaultPath: path.join(defaultDir, safeName),
-        filters,
-      };
+        const dialogOptions = {
+          title: currentLanguage === 'bn' ? 'লোকাল স্টোরেজে সেভ করুন' : 'Save to Local Storage',
+          defaultPath: path.join(defaultDir, safeName),
+          filters,
+        };
 
-      const res = targetWindow
-        ? await dialog.showSaveDialog(targetWindow, dialogOptions)
-        : await dialog.showSaveDialog(dialogOptions);
+        const res = targetWindow
+          ? await dialog.showSaveDialog(targetWindow, dialogOptions)
+          : await dialog.showSaveDialog(dialogOptions);
 
-      if (res.canceled || !res.filePath) {
-        return { canceled: true, saved: false };
+        if (res.canceled || !res.filePath) {
+          return { canceled: true, saved: false };
+        }
+
+        saveDesktopPrefs({ lastSaveDir: path.dirname(res.filePath) });
+
+        const nodeBuffer = Buffer.isBuffer(rawBytes)
+          ? rawBytes
+          : ArrayBuffer.isView(rawBytes)
+          ? Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength)
+          : rawBytes instanceof ArrayBuffer
+          ? Buffer.from(rawBytes)
+          : Buffer.from(rawBytes || []);
+
+        await fs.promises.writeFile(res.filePath, nodeBuffer);
+        return { canceled: false, saved: true, filePath: res.filePath };
+      } catch (err) {
+        return {
+          canceled: false,
+          saved: false,
+          error: err && err.message ? String(err.message) : 'Failed to save file to disk.',
+        };
       }
+    });
 
-      saveDesktopPrefs({ lastSaveDir: path.dirname(res.filePath) });
+    ipcMain.handle('pm:print-html-to-pdf', async (_event, htmlContent, options = {}) => {
+      if (typeof htmlContent !== 'string' || !htmlContent.trim()) {
+        return { ok: false, error: 'Empty HTML content' };
+      }
+      const tempName = `pdf-master-print-${Date.now()}-${crypto.randomUUID()}.html`;
+      const tempPath = path.join(app.getPath('temp'), tempName);
+      let printWindow = null;
+      try {
+        await fs.promises.writeFile(tempPath, htmlContent, 'utf8');
+        printWindow = new BrowserWindow({
+          show: false,
+          width: 960,
+          height: 1280,
+          webPreferences: {
+            sandbox: true,
+            contextIsolation: true,
+            nodeIntegration: false,
+            webSecurity: true,
+          },
+        });
+        await printWindow.loadFile(tempPath);
+        await printWindow.webContents.executeJavaScript(`
+          Promise.all([
+            document.fonts ? document.fonts.ready : Promise.resolve(),
+            Promise.all(Array.from(document.images || []).map((img) => {
+              if (img.complete) return Promise.resolve();
+              return new Promise((resolve) => {
+                const timer = setTimeout(resolve, 3000);
+                img.addEventListener('load', () => { clearTimeout(timer); resolve(); }, { once: true });
+                img.addEventListener('error', () => { clearTimeout(timer); resolve(); }, { once: true });
+              });
+            }))
+          ]).then(() => new Promise((r) => setTimeout(r, 80)));
+        `);
 
-      const nodeBuffer = Buffer.isBuffer(rawBytes)
-        ? rawBytes
-        : ArrayBuffer.isView(rawBytes)
-        ? Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength)
-        : rawBytes instanceof ArrayBuffer
-        ? Buffer.from(rawBytes)
-        : Buffer.from(rawBytes || []);
+        const pageSize = options && options.pageSize === 'Letter' ? 'Letter' : 'A4';
+        const marginInches =
+          options && typeof options.marginInches === 'number'
+            ? Math.max(0, Math.min(2, options.marginInches))
+            : 0.55;
+        const pdfBuffer = await printWindow.webContents.printToPDF({
+          printBackground: true,
+          preferCSSPageSize: options && options.preferCSSPageSize !== false,
+          pageSize,
+          landscape: Boolean(options && options.landscape),
+          margins: {
+            top: marginInches,
+            bottom: marginInches,
+            left: marginInches,
+            right: marginInches,
+          },
+        });
 
-      await fs.promises.writeFile(res.filePath, nodeBuffer);
-      return { canceled: false, saved: true, filePath: res.filePath };
+        return { ok: true, bytes: new Uint8Array(pdfBuffer) };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err && err.message ? String(err.message) : 'Print to PDF failed',
+        };
+      } finally {
+        if (printWindow && !printWindow.isDestroyed()) {
+          try {
+            printWindow.destroy();
+          } catch {
+            // Ignore cleanup failure
+          }
+        }
+        try {
+          if (fs.existsSync(tempPath)) {
+            await fs.promises.unlink(tempPath);
+          }
+        } catch {
+          // Ignore temp file cleanup failure
+        }
+      }
     });
 
     await createMainWindow();

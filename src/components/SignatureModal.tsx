@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Eraser, ImagePlus, PenTool, ShieldCheck, Trash2, Undo2, X } from 'lucide-react';
 import type { AppLanguage, SavedSignature } from '../types';
 import { deleteSignature, getAllSignatures, saveSignature } from '../services/storageService';
+import { emitAppToast } from '../services/deviceFileActions';
 
 interface SignatureModalProps {
   open: boolean;
@@ -162,69 +163,105 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({
   const handleConfirmDrawn = async () => {
     const canvas = canvasRef.current;
     if (!canvas || strokes.length === 0) return;
-    const dataUrl = canvas.toDataURL('image/png');
-    if (saveForReuse) {
-      const sig: SavedSignature = {
-        id: `sig_${Date.now()}`,
-        label: signerName.trim() || `${bn ? 'স্বাক্ষর' : 'Signature'} ${savedSigs.length + 1}`,
+    try {
+      const dataUrl = canvas.toDataURL('image/png');
+      if (saveForReuse) {
+        const sig: SavedSignature = {
+          id: `sig_${Date.now()}`,
+          label: signerName.trim() || `${bn ? 'স্বাক্ষর' : 'Signature'} ${savedSigs.length + 1}`,
+          dataUrl,
+          type: 'drawn',
+          createdAt: Date.now(),
+        };
+        await saveSignature(sig);
+      }
+      onSelectSignature({
         dataUrl,
-        type: 'drawn',
-        createdAt: Date.now(),
-      };
-      await saveSignature(sig);
+        signerName: signerName.trim(),
+        dateStr: includeDate ? new Date().toLocaleDateString() : '',
+        attachIntegritySeal: attachSeal,
+      });
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to save signature.',
+        variant: 'error',
+      });
     }
-    onSelectSignature({
-      dataUrl,
-      signerName: signerName.trim(),
-      dateStr: includeDate ? new Date().toLocaleDateString() : '',
-      attachIntegritySeal: attachSeal,
-    });
   };
 
   const handleUploadImage = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     const reader = new FileReader();
+    reader.onerror = () => {
+      emitAppToast({
+        message: bn ? 'স্বাক্ষরের ছবিটি পড়া যায়নি।' : 'Unable to read signature image file.',
+        variant: 'error',
+      });
+    };
     reader.onload = () => {
       const rawUrl = reader.result as string;
       const img = new Image();
+      img.onerror = () => {
+        emitAppToast({
+          message: bn ? 'ছবিটি লোড করা যায়নি।' : 'Selected signature image is invalid or corrupted.',
+          variant: 'error',
+        });
+      };
       img.onload = async () => {
         const c = document.createElement('canvas');
         c.width = Math.max(1, Math.min(600, img.naturalWidth || 400));
         c.height = Math.max(1, Math.round((c.width / (img.naturalWidth || 400)) * (img.naturalHeight || 200)));
-        const ctx = c.getContext('2d')!;
-        ctx.drawImage(img, 0, 0, c.width, c.height);
-        if (removeWhiteBg) {
-          const imData = ctx.getImageData(0, 0, c.width, c.height);
-          const d = imData.data;
-          for (let i = 0; i < d.length; i += 4) {
-            if (d[i] > 225 && d[i + 1] > 225 && d[i + 2] > 225) {
-              d[i + 3] = 0;
-            }
+        try {
+          const ctx = c.getContext('2d');
+          if (!ctx) {
+            emitAppToast({
+              message: bn ? 'ক্যানভাস প্রস্তুত করা যায়নি।' : 'Canvas rendering is unavailable.',
+              variant: 'error',
+            });
+            return;
           }
-          ctx.putImageData(imData, 0, 0);
+          ctx.drawImage(img, 0, 0, c.width, c.height);
+          if (removeWhiteBg) {
+            const imData = ctx.getImageData(0, 0, c.width, c.height);
+            const d = imData.data;
+            for (let i = 0; i < d.length; i += 4) {
+              if (d[i] > 225 && d[i + 1] > 225 && d[i + 2] > 225) {
+                d[i + 3] = 0;
+              }
+            }
+            ctx.putImageData(imData, 0, 0);
+          }
+          const cleanUrl = c.toDataURL('image/png');
+          const sig: SavedSignature = {
+            id: `sig_${Date.now()}`,
+            label: signerName.trim() || file.name.replace(/\.[^.]+$/, ''),
+            dataUrl: cleanUrl,
+            type: 'image',
+            createdAt: Date.now(),
+          };
+          await saveSignature(sig);
+          setSavedSigs((prev) => [sig, ...prev]);
+          onSelectSignature({
+            dataUrl: cleanUrl,
+            signerName: signerName.trim(),
+            dateStr: includeDate ? new Date().toLocaleDateString() : '',
+            attachIntegritySeal: attachSeal,
+          });
+        } catch (err) {
+          emitAppToast({
+            message: err instanceof Error ? err.message : 'Failed to save signature image.',
+            variant: 'error',
+          });
+        } finally {
+          c.width = 0;
+          c.height = 0;
         }
-        const cleanUrl = c.toDataURL('image/png');
-        const sig: SavedSignature = {
-          id: `sig_${Date.now()}`,
-          label: signerName.trim() || file.name.replace(/\.[^.]+$/, ''),
-          dataUrl: cleanUrl,
-          type: 'image',
-          createdAt: Date.now(),
-        };
-        await saveSignature(sig);
-        setSavedSigs((prev) => [sig, ...prev]);
-        onSelectSignature({
-          dataUrl: cleanUrl,
-          signerName: signerName.trim(),
-          dateStr: includeDate ? new Date().toLocaleDateString() : '',
-          attachIntegritySeal: attachSeal,
-        });
       };
       img.src = rawUrl;
     };
     reader.readAsDataURL(file);
-    e.target.value = '';
   };
 
   return (
@@ -442,8 +479,15 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({
                     </button>
                     <button
                       onClick={async () => {
-                        await deleteSignature(sig.id);
-                        setSavedSigs((prev) => prev.filter((s) => s.id !== sig.id));
+                        try {
+                          await deleteSignature(sig.id);
+                          setSavedSigs((prev) => prev.filter((s) => s.id !== sig.id));
+                        } catch (err) {
+                          emitAppToast({
+                            message: err instanceof Error ? err.message : 'Failed to delete signature.',
+                            variant: 'error',
+                          });
+                        }
                       }}
                       aria-label="Delete saved signature"
                       className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40"

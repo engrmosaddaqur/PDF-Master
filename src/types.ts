@@ -264,7 +264,8 @@ export interface AnnotationOverlay {
     | 'redact'
     | 'sticky'
     | 'signature'
-    | 'stamp';
+    | 'stamp'
+    | 'formField';
   x: number;
   y: number;
   width: number;
@@ -295,6 +296,10 @@ export interface AnnotationOverlay {
   dateStr?: string;
   signatureDataUrl?: string;
   signerName?: string;
+  fieldType?: 'text' | 'checkbox' | 'dropdown';
+  fieldName?: string;
+  fieldOptions?: string[];
+  fieldDefault?: string;
   zIndex?: number;
   layerPlacement?: 'front' | 'behind';
   visible?: boolean;

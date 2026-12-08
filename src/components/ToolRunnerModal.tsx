@@ -68,6 +68,8 @@ import {
 } from '../services/conversionService';
 import { formatBytes, formatRelativeTime } from '../services/storageService';
 import { saveBufferToDeviceStorage, shareBufferNativeOrWeb } from '../services/deviceFileActions';
+import type { PdfEncryptionCipher, PdfPermissionsOptions } from '../services/pdfSecurity';
+import type { OcrLanguage } from '../services/ocrService';
 import { PdfSourcePicker } from './PdfSourcePicker';
 
 interface ToolRunnerModalProps {
@@ -240,10 +242,33 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
   const [splitRange, setSplitRange] = useState('1');
   const [splitMode, setSplitMode] = useState<'custom' | 'odd' | 'even' | 'each-zip'>('custom');
   const [compressMode, setCompressMode] = useState<'smart-images' | 'object-streams' | 'raster-medium' | 'raster-compact' | 'target-size'>('smart-images');
+  const [compressReport, setCompressReport] = useState<{
+    origBytes: number;
+    outBytes: number;
+    vectorPreserved: boolean;
+    imagesOptimized: number;
+    achievedTarget: boolean;
+  } | null>(null);
   const [protectMode, setProtectMode] = useState<'pdf-standard' | 'vault-aes'>('pdf-standard');
+  const [protectCipher, setProtectCipher] = useState<PdfEncryptionCipher>('aes-256');
+  const [ownerPasswordInput, setOwnerPasswordInput] = useState('');
+  const [showOwnerPassword, setShowOwnerPassword] = useState(false);
+  const [protectPermissions, setProtectPermissions] = useState<Required<PdfPermissionsOptions>>({
+    allowPrint: true,
+    allowCopy: true,
+    allowModify: true,
+    allowAnnotate: true,
+  });
   const [targetKb, setTargetKb] = useState(500);
-  const [exportImgFormat, setExportImgFormat] = useState<'image/png' | 'image/jpeg'>('image/png');
-  const [exportDpi, setExportDpi] = useState<150 | 300>(150);
+  const [exportImgFormat, setExportImgFormat] = useState<'image/png' | 'image/jpeg' | 'image/webp'>('image/png');
+  const [exportDpi, setExportDpi] = useState<72 | 150 | 300 | 600>(150);
+  const [exportImgQuality, setExportImgQuality] = useState(0.92);
+  const [exportPageRangeInput, setExportPageRangeInput] = useState('');
+  const [resultSingleImage, setResultSingleImage] = useState<{
+    bytes: ArrayBuffer;
+    name: string;
+    mime: string;
+  } | null>(null);
   const [rotateAngle, setRotateAngle] = useState(90);
   const [rotateScope, setRotateScope] = useState<'all' | 'specific'>('all');
   const [rotatePagesInput, setRotatePagesInput] = useState('1');
@@ -283,11 +308,16 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
   const [headerFooterFontSize, setHeaderFooterFontSize] = useState(9.5);
   const [headerFooterColor, setHeaderFooterColor] = useState('#475569');
   const [imageFitMode, setImageFitMode] = useState<ImageToPdfFitMode>('a4-fit');
+  const [imageMarginPt, setImageMarginPt] = useState<0 | 16 | 24>(24);
   const [docxUseOcr, setDocxUseOcr] = useState(false);
+  const [docxOcrLang, setDocxOcrLang] = useState<OcrLanguage>('eng+ben');
+  const [docxLayoutMode, setDocxLayoutMode] = useState<'flowing' | 'exact'>('flowing');
   const [docxIncludeVisual, setDocxIncludeVisual] = useState(true);
   const [docxPageBreaks, setDocxPageBreaks] = useState(true);
   const [xlsxMergeSheets, setXlsxMergeSheets] = useState(false);
+  const [xlsxTablesOnly, setXlsxTablesOnly] = useState(false);
   const [xlsxUseOcr, setXlsxUseOcr] = useState(false);
+  const [xlsxOcrLang, setXlsxOcrLang] = useState<OcrLanguage>('eng+ben');
   const [pptxMode, setPptxMode] = useState<'editable' | 'visual'>('editable');
   const [pptxUseOcr, setPptxUseOcr] = useState(false);
   const [passwordInput, setPasswordInput] = useState('');
@@ -310,6 +340,8 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
     setResultDoc(null);
     setResultZip(null);
     setResultOfficeFile(null);
+    setResultSingleImage(null);
+    setCompressReport(null);
     setPreviewUrls([]);
     setCropPreviewPage(1);
     setBatchMode(false);
@@ -370,8 +402,22 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
   const [recentExternalDocId, setRecentExternalDocId] = useState<string>('');
   const [uploadedImageUrls, setUploadedImageUrls] = useState<string[]>([]);
 
+  const parsedExportImagePages =
+    toolId === 'extractImages' && primaryDoc && exportPageRangeInput.trim()
+      ? parsePageRanges(exportPageRangeInput, primaryDoc.pageCount)
+      : undefined;
+  const isSingleImageExport = Boolean(
+    toolId === 'extractImages' &&
+      primaryDoc &&
+      ((parsedExportImagePages && parsedExportImagePages.length === 1) ||
+        (!exportPageRangeInput.trim() && primaryDoc.pageCount === 1))
+  );
+  const singleImgExt =
+    exportImgFormat === 'image/jpeg' ? '.jpg' : exportImgFormat === 'image/webp' ? '.webp' : '.png';
+
   const expectedExt = (() => {
-    if ((toolId === 'split' && splitMode === 'each-zip') || toolId === 'extractImages') return '.zip';
+    if (toolId === 'extractImages') return isSingleImageExport ? singleImgExt : '.zip';
+    if (toolId === 'split' && splitMode === 'each-zip') return '.zip';
     if (toolId === 'extractText') return '.txt';
     if (toolId === 'pdfToDocx') return '.docx';
     if (toolId === 'pdfToXlsx') return '.xlsx';
@@ -400,7 +446,13 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
       const src = uploadedFiles[0]?.name || baseDocName;
       return src.replace(/\.pdf$/i, '_unlocked.pdf');
     }
-    if (toolId === 'extractImages') return baseDocName.replace(/\.pdf$/i, '_pages.zip');
+    if (toolId === 'extractImages') {
+      if (isSingleImageExport) {
+        const pNum = parsedExportImagePages?.[0] ?? 1;
+        return baseDocName.replace(/\.pdf$/i, `_page_${pNum}${singleImgExt}`);
+      }
+      return baseDocName.replace(/\.pdf$/i, '_pages.zip');
+    }
     if (toolId === 'extractText') return baseDocName.replace(/\.pdf$/i, '.txt');
     if (toolId === 'repairPdf') return baseDocName.replace(/\.pdf$/i, '_repaired.pdf');
     if (toolId === 'imagesToPdf') {
@@ -564,6 +616,8 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
     setResultDoc(null);
     setResultZip(null);
     setResultOfficeFile(null);
+    setResultSingleImage(null);
+    setCompressReport(null);
     setPreviewUrls([]);
 
     try {
@@ -592,6 +646,9 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         const usedZipNames = new Set<string>();
         let totalOrigBytes = 0;
         let totalOutBytes = 0;
+        let batchImagesOptimized = 0;
+        let batchVectorPreserved = true;
+        let batchAchievedTarget = true;
         let lastCreatedDoc: DocumentRecord | null = null;
 
         for (const docItem of batchDocs) {
@@ -608,6 +665,9 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
               compressMode === 'target-size' ? safeTargetKb * 1024 : undefined
             );
             outBytes = res.bytes;
+            batchImagesOptimized += res.imagesOptimized;
+            if (!res.vectorPreserved) batchVectorPreserved = false;
+            if (!res.achievedTarget) batchAchievedTarget = false;
             outName = docItem.name.replace(/\.pdf$/i, '_compressed.pdf');
             note = compressMode === 'target-size' ? `Target <= ${safeTargetKb} KB` : `Compressed (${compressMode})`;
           } else if (toolId === 'rotate') {
@@ -635,9 +695,17 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             outName = docItem.name.replace(/\.pdf$/i, '_watermarked.pdf');
             note = 'Added watermark';
           } else {
-            outBytes = await encryptPdfWithPassword(docItem.pdfBytes, passwordInput);
+            outBytes = await encryptPdfWithPassword(
+              docItem.pdfBytes,
+              passwordInput,
+              ownerPasswordInput.trim() || undefined,
+              {
+                cipher: protectCipher,
+                permissions: protectPermissions,
+              }
+            );
             outName = docItem.name.replace(/\.pdf$/i, '_protected.pdf');
-            note = 'Password-protected PDF (RC4-128)';
+            note = `Password-protected PDF (${protectCipher.toUpperCase()})`;
           }
 
           totalOutBytes += outBytes.byteLength;
@@ -659,7 +727,10 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           batchZip.file(zipEntryName, cloneBuffer(outBytes));
         }
 
-        if (toolId === 'protectVault') setPasswordInput('');
+        if (toolId === 'protectVault') {
+          setPasswordInput('');
+          setOwnerPasswordInput('');
+        }
         if (batchDocs.length === 1 && lastCreatedDoc) {
           setResultDoc(lastCreatedDoc);
         } else {
@@ -671,6 +742,13 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         await saveBufferToDeviceStorage(zipBuf, zipName, 'application/zip');
 
         if (toolId === 'compress') {
+          setCompressReport({
+            origBytes: totalOrigBytes,
+            outBytes: totalOutBytes,
+            vectorPreserved: batchVectorPreserved,
+            imagesOptimized: batchImagesOptimized,
+            achievedTarget: batchAchievedTarget,
+          });
           const pct = Math.max(
             0,
             Math.round(((totalOrigBytes - totalOutBytes) / Math.max(1, totalOrigBytes)) * 100)
@@ -761,11 +839,23 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           throw new Error(language === 'bn' ? 'কমপ্রেস করতে একটি পিডিএফ বাছুন।' : 'Select a PDF to compress.');
         }
         const safeTargetKb = Math.max(40, Math.min(25000, Number(targetKb) || 500));
-        const { bytes: compressed, achievedTarget } = await compressPdfWithReport(
+        const {
+          bytes: compressed,
+          achievedTarget,
+          vectorPreserved,
+          imagesOptimized,
+        } = await compressPdfWithReport(
           primaryDoc.pdfBytes,
           compressMode,
           compressMode === 'target-size' ? safeTargetKb * 1024 : undefined
         );
+        setCompressReport({
+          origBytes: primaryDoc.sizeBytes,
+          outBytes: compressed.byteLength,
+          vectorPreserved,
+          imagesOptimized,
+          achievedTarget,
+        });
         await saveNewPdf(
           compressed,
           resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_compressed.pdf'), '.pdf'),
@@ -969,20 +1059,30 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           );
         }
         if (protectMode === 'pdf-standard') {
-          const protectedBytes = await encryptPdfWithPassword(primaryDoc.pdfBytes, passwordInput);
+          const protectedBytes = await encryptPdfWithPassword(
+            primaryDoc.pdfBytes,
+            passwordInput,
+            ownerPasswordInput.trim() || undefined,
+            {
+              cipher: protectCipher,
+              permissions: protectPermissions,
+            }
+          );
           const outName = resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_protected.pdf'), '.pdf');
+          const cipherLabel = protectCipher.toUpperCase();
           await saveNewPdf(
             protectedBytes,
             outName,
             'edited',
-            'Password-protected PDF (RC4-128)',
+            `Password-protected PDF (${cipherLabel})`,
             primaryDoc.pageCount
           );
           setPasswordInput('');
+          setOwnerPasswordInput('');
           setResultMsg(
             language === 'bn'
-              ? `স্ট্যান্ডার্ড পাসওয়ার্ডসহ সুরক্ষিত পিডিএফ (${outName}) তৈরি হয়েছে — Chrome, Adobe, Android ও Windows-এ পাসওয়ার্ড চাইবে।`
-              : `Created standard password-protected PDF (${outName}) — works in Chrome, Adobe, Android & Windows.`
+              ? `${cipherLabel} স্ট্যান্ডার্ড পাসওয়ার্ডসহ সুরক্ষিত পিডিএফ (${outName}) তৈরি হয়েছে — Chrome, Adobe, Android ও Windows-এ পাসওয়ার্ড চাইবে।`
+              : `Created ${cipherLabel} password-protected PDF (${outName}) — works in Chrome, Adobe, Android & Windows.`
           );
         } else {
           const { encrypted, saltB64, ivB64 } = await encryptVaultBytes(
@@ -1000,6 +1100,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             updatedAt: Date.now(),
           });
           setPasswordInput('');
+          setOwnerPasswordInput('');
           const nextUnlocked = available.find((d) => d.id !== primaryDoc.id);
           setSelectedIds(nextUnlocked ? [nextUnlocked.id] : []);
           setResultMsg(
@@ -1036,26 +1137,66 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         if (!primaryDoc) {
           throw new Error(language === 'bn' ? 'একটি পিডিএফ নির্বাচন করুন।' : 'Select a PDF.');
         }
-        const renderScale = exportDpi === 300 ? 3.2 : 2;
-        const { zipBuffer, previewImages } = await pdfToImagesZip(
+        const requestedPages = exportPageRangeInput.trim()
+          ? parsePageRanges(exportPageRangeInput, primaryDoc.pageCount)
+          : undefined;
+        if (exportPageRangeInput.trim() && (!requestedPages || requestedPages.length === 0)) {
+          throw new Error(
+            language === 'bn'
+              ? `1 থেকে ${primaryDoc.pageCount} এর মধ্যে সঠিক পৃষ্ঠা নম্বর লিখুন।`
+              : `Enter valid page numbers between 1 and ${primaryDoc.pageCount}.`
+          );
+        }
+        const renderScale =
+          exportDpi === 600 ? 4.5 : exportDpi === 300 ? 3.2 : exportDpi === 150 ? 2 : 1;
+        const { zipBuffer, previewImages, renderedPages } = await pdfToImagesZip(
           primaryDoc.pdfBytes,
           exportImgFormat,
-          renderScale
+          renderScale,
+          {
+            quality: exportImgQuality,
+            pageNumbers: requestedPages,
+          }
         );
-        const zipName = resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_pages.zip'), '.zip');
         setPreviewUrls(previewImages);
-        setResultZip({ bytes: zipBuffer, name: zipName });
-        await saveBufferToDeviceStorage(
-          zipBuffer,
-          zipName,
-          'application/zip'
-        );
-        const fmtLabel = exportImgFormat === 'image/jpeg' ? 'JPG' : 'PNG';
-        setResultMsg(
-          language === 'bn'
-            ? `${previewImages.length}টি ${fmtLabel} ছবি (${exportDpi} DPI) ZIP হিসেবে এক্সপোর্ট হয়েছে।`
-            : `Exported ${previewImages.length} ${fmtLabel} page image(s) at ${exportDpi} DPI as ZIP.`
-        );
+        const fmtLabel =
+          exportImgFormat === 'image/jpeg'
+            ? 'JPG'
+            : exportImgFormat === 'image/webp'
+            ? 'WebP'
+            : 'PNG';
+        if (previewImages.length === 1) {
+          const singleBytes = dataUrlToArrayBuffer(previewImages[0]);
+          const pNum = renderedPages[0] ?? 1;
+          const singleName = resolveOutputFilename(
+            primaryDoc.name.replace(/\.pdf$/i, `_page_${pNum}${singleImgExt}`),
+            singleImgExt
+          );
+          setResultSingleImage({
+            bytes: singleBytes,
+            name: singleName,
+            mime: exportImgFormat,
+          });
+          await saveBufferToDeviceStorage(singleBytes, singleName, exportImgFormat);
+          setResultMsg(
+            language === 'bn'
+              ? `পৃষ্ঠা ${pNum} সরাসরি ${fmtLabel} ছবি (${exportDpi} DPI) হিসেবে সেভ হয়েছে।`
+              : `Exported Page ${pNum} directly as ${fmtLabel} image (${exportDpi} DPI).`
+          );
+        } else {
+          const zipName = resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_pages.zip'), '.zip');
+          setResultZip({ bytes: zipBuffer, name: zipName });
+          await saveBufferToDeviceStorage(
+            zipBuffer,
+            zipName,
+            'application/zip'
+          );
+          setResultMsg(
+            language === 'bn'
+              ? `${previewImages.length}টি ${fmtLabel} ছবি (${exportDpi} DPI) ZIP হিসেবে এক্সপোর্ট হয়েছে।`
+              : `Exported ${previewImages.length} ${fmtLabel} page image(s) at ${exportDpi} DPI as ZIP.`
+          );
+        }
       } else if (toolId === 'extractText') {
         if (!primaryDoc) {
           throw new Error(language === 'bn' ? 'একটি পিডিএফ নির্বাচন করুন।' : 'Select a PDF.');
@@ -1119,7 +1260,11 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         );
       } else if (toolId === 'imagesToPdf') {
         if (uploadedFiles.length > 0) {
-          const pdfBytes = await imagesToPdf(uploadedFiles, { fitMode: imageFitMode });
+          const pdfBytes = await imagesToPdf(uploadedFiles, {
+            fitMode: imageFitMode,
+            marginPt: imageMarginPt,
+            preserveOriginalEncoding: true,
+          });
           await saveNewPdf(
             pdfBytes,
             resolveOutputFilename(`Images_${Date.now().toString().slice(-4)}.pdf`, '.pdf'),
@@ -1147,7 +1292,11 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             const blob = await fetch(url).then((r) => r.blob());
             imgFiles.push(new File([blob], `page_${p}.jpg`, { type: 'image/jpeg' }));
           }
-          const pdfBytes = await imagesToPdf(imgFiles, { fitMode: imageFitMode });
+          const pdfBytes = await imagesToPdf(imgFiles, {
+            fitMode: imageFitMode,
+            marginPt: imageMarginPt,
+            preserveOriginalEncoding: true,
+          });
           await saveNewPdf(
             pdfBytes,
             resolveOutputFilename(rDoc.name.replace(/\.pdf$/i, '_images.pdf'), '.pdf'),
@@ -1174,6 +1323,8 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           {
             includeVisualOnScanned: docxIncludeVisual,
             useOcr: docxUseOcr,
+            ocrLang: docxOcrLang,
+            layoutMode: docxLayoutMode,
             preservePageBreaks: docxPageBreaks,
           }
         );
@@ -1198,7 +1349,9 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         if (!primaryDoc) throw new Error(language === 'bn' ? 'একটি পিডিএফ বাছুন।' : 'Select a PDF.');
         const { buffer: xlsxBuf, extractedChars, ocrUsed } = await pdfToXlsxBytes(primaryDoc.pdfBytes, {
           mergeSheets: xlsxMergeSheets,
+          tablesOnly: xlsxTablesOnly,
           useOcr: xlsxUseOcr,
+          ocrLang: xlsxOcrLang,
         });
         const outName = resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '.xlsx'), '.xlsx');
         const mime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
@@ -1551,32 +1704,58 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
               )}
 
               {toolId === 'imagesToPdf' && (
-                <div className="space-y-1.5 pt-1">
-                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300">
-                    {language === 'bn' ? 'পেজ ফিট ও লেআউট' : 'Page Fit & Layout'}
-                  </label>
-                  <div className="grid grid-cols-3 gap-1.5 text-xs">
-                    {(
-                      [
-                        { id: 'a4-fit', label: language === 'bn' ? 'A4 মার্জিনসহ' : 'A4 Fit (Margin)' },
-                        { id: 'a4-fill', label: language === 'bn' ? 'A4 ফুল পেজ' : 'A4 Fill Page' },
-                        { id: 'auto', label: language === 'bn' ? 'ছবির মাপ' : 'Match Image' },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setImageFitMode(opt.id)}
-                        className={`min-h-[38px] px-2 rounded-xl font-semibold border ${
-                          imageFitMode === opt.id
-                            ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                            : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
+                <div className="space-y-2.5 pt-1">
+                  <div className="space-y-1.5">
+                    <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                      {language === 'bn' ? 'পেজ ফিট ও লেআউট' : 'Page Fit & Layout'}
+                    </label>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-xs">
+                      {(
+                        [
+                          { id: 'a4-fit', label: language === 'bn' ? 'A4 মার্জিন' : 'A4 Fit' },
+                          { id: 'a4-fill', label: language === 'bn' ? 'A4 ফুল পেজ' : 'A4 Fill' },
+                          { id: 'letter-fit', label: language === 'bn' ? 'US Letter' : 'Letter Fit' },
+                          { id: 'auto', label: language === 'bn' ? 'ছবির মাপ' : 'Match Image' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setImageFitMode(opt.id)}
+                          className={`min-h-[38px] px-2 rounded-xl font-semibold border ${
+                            imageFitMode === opt.id
+                              ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                              : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
+                  {imageFitMode !== 'auto' && (
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                        {language === 'bn' ? 'পেজ মার্জিন' : 'Page Margin'}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        {([0, 16, 24] as const).map((pt) => (
+                          <button
+                            key={pt}
+                            type="button"
+                            onClick={() => setImageMarginPt(pt)}
+                            className={`min-h-[32px] px-2.5 rounded-lg font-mono-nums font-semibold border ${
+                              imageMarginPt === pt
+                                ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                                : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {pt === 0 ? (language === 'bn' ? '০ (ফাঁকা নেই)' : '0 pt') : `${pt} pt`}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2309,53 +2488,98 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           )}
 
           {toolId === 'extractImages' && (
-            <div className="grid grid-cols-2 gap-2.5 text-xs">
-              <div>
-                <label className="block font-semibold text-slate-500 mb-1">
-                  {language === 'bn' ? 'ছবির ফরম্যাট' : 'Image Format'}
-                </label>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {(
-                    [
-                      { id: 'image/png', label: 'PNG' },
-                      { id: 'image/jpeg', label: 'JPG' },
-                    ] as const
-                  ).map((f) => (
-                    <button
-                      key={f.id}
-                      type="button"
-                      onClick={() => setExportImgFormat(f.id)}
-                      className={`min-h-[40px] rounded-xl font-bold border ${
-                        exportImgFormat === f.id
-                          ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                          : 'border-slate-200 dark:border-slate-700'
-                      }`}
-                    >
-                      {f.label}
-                    </button>
-                  ))}
+            <div className="space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block font-semibold text-slate-500 mb-1">
+                    {language === 'bn' ? 'ছবির ফরম্যাট' : 'Image Format'}
+                  </label>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        { id: 'image/png', label: 'PNG' },
+                        { id: 'image/jpeg', label: 'JPG' },
+                        { id: 'image/webp', label: 'WebP' },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setExportImgFormat(f.id)}
+                        className={`min-h-[38px] rounded-xl font-bold border ${
+                          exportImgFormat === f.id
+                            ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                            : 'border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-500 mb-1">
+                    {language === 'bn' ? 'রেজোলিউশন (DPI)' : 'Resolution (DPI)'}
+                  </label>
+                  <div className="grid grid-cols-4 gap-1">
+                    {([72, 150, 300, 600] as const).map((dpi) => (
+                      <button
+                        key={dpi}
+                        type="button"
+                        onClick={() => setExportDpi(dpi)}
+                        className={`min-h-[38px] rounded-xl font-mono-nums font-bold border ${
+                          exportDpi === dpi
+                            ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                            : 'border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        {dpi}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
-              <div>
-                <label className="block font-semibold text-slate-500 mb-1">
-                  {language === 'bn' ? 'রেজোলিউশন (DPI)' : 'Resolution (DPI)'}
+
+              {exportImgFormat !== 'image/png' && (
+                <label className="block">
+                  <div className="flex items-center justify-between font-semibold text-slate-500 mb-1">
+                    <span>{language === 'bn' ? 'ছবির মান (Quality)' : 'Image Quality'}</span>
+                    <span className="font-mono-nums text-[#2563EB]">
+                      {Math.round(exportImgQuality * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={1}
+                    step={0.02}
+                    value={exportImgQuality}
+                    onChange={(e) => setExportImgQuality(Number(e.target.value))}
+                    className="w-full accent-[#2563EB]"
+                  />
                 </label>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {([150, 300] as const).map((dpi) => (
-                    <button
-                      key={dpi}
-                      type="button"
-                      onClick={() => setExportDpi(dpi)}
-                      className={`min-h-[40px] rounded-xl font-mono-nums font-bold border ${
-                        exportDpi === dpi
-                          ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                          : 'border-slate-200 dark:border-slate-700'
-                      }`}
-                    >
-                      {dpi} DPI
-                    </button>
-                  ))}
+              )}
+
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="font-semibold text-slate-500">
+                    {language === 'bn' ? 'পৃষ্ঠা নির্বাচন (খালি রাখলে সব)' : 'Page Range (leave blank for all)'}
+                  </label>
+                  {primaryDoc && (
+                    <span className="text-[10.5px] font-mono-nums text-slate-400">
+                      1-{primaryDoc.pageCount}
+                    </span>
+                  )}
                 </div>
+                <input
+                  type="text"
+                  value={exportPageRangeInput}
+                  onChange={(e) => setExportPageRangeInput(e.target.value)}
+                  placeholder={
+                    primaryDoc ? `e.g. 1, 3-${primaryDoc.pageCount}` : 'e.g. 1, 3-5'
+                  }
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-mono-nums"
+                />
               </div>
             </div>
           )}
@@ -2986,6 +3210,30 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
               <p className="font-bold text-[#142B4A] dark:text-slate-200">
                 {language === 'bn' ? 'ওয়ার্ড কনভার্সন অপশন' : 'Word Conversion Options'}
               </p>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setDocxLayoutMode('flowing')}
+                  className={`min-h-[38px] px-2 rounded-xl font-semibold border ${
+                    docxLayoutMode === 'flowing'
+                      ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  {language === 'bn' ? 'ফ্লোয়িং এডিটেবল' : 'Flowing Editable'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDocxLayoutMode('exact')}
+                  className={`min-h-[38px] px-2 rounded-xl font-semibold border ${
+                    docxLayoutMode === 'exact'
+                      ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  {language === 'bn' ? 'হুবহু লেআউট (Exact)' : 'Exact Layout'}
+                </button>
+              </div>
               <label className="flex items-center gap-2 cursor-pointer select-none">
                 <input
                   type="checkbox"
@@ -3021,10 +3269,39 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                 />
                 <span className="font-medium">
                   {language === 'bn'
-                    ? 'স্ক্যান করা পেজে OCR (ইংরেজি + বাংলা) চালিয়ে এডিটেবল টেক্সট নিন'
-                    : 'Run OCR on scanned pages to extract editable text (EN + বাংলা)'}
+                    ? 'স্ক্যান করা পেজে OCR চালিয়ে এডিটেবল টেক্সট নিন'
+                    : 'Run OCR on scanned pages to extract editable text'}
                 </span>
               </label>
+              {docxUseOcr && (
+                <div className="flex items-center justify-between gap-2 pt-1 pl-6">
+                  <span className="text-[11px] font-semibold text-slate-500">
+                    {language === 'bn' ? 'OCR ভাষা:' : 'OCR Language:'}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {(
+                      [
+                        { id: 'eng+ben', label: 'EN + বাংলা' },
+                        { id: 'eng', label: 'English' },
+                        { id: 'ben', label: 'বাংলা' },
+                      ] as const
+                    ).map((l) => (
+                      <button
+                        key={l.id}
+                        type="button"
+                        onClick={() => setDocxOcrLang(l.id)}
+                        className={`px-2 py-1 rounded-lg text-[11px] font-semibold border ${
+                          docxOcrLang === l.id
+                            ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        {l.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -3060,6 +3337,19 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
               <label className="flex items-center gap-2 cursor-pointer select-none">
                 <input
                   type="checkbox"
+                  checked={xlsxTablesOnly}
+                  onChange={(e) => setXlsxTablesOnly(e.target.checked)}
+                  className="w-4 h-4 accent-[#2563EB] rounded"
+                />
+                <span className="font-medium">
+                  {language === 'bn'
+                    ? 'শুধুমাত্র শনাক্তকৃত টেবিলগুলো এক্সট্র্যাক্ট করুন'
+                    : 'Only extract detected tables'}
+                </span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
                   checked={xlsxUseOcr}
                   onChange={(e) => setXlsxUseOcr(e.target.checked)}
                   className="w-4 h-4 accent-[#2563EB] rounded"
@@ -3070,6 +3360,35 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                     : 'Use OCR for scanned PDF tables'}
                 </span>
               </label>
+              {xlsxUseOcr && (
+                <div className="flex items-center justify-between gap-2 pt-1 pl-6">
+                  <span className="text-[11px] font-semibold text-slate-500">
+                    {language === 'bn' ? 'OCR ভাষা:' : 'OCR Language:'}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {(
+                      [
+                        { id: 'eng+ben', label: 'EN + বাংলা' },
+                        { id: 'eng', label: 'English' },
+                        { id: 'ben', label: 'বাংলা' },
+                      ] as const
+                    ).map((l) => (
+                      <button
+                        key={l.id}
+                        type="button"
+                        onClick={() => setXlsxOcrLang(l.id)}
+                        className={`px-2 py-1 rounded-lg text-[11px] font-semibold border ${
+                          xlsxOcrLang === l.id
+                            ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        {l.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -3166,8 +3485,8 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                     toolId === 'protectVault'
                       ? protectMode === 'pdf-standard'
                         ? language === 'bn'
-                          ? 'শেয়ারযোগ্য PDF পাসওয়ার্ড দিন (সর্বনিম্ন ৪ অক্ষর)...'
-                          : 'Enter PDF open password (min 4 chars)...'
+                          ? 'ওপেন পাসওয়ার্ড দিন (সর্বনিম্ন ৪ অক্ষর)...'
+                          : 'Enter Document Open password (min 4 chars)...'
                         : language === 'bn'
                         ? 'ভল্ট এনক্রিপশন পাসওয়ার্ড দিন (সর্বনিম্ন ৪ অক্ষর)...'
                         : 'Enter Vault encryption password (min 4 chars)...'
@@ -3186,14 +3505,119 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                   {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
+
+              {toolId === 'protectVault' && protectMode === 'pdf-standard' && (
+                <div className="space-y-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs">
+                  <div>
+                    <label className="block font-semibold text-slate-500 mb-1">
+                      {language === 'bn' ? 'এনক্রিপশন সাইফার' : 'Encryption Cipher'}
+                    </label>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          { id: 'aes-256', label: 'AES-256' },
+                          { id: 'aes-128', label: 'AES-128' },
+                          { id: 'rc4-128', label: 'RC4-128' },
+                        ] as const
+                      ).map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => setProtectCipher(c.id)}
+                          className={`min-h-[34px] rounded-lg font-mono-nums font-bold border ${
+                            protectCipher === c.id
+                              ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          {c.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="relative">
+                    <input
+                      type={showOwnerPassword ? 'text' : 'password'}
+                      value={ownerPasswordInput}
+                      onChange={(e) => setOwnerPasswordInput(e.target.value)}
+                      placeholder={
+                        language === 'bn'
+                          ? 'ওনার / পারমিশন পাসওয়ার্ড (ঐচ্ছিক)'
+                          : 'Owner / Permissions password (optional)'
+                      }
+                      className="w-full min-h-[38px] pl-3 pr-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowOwnerPassword((v) => !v)}
+                      aria-label={showOwnerPassword ? 'Hide owner password' : 'Show owner password'}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[30px] min-w-[30px] flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-800 dark:hover:text-white"
+                    >
+                      {showOwnerPassword ? (
+                        <EyeOff className="w-3.5 h-3.5" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+
+                  <div>
+                    <p className="font-semibold text-slate-500 mb-1.5">
+                      {language === 'bn' ? 'ডকুমেন্ট অনুমতি (Permissions)' : 'Document Permissions'}
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      {(
+                        [
+                          {
+                            key: 'allowPrint',
+                            label: language === 'bn' ? 'প্রিন্ট অনুমতি' : 'Allow Print',
+                          },
+                          {
+                            key: 'allowCopy',
+                            label: language === 'bn' ? 'কপি ও এক্সট্র্যাক্ট' : 'Allow Copy',
+                          },
+                          {
+                            key: 'allowModify',
+                            label: language === 'bn' ? 'এডিট ও পরিবর্তন' : 'Allow Modify',
+                          },
+                          {
+                            key: 'allowAnnotate',
+                            label: language === 'bn' ? 'টীকা ও স্বাক্ষর' : 'Allow Annotate',
+                          },
+                        ] as const
+                      ).map((perm) => (
+                        <label
+                          key={perm.key}
+                          className="flex items-center gap-2 cursor-pointer select-none"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={protectPermissions[perm.key]}
+                            onChange={(e) =>
+                              setProtectPermissions((prev) => ({
+                                ...prev,
+                                [perm.key]: e.target.checked,
+                              }))
+                            }
+                            className="w-3.5 h-3.5 accent-[#2563EB] rounded"
+                          />
+                          <span className="font-medium">{perm.label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {toolId === 'protectVault' && (
                 <p className="text-[11px] text-slate-500 flex items-start gap-1.5 leading-relaxed">
                   <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#2563EB]" />
                   <span>
                     {protectMode === 'pdf-standard'
                       ? language === 'bn'
-                        ? 'এটি স্ট্যান্ডার্ড পাসওয়ার্ডযুক্ত PDF তৈরি করে (RC4-128) — WhatsApp, ইমেইল, Chrome, Adobe বা ফোনে শেয়ার করলে খোলার আগে পাসওয়ার্ড চাইবে।'
-                        : 'Creates an industry-standard password-encrypted PDF (RC4-128) that prompts for this password in Chrome, Adobe, Android, Windows & email.'
+                        ? `এটি স্ট্যান্ডার্ড পাসওয়ার্ডযুক্ত PDF তৈরি করে (${protectCipher.toUpperCase()}) — Chrome, Adobe, Android বা Windows-এ খোলার আগে পাসওয়ার্ড চাইবে এবং অনুমতি নিয়ন্ত্রণ কার্যকর থাকবে।`
+                        : `Creates a standard password-encrypted PDF (${protectCipher.toUpperCase()}) with permission controls — compatible with Chrome, Adobe Acrobat, Android & Windows.`
                       : language === 'bn'
                       ? 'এটি PDF MASTER-এর নিজস্ব লোকাল AES-256-GCM ভল্ট এনক্রিপশন (PBKDF2)। বাইরের রিডারে শেয়ার বা খোলার আগে ফাইলস ট্যাব থেকে ডিক্রিপ্ট করুন।'
                       : 'Locks the document inside PDF MASTER local Vault using Web Crypto AES-256-GCM (PBKDF2). Unlock it from Files before sharing to external PDF readers.'}
@@ -3324,6 +3748,35 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                 <ShieldCheck className="w-4 h-4 shrink-0" />
                 <span>{resultMsg}</span>
               </div>
+              {compressReport && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="px-2 py-0.5 rounded-md bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800 font-semibold">
+                    {compressReport.vectorPreserved
+                      ? language === 'bn'
+                        ? 'ভেক্টর টেক্সট ১০০% অক্ষুণ্ণ'
+                        : 'Vector Text 100% Preserved'
+                      : language === 'bn'
+                      ? 'সাইজ কমাতে রাস্টারাইজড'
+                      : 'Rasterized for Size'}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800 font-mono-nums font-semibold">
+                    {language === 'bn'
+                      ? `${compressReport.imagesOptimized}টি ছবি অপ্টিমাইজড`
+                      : `${compressReport.imagesOptimized} images optimized`}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-emerald-600 text-white font-mono-nums font-bold">
+                    {Math.max(
+                      0,
+                      Math.round(
+                        ((compressReport.origBytes - compressReport.outBytes) /
+                          Math.max(1, compressReport.origBytes)) *
+                          100
+                      )
+                    )}
+                    % {language === 'bn' ? 'সাশ্রয়' : 'saved'}
+                  </span>
+                </div>
+              )}
               {resultDoc && (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                   {onOpenResultDoc && (
@@ -3375,6 +3828,38 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                   >
                     <Share2 className="w-3.5 h-3.5 text-[#06B6D4]" />
                     <span>{language === 'bn' ? 'শেয়ার' : 'Share'}</span>
+                  </button>
+                </div>
+              )}
+              {resultSingleImage && (
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void saveBufferToDeviceStorage(
+                        resultSingleImage.bytes,
+                        resultSingleImage.name,
+                        resultSingleImage.mime
+                      )
+                    }
+                    className="min-h-[38px] px-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold flex items-center justify-center gap-1"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{language === 'bn' ? 'ছবি ডাউনলোড' : 'Download Image'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void shareBufferNativeOrWeb(
+                        resultSingleImage.bytes,
+                        resultSingleImage.name,
+                        resultSingleImage.mime
+                      )
+                    }
+                    className="min-h-[38px] px-2 rounded-xl bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 text-[#142B4A] dark:text-white font-semibold flex items-center justify-center gap-1"
+                  >
+                    <Share2 className="w-3.5 h-3.5 text-[#06B6D4]" />
+                    <span>{language === 'bn' ? 'ছবি শেয়ার' : 'Share Image'}</span>
                   </button>
                 </div>
               )}
@@ -3454,20 +3939,26 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         {previewUrls.length > 0 && (
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
             {previewUrls.map((url, idx) => {
-              const ext = exportImgFormat === 'image/jpeg' ? 'jpg' : 'png';
+              const ext =
+                exportImgFormat === 'image/jpeg'
+                  ? 'jpg'
+                  : exportImgFormat === 'image/webp'
+                  ? 'webp'
+                  : 'png';
+              const pageNum = parsedExportImagePages?.[idx] ?? idx + 1;
               const base = primaryDoc?.name.replace(/\.pdf$/i, '') || 'page';
               return (
                 <div
                   key={idx}
                   className="rounded-xl bg-white dark:bg-slate-900 p-2 border border-slate-200 dark:border-slate-800 space-y-1.5"
                 >
-                  <img src={url} alt={`Page ${idx + 1}`} className="w-full rounded-lg" />
+                  <img src={url} alt={`Page ${pageNum}`} className="w-full rounded-lg" />
                   <button
                     type="button"
                     onClick={() =>
                       void saveBufferToDeviceStorage(
                         dataUrlToArrayBuffer(url),
-                        `${base}_page_${idx + 1}.${ext}`,
+                        `${base}_page_${pageNum}.${ext}`,
                         exportImgFormat
                       )
                     }
@@ -3476,8 +3967,8 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                     <Download className="w-3 h-3" />
                     <span>
                       {language === 'bn'
-                        ? `পৃষ্ঠা ${idx + 1} ডাউনলোড`
-                        : `Save Page ${idx + 1}`}
+                        ? `পৃষ্ঠা ${pageNum} ডাউনলোড`
+                        : `Save Page ${pageNum}`}
                     </span>
                   </button>
                 </div>

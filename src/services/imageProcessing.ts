@@ -1,5 +1,16 @@
 import { PDFDocument, StandardFonts, degrees, rgb } from 'pdf-lib';
 
+function requireImageCanvas2d(
+  canvas: HTMLCanvasElement,
+  options?: CanvasRenderingContext2DSettings
+): CanvasRenderingContext2D {
+  const ctx = canvas.getContext('2d', options);
+  if (!ctx) {
+    throw new Error('2D canvas rendering context is unavailable.');
+  }
+  return ctx;
+}
+
 export interface Point2D {
   x: number; // normalized 0..1
   y: number; // normalized 0..1
@@ -158,9 +169,15 @@ export function detectDocumentBoundsWithConfidence(
   const tmp = document.createElement('canvas');
   tmp.width = w;
   tmp.height = h;
-  const ctx = tmp.getContext('2d', { willReadFrequently: true })!;
-  ctx.drawImage(sourceCanvas, 0, 0, w, h);
-  const { data } = ctx.getImageData(0, 0, w, h);
+  let data: Uint8ClampedArray;
+  try {
+    const ctx = requireImageCanvas2d(tmp, { willReadFrequently: true });
+    ctx.drawImage(sourceCanvas, 0, 0, w, h);
+    data = ctx.getImageData(0, 0, w, h).data;
+  } finally {
+    tmp.width = 0;
+    tmp.height = 0;
+  }
 
   const gray = new Float32Array(w * h);
   for (let i = 0; i < w * h; i++) {
@@ -500,13 +517,13 @@ export function perspectiveWarpCanvas(
   const h3 = H[3], h4 = H[4], h5 = H[5];
   const h6 = H[6], h7 = H[7], h8 = H[8];
 
-  const srcCtx = sourceCanvas.getContext('2d', { willReadFrequently: true })!;
+  const srcCtx = requireImageCanvas2d(sourceCanvas, { willReadFrequently: true });
   const srcData = srcCtx.getImageData(0, 0, sw, sh).data;
 
   const outCanvas = document.createElement('canvas');
   outCanvas.width = outW;
   outCanvas.height = outH;
-  const outCtx = outCanvas.getContext('2d', { willReadFrequently: true })!;
+  const outCtx = requireImageCanvas2d(outCanvas, { willReadFrequently: true });
   const outImg = outCtx.createImageData(outW, outH);
   const dst = outImg.data;
   const swM1 = sw - 1;
@@ -741,7 +758,7 @@ export function createScanPreviewCanvas(
   const out = document.createElement('canvas');
   out.width = pw;
   out.height = ph;
-  const ctx = out.getContext('2d', { willReadFrequently: true })!;
+  const ctx = requireImageCanvas2d(out, { willReadFrequently: true });
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(sourceCanvas, 0, 0, pw, ph);
@@ -777,25 +794,26 @@ export function applyScanEnhancement(
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, w, h);
-  ctx.save();
-  ctx.translate(w / 2, h / 2);
-  ctx.rotate(totalRad);
-  if (Math.abs(skew) > 0.05) {
-    // Auto zoom-to-fill when deskewing so tilted borders show zero white triangle wedges
-    const aRad = (Math.abs(skew) * Math.PI) / 180;
-    const cos = Math.cos(aRad);
-    const sin = Math.sin(aRad);
-    const fillScale = Math.max((w * cos + h * sin) / w, (w * sin + h * cos) / h);
-    ctx.scale(fillScale, fillScale);
-  }
-  ctx.drawImage(sourceCanvas, -sourceCanvas.width / 2, -sourceCanvas.height / 2);
-  ctx.restore();
+  try {
+    const ctx = requireImageCanvas2d(canvas, { willReadFrequently: true });
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, w, h);
+    ctx.save();
+    ctx.translate(w / 2, h / 2);
+    ctx.rotate(totalRad);
+    if (Math.abs(skew) > 0.05) {
+      // Auto zoom-to-fill when deskewing so tilted borders show zero white triangle wedges
+      const aRad = (Math.abs(skew) * Math.PI) / 180;
+      const cos = Math.cos(aRad);
+      const sin = Math.sin(aRad);
+      const fillScale = Math.max((w * cos + h * sin) / w, (w * sin + h * cos) / h);
+      ctx.scale(fillScale, fillScale);
+    }
+    ctx.drawImage(sourceCanvas, -sourceCanvas.width / 2, -sourceCanvas.height / 2);
+    ctx.restore();
 
-  const img = ctx.getImageData(0, 0, w, h);
-  const data = img.data;
+    const img = ctx.getImageData(0, 0, w, h);
+    const data = img.data;
 
   const defaultShadow =
     opts.filter === 'docPro'
@@ -1120,11 +1138,15 @@ export function applyScanEnhancement(
     }
   }
 
-  ctx.putImageData(img, 0, 0);
-  if (opts.outputFormat === 'png') {
-    return canvas.toDataURL('image/png');
+    ctx.putImageData(img, 0, 0);
+    if (opts.outputFormat === 'png') {
+      return canvas.toDataURL('image/png');
+    }
+    return canvas.toDataURL('image/jpeg', opts.jpegQuality ?? 0.95);
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
   }
-  return canvas.toDataURL('image/jpeg', opts.jpegQuality ?? 0.95);
 }
 
 /**
@@ -1140,7 +1162,7 @@ export function composeIdCardSheetCanvas(
   const out = document.createElement('canvas');
   out.width = sheetW;
   out.height = sheetH;
-  const ctx = out.getContext('2d')!;
+  const ctx = requireImageCanvas2d(out);
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, sheetW, sheetH);
 
@@ -1185,12 +1207,12 @@ export function splitBookSpreadCanvas(
   const leftCanvas = document.createElement('canvas');
   leftCanvas.width = leftW;
   leftCanvas.height = h;
-  leftCanvas.getContext('2d')!.drawImage(sourceCanvas, 0, 0, leftW, h, 0, 0, leftW, h);
+  requireImageCanvas2d(leftCanvas).drawImage(sourceCanvas, 0, 0, leftW, h, 0, 0, leftW, h);
 
   const rightCanvas = document.createElement('canvas');
   rightCanvas.width = rightW;
   rightCanvas.height = h;
-  rightCanvas.getContext('2d')!.drawImage(sourceCanvas, rightStart, 0, rightW, h, 0, 0, rightW, h);
+  requireImageCanvas2d(rightCanvas).drawImage(sourceCanvas, rightStart, 0, rightW, h, 0, 0, rightW, h);
 
   return { leftCanvas, rightCanvas };
 }
@@ -1276,11 +1298,16 @@ async function recompressDataUrlForPdf(
   const c = document.createElement('canvas');
   c.width = w;
   c.height = h;
-  const ctx = c.getContext('2d')!;
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, w, h);
-  ctx.drawImage(img, 0, 0, w, h);
-  return c.toDataURL('image/jpeg', q);
+  try {
+    const ctx = requireImageCanvas2d(c);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+    return c.toDataURL('image/jpeg', q);
+  } finally {
+    c.width = 0;
+    c.height = 0;
+  }
 }
 
 export async function compileScannedPagesToPdf(

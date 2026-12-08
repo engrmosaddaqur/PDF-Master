@@ -24,9 +24,10 @@ import {
 } from '../services/pdfEngine';
 import {
   getOfflineOcrStatus,
-  runOnDeviceOcrBatch,
+  runOnDeviceOcrDetailedBatch,
   warmOfflineOcrPack,
   type OcrLanguage,
+  type OcrPositionedWordBox,
   type OfflineOcrStatus,
 } from '../services/ocrService';
 import { emitAppToast, saveBufferToDeviceStorage } from '../services/deviceFileActions';
@@ -63,11 +64,21 @@ export const OcrView: React.FC<OcrViewProps> = ({
 
   const [pageImages, setPageImages] = useState<string[]>([]);
   const [ocrLang, setOcrLang] = useState<OcrLanguage>('eng+ben');
+  const [preprocessScan, setPreprocessScan] = useState(true);
+  const [binarizeScan, setBinarizeScan] = useState(false);
   const [running, setRunning] = useState(false);
   const [savingSearchable, setSavingSearchable] = useState(false);
   const [progress, setProgress] = useState(0);
   const [statusText, setStatusText] = useState('');
-  const [extractedPages, setExtractedPages] = useState<Array<{ imageDataUrl: string; ocrText: string }>>([]);
+  const [extractedPages, setExtractedPages] = useState<
+    Array<{
+      imageDataUrl: string;
+      ocrText: string;
+      confidence?: number;
+      boxes?: OcrPositionedWordBox[];
+    }>
+  >([]);
+  const [avgConfidence, setAvgConfidence] = useState<number | null>(null);
   const [combinedText, setCombinedText] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -219,20 +230,34 @@ export const OcrView: React.FC<OcrViewProps> = ({
     );
 
     try {
-      const texts = await runOnDeviceOcrBatch(pageImages, ocrLang, (pageIdx, pct, st) => {
-        const overall = Math.round(((pageIdx + pct / 100) / pageImages.length) * 100);
-        setProgress(overall);
-        setStatusText(
-          language === 'bn'
-            ? `পৃষ্ঠা ${pageIdx + 1}/${pageImages.length}: ${st}`
-            : `Page ${pageIdx + 1}/${pageImages.length}: ${st}`
-        );
+      const detailed = await runOnDeviceOcrDetailedBatch(pageImages, ocrLang, {
+        preprocess: preprocessScan,
+        binarize: binarizeScan,
+        onPageProgress: (pageIdx, pct, st) => {
+          const overall = Math.round(((pageIdx + pct / 100) / pageImages.length) * 100);
+          setProgress(overall);
+          setStatusText(
+            language === 'bn'
+              ? `পৃষ্ঠা ${pageIdx + 1}/${pageImages.length}: ${st}`
+              : `Page ${pageIdx + 1}/${pageImages.length}: ${st}`
+          );
+        },
       });
 
       const outPages = pageImages.map((imageDataUrl, idx) => ({
         imageDataUrl,
-        ocrText: texts[idx] || '',
+        ocrText: detailed[idx]?.text || '',
+        confidence: detailed[idx]?.confidence,
+        boxes: detailed[idx]?.boxes,
       }));
+      const confList = outPages
+        .map((p) => p.confidence)
+        .filter((c): c is number => typeof c === 'number' && c > 0);
+      setAvgConfidence(
+        confList.length > 0
+          ? Math.round(confList.reduce((acc, v) => acc + v, 0) / confList.length)
+          : null
+      );
       setExtractedPages(outPages);
       setCombinedText(
         outPages
@@ -273,15 +298,28 @@ export const OcrView: React.FC<OcrViewProps> = ({
         }
       }
 
-      const pagesToSave = extractedPages.map((p, idx) => ({
-        ...p,
-        ocrText:
+      const pagesToSave = extractedPages.map((p, idx) => {
+        const editedText =
           extractedPages.length === 1
             ? combinedText
             : perPageEdits.has(idx)
             ? perPageEdits.get(idx)!
-            : p.ocrText,
-      }));
+            : p.ocrText;
+        const useBoxes = editedText.trim() === p.ocrText.trim() && p.boxes && p.boxes.length > 0;
+        return {
+          imageDataUrl: p.imageDataUrl,
+          ocrText: editedText,
+          boxes: useBoxes
+            ? p.boxes!.map((b) => ({
+                text: b.text,
+                xNorm: Math.max(0, Math.min(1, b.x / Math.max(1, b.pageWidth))),
+                yNorm: Math.max(0, Math.min(1, b.y / Math.max(1, b.pageHeight))),
+                wNorm: Math.max(0.002, Math.min(1, b.width / Math.max(1, b.pageWidth))),
+                hNorm: Math.max(0.002, Math.min(1, b.height / Math.max(1, b.pageHeight))),
+              }))
+            : undefined,
+        };
+      });
       const pdfBytes = await createSearchablePdfFromOcr(pagesToSave);
       const thumb = await renderPageThumbnail(pdfBytes, 1, 200).catch(() => pagesToSave[0].imageDataUrl);
       const now = Date.now();
@@ -627,6 +665,35 @@ export const OcrView: React.FC<OcrViewProps> = ({
             </button>
           </div>
 
+          <div className="flex flex-wrap items-center gap-4 px-1 text-xs text-slate-700 dark:text-slate-300">
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={preprocessScan}
+                onChange={(e) => setPreprocessScan(e.target.checked)}
+                className="accent-[#2563EB] w-4 h-4"
+              />
+              <span className="font-medium">
+                {language === 'bn'
+                  ? 'স্ক্যান করা ছবি পরিষ্কার করুন (উচ্চ স্পষ্টতা)'
+                  : 'Enhance Scanned Image (Auto-Contrast & Upscale)'}
+              </span>
+            </label>
+            {preprocessScan && (
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={binarizeScan}
+                  onChange={(e) => setBinarizeScan(e.target.checked)}
+                  className="accent-[#2563EB] w-4 h-4"
+                />
+                <span className="font-medium">
+                  {language === 'bn' ? 'হাই-কনট্রাস্ট সাদা-কালো' : 'High-Contrast Binarize'}
+                </span>
+              </label>
+            )}
+          </div>
+
           <button
             onClick={handleRunOcr}
             disabled={running || loadingPdfPages || pageImages.length === 0}
@@ -653,6 +720,24 @@ export const OcrView: React.FC<OcrViewProps> = ({
         {/* Recognized Text Output */}
         {combinedText && (
           <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+            {avgConfidence !== null && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-slate-500">
+                  {language === 'bn' ? 'OCR ফলাফল' : 'Recognized Document Text'}
+                </span>
+                <span
+                  className={`px-2.5 py-0.5 rounded font-mono-nums font-semibold ${
+                    avgConfidence >= 80
+                      ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                      : avgConfidence >= 60
+                      ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                      : 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  {language === 'bn' ? `সঠিকতার হার: ${avgConfidence}%` : `Confidence: ${avgConfidence}%`}
+                </span>
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 flex-1 min-w-[180px] bg-slate-100 dark:bg-slate-800 rounded-xl px-3 min-h-[40px]">
                 <Search className="w-4 h-4 text-slate-400 shrink-0" />

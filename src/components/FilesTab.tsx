@@ -237,37 +237,65 @@ export const FilesTab: React.FC<FilesTabProps> = ({
 
   const handleRenameSubmit = async () => {
     if (!renameTarget || !renameValue.trim()) return;
-    const trimmed = renameValue.trim();
-    const normalized = trimmed.toLowerCase().endsWith('.pdf') ? trimmed : `${trimmed}.pdf`;
-    await onUpdateDoc({ ...renameTarget, name: normalized, updatedAt: Date.now() });
-    setRenameTarget(null);
-    setRenameValue('');
+    try {
+      const trimmed = renameValue.trim();
+      const normalized = trimmed.toLowerCase().endsWith('.pdf') ? trimmed : `${trimmed}.pdf`;
+      await onUpdateDoc({ ...renameTarget, name: normalized, updatedAt: Date.now() });
+      setRenameTarget(null);
+      setRenameValue('');
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to rename document.',
+        variant: 'error',
+      });
+    }
   };
 
   const handleNewFolderSubmit = async () => {
     if (!newFolderName.trim()) return;
-    await onCreateFolder(newFolderName.trim(), newFolderColor);
-    setNewFolderName('');
-    setNewFolderColor('#2563EB');
-    setShowNewFolderModal(false);
+    try {
+      await onCreateFolder(newFolderName.trim(), newFolderColor);
+      setNewFolderName('');
+      setNewFolderColor('#2563EB');
+      setShowNewFolderModal(false);
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to create folder.',
+        variant: 'error',
+      });
+    }
   };
 
   const handleSaveEditFolder = async () => {
     if (!editFolderTarget || !editFolderName.trim() || !onUpdateFolder) return;
-    await onUpdateFolder({
-      ...editFolderTarget,
-      name: editFolderName.trim(),
-      color: editFolderColor,
-    });
-    setEditFolderTarget(null);
+    try {
+      await onUpdateFolder({
+        ...editFolderTarget,
+        name: editFolderName.trim(),
+        color: editFolderColor,
+      });
+      setEditFolderTarget(null);
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to update folder.',
+        variant: 'error',
+      });
+    }
   };
 
   const handleDeleteEditFolder = async () => {
     if (!editFolderTarget || !onDeleteFolder) return;
-    const targetId = editFolderTarget.id;
-    await onDeleteFolder(targetId);
-    if (activeFolderId === targetId) setActiveFolderId(null);
-    setEditFolderTarget(null);
+    try {
+      const targetId = editFolderTarget.id;
+      await onDeleteFolder(targetId);
+      if (activeFolderId === targetId) setActiveFolderId(null);
+      setEditFolderTarget(null);
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to delete folder.',
+        variant: 'error',
+      });
+    }
   };
 
   const handleUnlockSubmit = async () => {
@@ -402,6 +430,11 @@ export const FilesTab: React.FC<FilesTabProps> = ({
         'application/zip'
       );
       exitSelectionMode();
+    } catch {
+      emitAppToast({
+        message: language === 'bn' ? 'ZIP এক্সপোর্ট করা যায়নি' : 'Failed to export ZIP archive',
+        variant: 'error',
+      });
     } finally {
       setBatchBusy(false);
     }
@@ -416,6 +449,11 @@ export const FilesTab: React.FC<FilesTabProps> = ({
         await onUpdateDoc({ ...d, isTrashed: targetTrashed, updatedAt: Date.now() });
       }
       exitSelectionMode();
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to update selected documents.',
+        variant: 'error',
+      });
     } finally {
       setBatchBusy(false);
     }
@@ -430,6 +468,11 @@ export const FilesTab: React.FC<FilesTabProps> = ({
       }
       setConfirmTrashAction(null);
       exitSelectionMode();
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to permanently delete documents.',
+        variant: 'error',
+      });
     } finally {
       setBatchBusy(false);
     }
@@ -442,6 +485,11 @@ export const FilesTab: React.FC<FilesTabProps> = ({
       await onEmptyTrash();
       setConfirmTrashAction(null);
       exitSelectionMode();
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to empty Trash.',
+        variant: 'error',
+      });
     } finally {
       setBatchBusy(false);
     }
@@ -457,6 +505,11 @@ export const FilesTab: React.FC<FilesTabProps> = ({
       }
       setShowBatchMoveModal(false);
       exitSelectionMode();
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to move selected documents.',
+        variant: 'error',
+      });
     } finally {
       setBatchBusy(false);
     }

@@ -52,10 +52,13 @@ async function startServer() {
         'User-Agent': 'PDF-MASTER-App',
       };
 
+      const fetchWithTimeout = (url: string) =>
+        fetch(url, { headers, signal: AbortSignal.timeout(8000) });
+
       const [repoResp, releaseResp, runsResp] = await Promise.all([
-        fetch(`https://api.github.com/repos/${repo}`, { headers }),
-        fetch(`https://api.github.com/repos/${repo}/releases/latest`, { headers }),
-        fetch(`https://api.github.com/repos/${repo}/actions/runs?per_page=1`, { headers }),
+        fetchWithTimeout(`https://api.github.com/repos/${repo}`),
+        fetchWithTimeout(`https://api.github.com/repos/${repo}/releases/latest`),
+        fetchWithTimeout(`https://api.github.com/repos/${repo}/actions/runs?per_page=1`),
       ]);
 
       const repoExists = repoResp.ok;
@@ -69,14 +72,14 @@ async function startServer() {
       } | null = null;
 
       if (releaseResp.ok) {
-        const relJson = (await releaseResp.json()) as {
+        const relJson = (await releaseResp.json().catch(() => null)) as {
           tag_name?: string;
           name?: string;
           published_at?: string;
           assets?: Array<{ name?: string; browser_download_url?: string; size?: number }>;
-        };
-        const apkAsset = relJson.assets?.find((a) => a.name?.toLowerCase().endsWith('.apk'));
-        if (apkAsset?.browser_download_url && apkAsset.name) {
+        } | null;
+        const apkAsset = relJson?.assets?.find((a) => a.name?.toLowerCase().endsWith('.apk'));
+        if (relJson && apkAsset?.browser_download_url && apkAsset.name) {
           release = {
             tag: relJson.tag_name || 'latest',
             name: relJson.name || 'PDF MASTER APK',
@@ -96,15 +99,15 @@ async function startServer() {
       } | null = null;
 
       if (runsResp.ok) {
-        const runsJson = (await runsResp.json()) as {
+        const runsJson = (await runsResp.json().catch(() => null)) as {
           workflow_runs?: Array<{
             status?: string;
             conclusion?: string | null;
             html_url?: string;
             updated_at?: string;
           }>;
-        };
-        const first = runsJson.workflow_runs?.[0];
+        } | null;
+        const first = runsJson?.workflow_runs?.[0];
         if (first?.status && first.html_url) {
           latestRun = {
             status: first.status,
@@ -123,8 +126,13 @@ async function startServer() {
         directFallbackUrl: `https://github.com/${repo}/releases/latest/download/PDF-Master.apk`,
       });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Unable to check GitHub APK status.';
-      res.status(500).json({ error: message });
+      const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+      const message = isTimeout
+        ? 'Timed out while contacting GitHub.'
+        : err instanceof Error
+        ? err.message
+        : 'Unable to check GitHub APK status.';
+      res.status(isTimeout ? 504 : 500).json({ error: message });
     }
   });
 

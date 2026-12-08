@@ -19,8 +19,33 @@ export interface OcrWorkerSession {
   terminate: () => Promise<void>;
 }
 
+function requireOcrCanvas2d(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('2D canvas rendering context is unavailable for OCR.');
+  }
+  return ctx;
+}
+
+async function createConfiguredOcrWorker(
+  lang: OcrLanguage,
+  options?: Parameters<typeof createWorker>[2]
+) {
+  try {
+    return await createWorker(lang, 1, options);
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    if (/network|fetch|failed to load|importScripts|offline|404/i.test(raw)) {
+      throw new Error(
+        `OCR language data (${lang}) could not be loaded. Connect once or cache the Offline OCR Pack in Settings.`
+      );
+    }
+    throw err instanceof Error ? err : new Error(raw || 'Failed to initialize OCR engine.');
+  }
+}
+
 export async function createOcrWorkerSession(lang: OcrLanguage): Promise<OcrWorkerSession> {
-  const worker = await createWorker(lang, 1);
+  const worker = await createConfiguredOcrWorker(lang);
   return {
     recognize: async (imageInput: string | HTMLCanvasElement) => {
       const {
@@ -34,6 +59,196 @@ export async function createOcrWorkerSession(lang: OcrLanguage): Promise<OcrWork
   };
 }
 
+export interface OcrPositionedWordBox {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  confidence: number;
+  pageWidth: number;
+  pageHeight: number;
+}
+
+export interface OcrDetailedPageResult {
+  text: string;
+  confidence: number;
+  boxes: OcrPositionedWordBox[];
+}
+
+export async function preprocessForOcrCanvas(
+  imageInput: string | HTMLCanvasElement,
+  options?: { upscaleMinWidth?: number; binarize?: boolean; contrastBoost?: number }
+): Promise<HTMLCanvasElement> {
+  let srcCanvas: HTMLCanvasElement;
+  let ownsSrcCanvas = false;
+  if (typeof imageInput === 'string') {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Failed to decode image for OCR.'));
+      el.src = imageInput;
+    });
+    srcCanvas = document.createElement('canvas');
+    ownsSrcCanvas = true;
+    srcCanvas.width = img.naturalWidth || 1000;
+    srcCanvas.height = img.naturalHeight || 1400;
+    requireOcrCanvas2d(srcCanvas).drawImage(img, 0, 0);
+  } else {
+    srcCanvas = imageInput;
+  }
+
+  try {
+    const minTargetW = options?.upscaleMinWidth ?? 1650;
+    const maxDim = 3200;
+    let scale = 1;
+    if (srcCanvas.width < minTargetW && srcCanvas.width > 0) {
+      scale = Math.min(2.6, minTargetW / srcCanvas.width);
+    }
+    if (Math.max(srcCanvas.width, srcCanvas.height) * scale > maxDim) {
+      scale = maxDim / Math.max(srcCanvas.width, srcCanvas.height);
+    }
+
+    const out = document.createElement('canvas');
+    out.width = Math.max(1, Math.round(srcCanvas.width * scale));
+    out.height = Math.max(1, Math.round(srcCanvas.height * scale));
+    const ctx = requireOcrCanvas2d(out);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, out.width, out.height);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(srcCanvas, 0, 0, out.width, out.height);
+
+    const imgData = ctx.getImageData(0, 0, out.width, out.height);
+    const data = imgData.data;
+    const contrastBoost = options?.contrastBoost ?? 1.28;
+    const binarize = options?.binarize ?? false;
+
+    // Estimate document paper white level (90th percentile luminance)
+    const hist = new Uint32Array(256);
+    for (let i = 0; i < data.length; i += 16) {
+      const lum = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
+      hist[lum]++;
+    }
+    const sampleTotal = Math.max(1, Math.floor(data.length / 16));
+    let cum = 0;
+    let whitePoint = 235;
+    for (let l = 0; l < 256; l++) {
+      cum += hist[l];
+      if (cum >= sampleTotal * 0.88) {
+        whitePoint = Math.max(140, l);
+        break;
+      }
+    }
+
+    const whiteGain = 250 / whitePoint;
+    for (let i = 0; i < data.length; i += 4) {
+      const gray = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
+      let v = gray * whiteGain;
+      v = (v - 132) * contrastBoost + 132;
+      if (binarize) {
+        v = v < 156 ? 0 : 255;
+      } else {
+        v = v < 0 ? 0 : v > 255 ? 255 : v;
+      }
+      data[i] = v;
+      data[i + 1] = v;
+      data[i + 2] = v;
+    }
+    ctx.putImageData(imgData, 0, 0);
+    return out;
+  } finally {
+    if (ownsSrcCanvas) {
+      srcCanvas.width = 0;
+      srcCanvas.height = 0;
+    }
+  }
+}
+
+export async function runOnDeviceOcrDetailedBatch(
+  imageInputs: Array<string | HTMLCanvasElement>,
+  lang: OcrLanguage,
+  options?: {
+    preprocess?: boolean;
+    binarize?: boolean;
+    onPageProgress?: (pageIdx: number, pct: number, status: string) => void;
+  }
+): Promise<OcrDetailedPageResult[]> {
+  if (imageInputs.length === 0) return [];
+
+  let activeIdx = 0;
+  const worker = await createConfiguredOcrWorker(lang, {
+    logger: (m) => {
+      if (options?.onPageProgress && typeof m.progress === 'number') {
+        options.onPageProgress(
+          activeIdx,
+          Math.round(m.progress * 100),
+          m.status || 'Recognizing...'
+        );
+      }
+    },
+  });
+
+  try {
+    const out: OcrDetailedPageResult[] = [];
+    for (let i = 0; i < imageInputs.length; i++) {
+      activeIdx = i;
+      let target: string | HTMLCanvasElement = imageInputs[i];
+      let tempCanvas: HTMLCanvasElement | null = null;
+      if (options?.preprocess && typeof document !== 'undefined') {
+        tempCanvas = await preprocessForOcrCanvas(imageInputs[i], {
+          binarize: options.binarize,
+        });
+        target = tempCanvas;
+      }
+
+      try {
+        const { data } = await worker.recognize(target, {}, { blocks: true });
+        const pageWidth = tempCanvas?.width || (typeof target !== 'string' ? target.width : 1000) || 1000;
+        const pageHeight = tempCanvas?.height || (typeof target !== 'string' ? target.height : 1400) || 1400;
+        const boxes: OcrPositionedWordBox[] = [];
+
+        for (const block of data.blocks || []) {
+          for (const para of block.paragraphs || []) {
+            for (const line of para.lines || []) {
+              for (const word of line.words || []) {
+                const wordText = (word.text || '').trim();
+                if (!wordText) continue;
+                const w = Math.max(2, word.bbox.x1 - word.bbox.x0);
+                const h = Math.max(4, word.bbox.y1 - word.bbox.y0);
+                boxes.push({
+                  text: wordText,
+                  x: word.bbox.x0,
+                  y: word.bbox.y0,
+                  width: w,
+                  height: h,
+                  confidence: typeof word.confidence === 'number' ? word.confidence : data.confidence || 0,
+                  pageWidth,
+                  pageHeight,
+                });
+              }
+            }
+          }
+        }
+
+        out.push({
+          text: (data.text || '').trim(),
+          confidence: typeof data.confidence === 'number' ? Math.round(data.confidence) : 0,
+          boxes,
+        });
+      } finally {
+        if (tempCanvas) {
+          tempCanvas.width = 0;
+          tempCanvas.height = 0;
+        }
+      }
+    }
+    return out;
+  } finally {
+    await worker.terminate();
+  }
+}
+
 export async function runOnDeviceOcrBatch(
   imageInputs: Array<string | HTMLCanvasElement>,
   lang: OcrLanguage,
@@ -42,7 +257,7 @@ export async function runOnDeviceOcrBatch(
   if (imageInputs.length === 0) return [];
 
   let activeIdx = 0;
-  const worker = await createWorker(lang, 1, {
+  const worker = await createConfiguredOcrWorker(lang, {
     logger: (m) => {
       if (onPageProgress && typeof m.progress === 'number') {
         onPageProgress(activeIdx, Math.round(m.progress * 100), m.status || 'Recognizing...');
@@ -73,7 +288,7 @@ export async function detectOcrLineRuns(
   existingRuns: ExtractedTextRun[],
   lang: OcrLanguage = 'eng+ben'
 ): Promise<ExtractedTextRun[]> {
-  const worker = await createWorker(lang, 1);
+  const worker = await createConfiguredOcrWorker(lang);
   try {
     const { data } = await worker.recognize(canvas, {}, { blocks: true });
     const scaleX = canvas.width / Math.max(1, pageWidthPt);
@@ -170,27 +385,29 @@ export async function warmOfflineOcrPack(
   lang: OcrLanguage = 'eng+ben',
   onProgress?: (pct: number, status: string) => void
 ): Promise<OfflineOcrStatus> {
-  const worker = await createWorker(lang, 1, {
+  const worker = await createConfiguredOcrWorker(lang, {
     logger: (m) => {
       if (onProgress && typeof m.progress === 'number') {
         onProgress(Math.round(m.progress * 100), m.status || 'Downloading OCR pack...');
       }
     },
   });
+  const c = document.createElement('canvas');
+  c.width = 48;
+  c.height = 24;
   try {
     // Warm up with a tiny blank canvas so both core WASM & traineddata are cached persistently
-    const c = document.createElement('canvas');
-    c.width = 48;
-    c.height = 24;
     const ctx = c.getContext('2d');
     if (ctx) {
       ctx.fillStyle = '#FFFFFF';
       ctx.fillRect(0, 0, c.width, c.height);
     }
-    await worker.recognize(c).catch(() => {});
+    await worker.recognize(c);
     return saveOfflineOcrStatus(lang);
   } finally {
-    await worker.terminate();
+    c.width = 0;
+    c.height = 0;
+    await worker.terminate().catch(() => {});
   }
 }
 

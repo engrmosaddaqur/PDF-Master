@@ -159,12 +159,18 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
   // Sync Electron window state & load recent disk files
   useEffect(() => {
     if (!isDesktopApp || !bridge) return;
-    void bridge.getWindowState?.().then((state) => {
-      if (state) setWindowState(state);
-    });
-    void bridge.getRecentFiles?.().then((list) => {
-      if (Array.isArray(list)) setRecentDiskFiles(list);
-    });
+    void bridge
+      .getWindowState?.()
+      .then((state) => {
+        if (state) setWindowState(state);
+      })
+      .catch(() => {});
+    void bridge
+      .getRecentFiles?.()
+      .then((list) => {
+        if (Array.isArray(list)) setRecentDiskFiles(list);
+      })
+      .catch(() => {});
     const unsub = bridge.onWindowStateChange?.((state) => {
       setWindowState(state);
     });
@@ -176,9 +182,12 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
   // Refresh recent files whenever File menu opens
   useEffect(() => {
     if (openMenu === 'file' && isDesktopApp && bridge?.getRecentFiles) {
-      void bridge.getRecentFiles().then((list) => {
-        if (Array.isArray(list)) setRecentDiskFiles(list);
-      });
+      void bridge
+        .getRecentFiles()
+        .then((list) => {
+          if (Array.isArray(list)) setRecentDiskFiles(list);
+        })
+        .catch(() => {});
     }
     setOpenSubmenuId(null);
     setFocusedItemIdx(-1);
@@ -550,9 +559,9 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
             if (isDesktopApp) {
               void bridge?.invokeShellAction?.('toggleFullscreen');
             } else if (document.fullscreenElement) {
-              void document.exitFullscreen();
+              void document.exitFullscreen?.().catch(() => {});
             } else {
-              void document.documentElement.requestFullscreen?.();
+              void document.documentElement.requestFullscreen?.().catch(() => {});
             }
           },
         },
@@ -827,7 +836,7 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
       window.removeEventListener('mousedown', onMouseDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  });
+  }, [openMenu, focusedItemIdx]);
 
   const getTabModeTag = (tab: DesktopTabItem): string | null => {
     if (tab.workspaceType === 'viewer') return isBn ? 'রিডার' : 'Reader';
@@ -1048,9 +1057,9 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
                 type="button"
                 onClick={() => {
                   if (document.fullscreenElement) {
-                    void document.exitFullscreen();
+                    void document.exitFullscreen?.().catch(() => {});
                   } else {
-                    void document.documentElement.requestFullscreen?.();
+                    void document.documentElement.requestFullscreen?.().catch(() => {});
                   }
                 }}
                 title={isBn ? 'পূর্ণ স্ক্রিন' : 'Toggle Full Screen'}

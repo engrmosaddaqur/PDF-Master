@@ -15,6 +15,7 @@ import {
   getAllFolders,
   getAllSignatures,
   isBackupDue,
+  loadSettings,
   parseVaultBackupFile,
   pruneDocumentVersions,
   saveDocument,
@@ -283,5 +284,15 @@ describe('storageService', () => {
     };
     expect(isBackupDue(stale, 2)).toBe(true);
     expect(isBackupDue(stale, 0)).toBe(false);
+  });
+
+  it('recovers gracefully from malformed settings JSON and rejects corrupt backup archives', async () => {
+    localStorage.setItem('pm_app_settings_v1', '{broken-json');
+    const recovered = loadSettings();
+    expect(recovered.language).toBe(DEFAULT_SETTINGS.language);
+    expect(recovered.theme).toBe(DEFAULT_SETTINGS.theme);
+
+    const corruptBuf = new TextEncoder().encode('not-a-valid-backup').buffer;
+    await expect(parseVaultBackupFile(corruptBuf, 'corrupt.json')).rejects.toThrow();
   });
 });

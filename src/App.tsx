@@ -87,29 +87,47 @@ import { FilesTab } from './components/FilesTab';
 import { ToolsTab } from './components/ToolsTab';
 import { CreateTab } from './components/CreateTab';
 import { SettingsTab } from './components/SettingsTab';
+import { AppErrorBoundary } from './components/AppErrorBoundary';
 
-const PdfViewerView = lazy(() =>
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  loader: () => Promise<{ default: T }>
+) {
+  return lazy(async () => {
+    try {
+      return await loader();
+    } catch (firstErr) {
+      await new Promise((r) => setTimeout(r, 250));
+      try {
+        return await loader();
+      } catch {
+        throw firstErr;
+      }
+    }
+  });
+}
+
+const PdfViewerView = lazyWithRetry(() =>
   import('./components/PdfViewerView').then((m) => ({ default: m.PdfViewerView }))
 );
-const PdfEditorView = lazy(() =>
+const PdfEditorView = lazyWithRetry(() =>
   import('./components/PdfEditorView').then((m) => ({ default: m.PdfEditorView }))
 );
-const PageOrganizerView = lazy(() =>
+const PageOrganizerView = lazyWithRetry(() =>
   import('./components/PageOrganizerView').then((m) => ({ default: m.PageOrganizerView }))
 );
-const ScannerView = lazy(() =>
+const ScannerView = lazyWithRetry(() =>
   import('./components/ScannerView').then((m) => ({ default: m.ScannerView }))
 );
-const OcrView = lazy(() =>
+const OcrView = lazyWithRetry(() =>
   import('./components/OcrView').then((m) => ({ default: m.OcrView }))
 );
-const WordCreatorView = lazy(() =>
+const WordCreatorView = lazyWithRetry(() =>
   import('./components/WordCreatorView').then((m) => ({ default: m.WordCreatorView }))
 );
-const CompareView = lazy(() =>
+const CompareView = lazyWithRetry(() =>
   import('./components/CompareView').then((m) => ({ default: m.CompareView }))
 );
-const ToolRunnerModal = lazy(() =>
+const ToolRunnerModal = lazyWithRetry(() =>
   import('./components/ToolRunnerModal').then((m) => ({ default: m.ToolRunnerModal }))
 );
 
@@ -139,9 +157,11 @@ export default function App() {
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [isDragOverDropzone, setIsDragOverDropzone] = useState(false);
   const [isDarkResolved, setIsDarkResolved] = useState(false);
+  const [pendingCloseTabId, setPendingCloseTabId] = useState<string | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const pendingImportTargetRef = useRef<'viewer' | 'editor' | 'organizer'>('viewer');
   const dragCounterRef = useRef(0);
+  const keydownHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
 
   const isDesktopApp = isElectronDesktop();
   const desktopBridge = getDesktopBridge();
@@ -185,7 +205,16 @@ export default function App() {
       setFolders(loadedFolders);
       setLoadingVault(false);
     };
-    init().catch(() => setLoadingVault(false));
+    init().catch((err) => {
+      setLoadingVault(false);
+      emitAppToast({
+        message:
+          err instanceof Error && err.message
+            ? err.message
+            : 'Unable to open local Document Vault storage.',
+        variant: 'error',
+      });
+    });
   }, []);
 
   // Global toast notifications for Download, Save, Share, Print feedback
@@ -357,9 +386,13 @@ export default function App() {
     }
   };
 
-  const handleCloseDocumentTab = (tabId: string) => {
+  const handleCloseDocumentTab = (tabId: string, force = false) => {
     const idx = openTabs.findIndex((tab) => tab.id === tabId);
     const closingTab = idx >= 0 ? openTabs[idx] : undefined;
+    if (!force && closingTab?.dirty) {
+      setPendingCloseTabId(tabId);
+      return;
+    }
     const remaining = openTabs.filter((tab) => tab.id !== tabId);
     setOpenTabs(remaining);
 
@@ -397,7 +430,20 @@ export default function App() {
   };
 
   const upsertDoc = async (doc: DocumentRecord) => {
-    await saveDocument(doc);
+    try {
+      await saveDocument(doc);
+    } catch (err) {
+      emitAppToast({
+        message:
+          err instanceof Error
+            ? err.message
+            : settings.language === 'bn'
+            ? 'ডকুমেন্ট সেভ করা যায়নি।'
+            : 'Failed to save document to local Vault.',
+        variant: 'error',
+      });
+      throw err;
+    }
     setDocs((prev) => {
       const exists = prev.some((d) => d.id === doc.id);
       const next = exists ? prev.map((d) => (d.id === doc.id ? doc : d)) : [doc, ...prev];
@@ -530,12 +576,15 @@ export default function App() {
     const bridge = desktopBridge;
 
     if (bridge?.consumePendingPdf) {
-      void bridge.consumePendingPdf().then((payload) => {
-        const buf = toArrayBufferSafe(payload?.bytes);
-        if (buf && buf.byteLength > 0) {
-          void openExternalPdfBuffer(payload?.name || 'document.pdf', buf, payload?.filePath);
-        }
-      });
+      void bridge
+        .consumePendingPdf()
+        .then((payload) => {
+          const buf = toArrayBufferSafe(payload?.bytes);
+          if (buf && buf.byteLength > 0) {
+            void openExternalPdfBuffer(payload?.name || 'document.pdf', buf, payload?.filePath);
+          }
+        })
+        .catch(() => {});
     }
     const unsubDesktop = bridge?.onOpenExternalPdf?.((payload) => {
       const buf = toArrayBufferSafe(payload?.bytes);
@@ -675,122 +724,178 @@ export default function App() {
     customWidthMm?: number;
     customHeightMm?: number;
   }) => {
-    const pdfBytes = await createBlankPdf(options);
-    const thumb = await renderPageThumbnail(pdfBytes, 1, 200).catch(() => undefined);
-    const now = Date.now();
-    const baseName = options.fileName.trim() || `Untitled ${options.paperSize}`;
-    const normalizedName = baseName.toLowerCase().endsWith('.pdf')
-      ? baseName
-      : `${baseName}.pdf`;
-    const record: DocumentRecord = {
-      id: `doc_blank_${now}_${Math.random().toString(36).slice(2, 6)}`,
-      name: normalizedName,
-      origin: 'created',
-      createdAt: now,
-      updatedAt: now,
-      lastOpenedAt: now,
-      sizeBytes: pdfBytes.byteLength,
-      pageCount: Math.max(1, Math.min(200, options.pageCount)),
-      isStarred: false,
-      isShared: false,
-      isTrashed: false,
-      folderId: null,
-      thumbnailDataUrl: thumb,
-      pdfBytes: cloneBuffer(pdfBytes),
-      versions: [
-        {
-          id: `ver_${now}`,
-          timestamp: now,
-          note: `Blank ${options.paperSize} (${options.orientation})`,
-          sizeBytes: pdfBytes.byteLength,
-          pdfBytes: cloneBuffer(pdfBytes),
+    try {
+      const pdfBytes = await createBlankPdf(options);
+      const thumb = await renderPageThumbnail(pdfBytes, 1, 200).catch(() => undefined);
+      const now = Date.now();
+      const baseName = options.fileName.trim() || `Untitled ${options.paperSize}`;
+      const normalizedName = baseName.toLowerCase().endsWith('.pdf')
+        ? baseName
+        : `${baseName}.pdf`;
+      const record: DocumentRecord = {
+        id: `doc_blank_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        name: normalizedName,
+        origin: 'created',
+        createdAt: now,
+        updatedAt: now,
+        lastOpenedAt: now,
+        sizeBytes: pdfBytes.byteLength,
+        pageCount: Math.max(1, Math.min(200, options.pageCount)),
+        isStarred: false,
+        isShared: false,
+        isTrashed: false,
+        folderId: null,
+        thumbnailDataUrl: thumb,
+        pdfBytes: cloneBuffer(pdfBytes),
+        versions: [
+          {
+            id: `ver_${now}`,
+            timestamp: now,
+            note: `Blank ${options.paperSize} (${options.orientation})`,
+            sizeBytes: pdfBytes.byteLength,
+            pdfBytes: cloneBuffer(pdfBytes),
+          },
+        ],
+      };
+      await upsertDoc(record);
+      emitAppToast({
+        message:
+          settings.language === 'bn'
+            ? `তৈরি ও সেভ হয়েছে: ${record.name}`
+            : `Saved ${record.name}`,
+        variant: 'success',
+        shareFile: {
+          buf: record.pdfBytes,
+          filename: record.name,
+          mime: 'application/pdf',
         },
-      ],
-    };
-    await upsertDoc(record);
-    emitAppToast({
-      message:
-        settings.language === 'bn'
-          ? `তৈরি ও সেভ হয়েছে: ${record.name}`
-          : `Saved ${record.name}`,
-      variant: 'success',
-      shareFile: {
-        buf: record.pdfBytes,
-        filename: record.name,
-        mime: 'application/pdf',
-      },
-    });
-    openWorkspaceInTab({ type: 'viewer', docId: record.id }, record.name);
+      });
+      openWorkspaceInTab({ type: 'viewer', docId: record.id }, record.name);
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to create blank PDF.',
+        variant: 'error',
+      });
+    }
   };
 
   const handleDuplicateDoc = async (doc: DocumentRecord) => {
-    const now = Date.now();
-    const copy: DocumentRecord = {
-      ...doc,
-      id: `doc_dup_${now}`,
-      name: doc.name.replace(/\.pdf$/i, '') + ' (Copy).pdf',
-      createdAt: now,
-      updatedAt: now,
-      lastOpenedAt: now,
-      isShared: false,
-      sha256Seal: undefined,
-      pdfBytes: cloneBuffer(doc.pdfBytes),
-      basePdfBytes: doc.basePdfBytes ? cloneBuffer(doc.basePdfBytes) : undefined,
-      editorState: doc.editorState ? structuredClone(doc.editorState) : undefined,
-      versions: [
-        {
-          id: `ver_${now}`,
-          timestamp: now,
-          note: 'Duplicated document',
-          sizeBytes: doc.sizeBytes,
-          pdfBytes: cloneBuffer(doc.pdfBytes),
-          editorState: doc.editorState ? structuredClone(doc.editorState) : undefined,
-        },
-      ],
-    };
-    await upsertDoc(copy);
+    try {
+      const now = Date.now();
+      const copy: DocumentRecord = {
+        ...doc,
+        id: `doc_dup_${now}`,
+        name: doc.name.replace(/\.pdf$/i, '') + ' (Copy).pdf',
+        createdAt: now,
+        updatedAt: now,
+        lastOpenedAt: now,
+        isShared: false,
+        sha256Seal: undefined,
+        pdfBytes: cloneBuffer(doc.pdfBytes),
+        basePdfBytes: doc.basePdfBytes ? cloneBuffer(doc.basePdfBytes) : undefined,
+        editorState: doc.editorState ? structuredClone(doc.editorState) : undefined,
+        versions: [
+          {
+            id: `ver_${now}`,
+            timestamp: now,
+            note: 'Duplicated document',
+            sizeBytes: doc.sizeBytes,
+            pdfBytes: cloneBuffer(doc.pdfBytes),
+            editorState: doc.editorState ? structuredClone(doc.editorState) : undefined,
+          },
+        ],
+      };
+      await upsertDoc(copy);
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to duplicate document.',
+        variant: 'error',
+      });
+    }
   };
 
   const handleDeleteForever = async (id: string) => {
-    await deleteDocumentForever(id);
-    setDocs((prev) => prev.filter((d) => d.id !== id));
+    try {
+      await deleteDocumentForever(id);
+      setDocs((prev) => prev.filter((d) => d.id !== id));
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to delete document.',
+        variant: 'error',
+      });
+    }
   };
 
   const handleEmptyTrash = async () => {
-    const trashed = docs.filter((d) => d.isTrashed);
-    for (const d of trashed) {
-      await deleteDocumentForever(d.id);
+    try {
+      const trashed = docs.filter((d) => d.isTrashed);
+      for (const d of trashed) {
+        await deleteDocumentForever(d.id);
+      }
+      setDocs((prev) => prev.filter((d) => !d.isTrashed));
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to empty Trash.',
+        variant: 'error',
+      });
     }
-    setDocs((prev) => prev.filter((d) => !d.isTrashed));
   };
 
   const handleDeleteAllFiles = async () => {
-    await deleteAllDocuments();
-    setDocs([]);
+    try {
+      await deleteAllDocuments();
+      setDocs([]);
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to clear Vault files.',
+        variant: 'error',
+      });
+    }
   };
 
   const handleCreateFolder = async (name: string, color = '#2563EB') => {
-    const folder: FolderRecord = {
-      id: `fld_${Date.now()}`,
-      name,
-      createdAt: Date.now(),
-      color,
-    };
-    await saveFolder(folder);
-    setFolders((prev) => [...prev, folder]);
+    try {
+      const folder: FolderRecord = {
+        id: `fld_${Date.now()}`,
+        name,
+        createdAt: Date.now(),
+        color,
+      };
+      await saveFolder(folder);
+      setFolders((prev) => [...prev, folder]);
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to create folder.',
+        variant: 'error',
+      });
+    }
   };
 
   const handleUpdateFolder = async (folder: FolderRecord) => {
-    await saveFolder(folder);
-    setFolders((prev) => prev.map((f) => (f.id === folder.id ? folder : f)));
+    try {
+      await saveFolder(folder);
+      setFolders((prev) => prev.map((f) => (f.id === folder.id ? folder : f)));
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to update folder.',
+        variant: 'error',
+      });
+    }
   };
 
   const handleDeleteFolder = async (folderId: string) => {
-    await deleteFolder(folderId);
-    setFolders((prev) => prev.filter((f) => f.id !== folderId));
-    const affected = docs.filter((d) => d.folderId === folderId);
-    for (const d of affected) {
-      await upsertDoc({ ...d, folderId: null, updatedAt: Date.now() });
+    try {
+      await deleteFolder(folderId);
+      setFolders((prev) => prev.filter((f) => f.id !== folderId));
+      const affected = docs.filter((d) => d.folderId === folderId);
+      for (const d of affected) {
+        await upsertDoc({ ...d, folderId: null, updatedAt: Date.now() });
+      }
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to delete folder.',
+        variant: 'error',
+      });
     }
   };
 
@@ -816,9 +921,9 @@ export default function App() {
   };
 
   const openDocumentInViewer = async (doc: DocumentRecord) => {
-    const touched = { ...doc, lastOpenedAt: Date.now() };
-    await upsertDoc(touched);
     openWorkspaceInTab({ type: 'viewer', docId: doc.id }, doc.name);
+    const touched = { ...doc, lastOpenedAt: Date.now() };
+    void upsertDoc(touched).catch(() => {});
   };
 
   const handleOpenRecentDiskFile = async (filePath: string) => {
@@ -920,47 +1025,49 @@ export default function App() {
   }, [activeTabId]);
 
   // Global desktop keyboard accelerators (Ctrl+O, Ctrl+N, Ctrl+K, Ctrl+D, Ctrl+W, Ctrl+Tab, Ctrl+,, Ctrl+1)
+  keydownHandlerRef.current = (e: KeyboardEvent) => {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    const key = e.key.toLowerCase();
+    if (key === 'o') {
+      e.preventDefault();
+      void handleOpenPdfFromDesktopOrPicker('viewer');
+    } else if (key === 'n' && !e.shiftKey) {
+      e.preventDefault();
+      setCreatorTemplateHtml(undefined);
+      openWorkspaceInTab({ type: 'wordCreator' });
+    } else if (key === 'k') {
+      e.preventDefault();
+      setShowCommandPalette((v) => !v);
+    } else if (key === 'd' && workspace.type !== 'none') {
+      e.preventDefault();
+      setShowPropertiesModal(true);
+    } else if (key === 'w' && activeTabId) {
+      e.preventDefault();
+      handleCloseDocumentTab(activeTabId);
+    } else if (e.key === 'Tab' && openTabs.length > 1) {
+      e.preventDefault();
+      const curIdx = openTabs.findIndex((tab) => tab.id === activeTabId);
+      const dir = e.shiftKey ? -1 : 1;
+      const nextIdx =
+        curIdx === -1
+          ? 0
+          : (curIdx + dir + openTabs.length) % openTabs.length;
+      handleSelectDocumentTab(openTabs[nextIdx].id);
+    } else if (e.key === ',') {
+      e.preventDefault();
+      handleCloseAllTabsToHome();
+      setActiveTab('settings');
+    } else if (key === '1' && workspace.type !== 'none') {
+      e.preventDefault();
+      dispatchWorkspaceCommand('fitWidth');
+    }
+  };
+
   useEffect(() => {
-    const onGlobalKeyDown = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey)) return;
-      const key = e.key.toLowerCase();
-      if (key === 'o') {
-        e.preventDefault();
-        void handleOpenPdfFromDesktopOrPicker('viewer');
-      } else if (key === 'n' && !e.shiftKey) {
-        e.preventDefault();
-        setCreatorTemplateHtml(undefined);
-        openWorkspaceInTab({ type: 'wordCreator' });
-      } else if (key === 'k') {
-        e.preventDefault();
-        setShowCommandPalette((v) => !v);
-      } else if (key === 'd' && workspace.type !== 'none') {
-        e.preventDefault();
-        setShowPropertiesModal(true);
-      } else if (key === 'w' && activeTabId) {
-        e.preventDefault();
-        handleCloseDocumentTab(activeTabId);
-      } else if (e.key === 'Tab' && openTabs.length > 1) {
-        e.preventDefault();
-        const curIdx = openTabs.findIndex((tab) => tab.id === activeTabId);
-        const dir = e.shiftKey ? -1 : 1;
-        const nextIdx =
-          curIdx === -1
-            ? 0
-            : (curIdx + dir + openTabs.length) % openTabs.length;
-        handleSelectDocumentTab(openTabs[nextIdx].id);
-      } else if (e.key === ',') {
-        e.preventDefault();
-        handleCloseAllTabsToHome();
-        setActiveTab('settings');
-      } else if (key === '1' && workspace.type !== 'none') {
-        e.preventDefault();
-        dispatchWorkspaceCommand('fitWidth');
-      }
-    };
-    window.addEventListener('keydown', onGlobalKeyDown);
-    return () => window.removeEventListener('keydown', onGlobalKeyDown);
-  });
+    const listener = (e: KeyboardEvent) => keydownHandlerRef.current(e);
+    window.addEventListener('keydown', listener);
+    return () => window.removeEventListener('keydown', listener);
+  }, []);
 
   const navItems: Array<{ id: NavTab; label: string; icon: React.ReactNode }> = [
     { id: 'home', label: t.nav.home, icon: <Home className="w-5 h-5" /> },
@@ -1339,18 +1446,28 @@ export default function App() {
         </div>
       )}
 
-      {/* Active Full-Screen Workspaces (Lazy-Loaded) */}
+      {/* Active Full-Screen Workspaces (Lazy-Loaded + Error Boundary Protected) */}
       {workspace.type !== 'none' && (
-        <Suspense
-          fallback={
-            <div className="fixed inset-x-0 bottom-[var(--pm-desktop-bottom,0px)] top-[var(--pm-desktop-top,0px)] z-50 flex flex-col items-center justify-center gap-3 bg-[#0A0F1A]/90 backdrop-blur-sm text-white">
-              <Loader2 className="w-8 h-8 animate-spin text-[#3B82F6]" />
-              <span className="text-xs font-semibold tracking-wide">
-                {settings.language === 'bn' ? 'ওয়ার্কস্পেস লোড হচ্ছে...' : 'Loading workspace...'}
-              </span>
-            </div>
-          }
+        <AppErrorBoundary
+          language={settings.language}
+          onResetWorkspace={() => {
+            if (activeTabId) {
+              handleCloseDocumentTab(activeTabId, true);
+            } else {
+              handleCloseAllTabsToHome();
+            }
+          }}
         >
+          <Suspense
+            fallback={
+              <div className="fixed inset-x-0 bottom-[var(--pm-desktop-bottom,0px)] top-[var(--pm-desktop-top,0px)] z-50 flex flex-col items-center justify-center gap-3 bg-[#0A0F1A]/90 backdrop-blur-sm text-white">
+                <Loader2 className="w-8 h-8 animate-spin text-[#3B82F6]" />
+                <span className="text-xs font-semibold tracking-wide">
+                  {settings.language === 'bn' ? 'ওয়ার্কস্পেস লোড হচ্ছে...' : 'Loading workspace...'}
+                </span>
+              </div>
+            }
+          >
           {workspace.type === 'viewer' && activeDocForWorkspace && (
             <PdfViewerView
               key={activeDocForWorkspace.id}
@@ -1529,7 +1646,7 @@ export default function App() {
               preselectedDocId={workspace.preselectedDocId}
               onClose={() => {
                 if (activeTabId) {
-                  handleCloseDocumentTab(activeTabId);
+                  handleCloseDocumentTab(activeTabId, true);
                 } else {
                   handleCloseAllTabsToHome();
                 }
@@ -1542,6 +1659,7 @@ export default function App() {
             />
           )}
         </Suspense>
+        </AppErrorBoundary>
       )}
 
       {/* Document Picker Modal for Edit PDF / Sign / Organize Pages */}
@@ -1768,6 +1886,49 @@ export default function App() {
           setPendingPickMode(mode);
         }}
       />
+      {/* Unsaved Tab Close Confirmation Dialog */}
+      {pendingCloseTabId && (
+        <div
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+          onClick={() => setPendingCloseTabId(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-2xl bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] p-5 shadow-2xl space-y-4"
+          >
+            <div className="space-y-1.5">
+              <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                {settings.language === 'bn' ? 'অসংরক্ষিত পরিবর্তন রয়েছে' : 'Unsaved Changes'}
+              </h3>
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                {settings.language === 'bn'
+                  ? 'এই ট্যাবে অসংরক্ষিত পরিবর্তন রয়েছে। সেভ না করেই ট্যাবটি বন্ধ করতে চান?'
+                  : 'This document tab has unsaved changes. Close it without saving?'}
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingCloseTabId(null)}
+                className="min-h-[40px] px-4 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200"
+              >
+                {settings.language === 'bn' ? 'ফিরে যান' : 'Keep Editing'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const idToClose = pendingCloseTabId;
+                  setPendingCloseTabId(null);
+                  if (idToClose) handleCloseDocumentTab(idToClose, true);
+                }}
+                className="min-h-[40px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold"
+              >
+                {settings.language === 'bn' ? 'পরিবর্তন বাদ দিয়ে বন্ধ করুন' : 'Discard & Close'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

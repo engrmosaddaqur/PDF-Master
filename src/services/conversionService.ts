@@ -2,10 +2,13 @@ import {
   AlignmentType,
   BorderStyle,
   Document,
+  Footer,
+  Header,
   HeadingLevel,
   ImageRun,
   Packer,
   PageBreak,
+  PageNumber,
   Paragraph,
   ShadingType,
   Table,
@@ -18,7 +21,6 @@ import * as XLSX from 'xlsx';
 import mammoth from 'mammoth';
 import JSZip from 'jszip';
 import { PDFDocument, PDFFont, StandardFonts, rgb } from 'pdf-lib';
-import * as pdfjsLib from 'pdfjs-dist';
 import type { PdfFontFamily, WordPageSettings } from '../types';
 import {
   PAPER_DIMENSIONS,
@@ -33,69 +35,194 @@ import {
   renderPageToDataUrl,
   renderUnicodeTextPng,
 } from './pdfEngine';
-import { createOcrWorkerSession, type OcrWorkerSession } from './ocrService';
+import { createOcrWorkerSession, type OcrLanguage, type OcrWorkerSession } from './ocrService';
+import { renderHtmlToVectorPdf } from './desktopBridge';
+import {
+  detectRepeatingHeaderFooterTexts,
+  extractRichPdfLayout,
+  normalizeHeaderFooterKey,
+  type ExtractedPageImage,
+  type ExtractedPageLayout,
+  type ExtractedVectorLine,
+  type RichTextSpan,
+} from './pdfLayoutExtractor';
 
-export type ImageToPdfFitMode = 'a4-fit' | 'a4-fill' | 'auto';
+export type ImageToPdfFitMode = 'a4-fit' | 'a4-fill' | 'auto' | 'letter-fit';
+
+function requireConversionCanvas2d(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('2D canvas rendering context is unavailable.');
+  }
+  return ctx;
+}
+
+function decodeDataUrlBase64Bytes(dataUrl: string, label = 'encoded image'): Uint8Array {
+  const commaIdx = dataUrl.indexOf(',');
+  const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1).trim() : '';
+  if (!base64) {
+    throw new Error(`Invalid or empty ${label} payload.`);
+  }
+  const bin = atob(base64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export interface ImagesToPdfOptions {
+  fitMode?: ImageToPdfFitMode;
+  marginPt?: number;
+  quality?: number;
+  preserveOriginalEncoding?: boolean;
+}
 
 export interface PdfToDocxOptions {
   includeVisualOnScanned?: boolean;
   useOcr?: boolean;
   preservePageBreaks?: boolean;
+  layoutMode?: 'flowing' | 'exact';
+  ocrLang?: OcrLanguage;
 }
 
 export interface PdfToXlsxOptions {
   mergeSheets?: boolean;
   useOcr?: boolean;
+  tablesOnly?: boolean;
+  ocrLang?: OcrLanguage;
 }
 
 export interface PdfToPptxOptions {
   mode?: 'editable' | 'visual';
   useOcr?: boolean;
+  ocrLang?: OcrLanguage;
+}
+
+function isPngMagic(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  );
+}
+
+function isJpegMagic(bytes: Uint8Array): boolean {
+  return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+}
+
+function readJpegExifOrientation(bytes: Uint8Array): number {
+  if (!isJpegMagic(bytes) || bytes.length < 16) return 1;
+  let offset = 2;
+  while (offset + 4 < bytes.length) {
+    if (bytes[offset] !== 0xff) break;
+    const marker = bytes[offset + 1];
+    if (marker === 0xda || marker === 0xd9) break;
+    const segLen = (bytes[offset + 2] << 8) | bytes[offset + 3];
+    if (segLen < 2 || offset + 2 + segLen > bytes.length) break;
+    if (
+      marker === 0xe1 &&
+      offset + 10 < bytes.length &&
+      bytes[offset + 4] === 0x45 &&
+      bytes[offset + 5] === 0x78 &&
+      bytes[offset + 6] === 0x69 &&
+      bytes[offset + 7] === 0x66
+    ) {
+      const tiffStart = offset + 10;
+      const littleEndian = bytes[tiffStart] === 0x49 && bytes[tiffStart + 1] === 0x49;
+      const readU16 = (pos: number) =>
+        littleEndian
+          ? bytes[pos] | (bytes[pos + 1] << 8)
+          : (bytes[pos] << 8) | bytes[pos + 1];
+      const readU32 = (pos: number) =>
+        littleEndian
+          ? (bytes[pos] | (bytes[pos + 1] << 8) | (bytes[pos + 2] << 16) | (bytes[pos + 3] << 24)) >>> 0
+          : ((bytes[pos] << 24) | (bytes[pos + 1] << 16) | (bytes[pos + 2] << 8) | bytes[pos + 3]) >>> 0;
+      if (tiffStart + 8 <= bytes.length) {
+        const ifdOffset = readU32(tiffStart + 4);
+        const dirStart = tiffStart + ifdOffset;
+        if (dirStart + 2 <= bytes.length) {
+          const count = readU16(dirStart);
+          for (let i = 0; i < count; i++) {
+            const entry = dirStart + 2 + i * 12;
+            if (entry + 12 > bytes.length) break;
+            if (readU16(entry) === 0x0112) {
+              return readU16(entry + 8) || 1;
+            }
+          }
+        }
+      }
+      return 1;
+    }
+    offset += 2 + segLen;
+  }
+  return 1;
 }
 
 export async function imagesToPdf(
   files: File[],
-  options?: { fitMode?: ImageToPdfFitMode }
+  options?: ImagesToPdfOptions
 ): Promise<ArrayBuffer> {
+  if (!files || files.length === 0) {
+    throw new Error('Select at least one image file to convert to PDF.');
+  }
   const fitMode: ImageToPdfFitMode = options?.fitMode || 'a4-fit';
+  const quality = Math.max(0.6, Math.min(0.98, options?.quality ?? 0.92));
+  const preserveOriginal = options?.preserveOriginalEncoding ?? true;
   const doc = await PDFDocument.create();
+
   for (const file of files) {
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result as string);
-      reader.onerror = reject;
-      reader.readAsDataURL(file);
-    });
+    const rawBuf = await file.arrayBuffer();
+    const rawBytes = new Uint8Array(rawBuf);
+    const isPng = isPngMagic(rawBytes);
+    const isJpeg = isJpegMagic(rawBytes);
+    const exifOrientation = isJpeg ? readJpegExifOrientation(rawBytes) : 1;
 
-    // Normalize any image (webp/png/jpg) onto canvas so pdf-lib always embeds cleanly
-    const imgEl = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = reject;
-      img.src = dataUrl;
-    });
+    let embedded;
+    if (preserveOriginal && isPng) {
+      embedded = await doc.embedPng(rawBytes);
+    } else if (preserveOriginal && isJpeg && exifOrientation === 1) {
+      embedded = await doc.embedJpg(rawBytes);
+    } else {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as string);
+        reader.onerror = () => reject(new Error(`Unable to read image file "${file.name}".`));
+        reader.readAsDataURL(file);
+      });
 
-    const rawW = imgEl.naturalWidth || 800;
-    const rawH = imgEl.naturalHeight || 1000;
-    const maxDim = 2800;
-    const downScale = Math.max(rawW, rawH) > maxDim ? maxDim / Math.max(rawW, rawH) : 1;
+      const imgEl = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error(`Image "${file.name}" is corrupted or unsupported.`));
+        img.src = dataUrl;
+      });
 
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(rawW * downScale));
-    canvas.height = Math.max(1, Math.round(rawH * downScale));
-    const ctx = canvas.getContext('2d')!;
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(imgEl, 0, 0, canvas.width, canvas.height);
+      const rawW = imgEl.naturalWidth || 800;
+      const rawH = imgEl.naturalHeight || 1000;
+      const maxDim = 2800;
+      const downScale = Math.max(rawW, rawH) > maxDim ? maxDim / Math.max(rawW, rawH) : 1;
 
-    const jpgUrl = canvas.toDataURL('image/jpeg', 0.92);
-    canvas.width = 0;
-    canvas.height = 0;
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(rawW * downScale));
+      canvas.height = Math.max(1, Math.round(rawH * downScale));
+      let jpgUrl = '';
+      try {
+        const ctx = requireConversionCanvas2d(canvas);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(imgEl, 0, 0, canvas.width, canvas.height);
+        jpgUrl = canvas.toDataURL('image/jpeg', quality);
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
 
-    const bin = atob(jpgUrl.split(',')[1]);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const embedded = await doc.embedJpg(bytes);
+      const bytes = decodeDataUrlBase64Bytes(jpgUrl, file.name);
+      embedded = await doc.embedJpg(bytes);
+    }
 
     if (fitMode === 'auto') {
       const widthPt = 595.28;
@@ -104,11 +231,18 @@ export async function imagesToPdf(
       page.drawImage(embedded, { x: 0, y: 0, width: widthPt, height: heightPt });
     } else {
       const isLandscape = embedded.width > embedded.height * 1.05;
-      const pageW = isLandscape ? 841.89 : 595.28;
-      const pageH = isLandscape ? 595.28 : 841.89;
-      const margin = fitMode === 'a4-fit' ? 24 : 0;
-      const availW = pageW - margin * 2;
-      const availH = pageH - margin * 2;
+      const baseW = fitMode === 'letter-fit' ? 612 : 595.28;
+      const baseH = fitMode === 'letter-fit' ? 792 : 841.89;
+      const pageW = isLandscape ? baseH : baseW;
+      const pageH = isLandscape ? baseW : baseH;
+      const margin =
+        typeof options?.marginPt === 'number'
+          ? Math.max(0, options.marginPt)
+          : fitMode === 'a4-fill'
+          ? 0
+          : 24;
+      const availW = Math.max(40, pageW - margin * 2);
+      const availH = Math.max(40, pageH - margin * 2);
       const scale = Math.min(
         availW / Math.max(1, embedded.width),
         availH / Math.max(1, embedded.height)
@@ -131,26 +265,38 @@ export async function imagesToPdf(
 
 export async function pdfToImagesZip(
   pdfBytes: ArrayBuffer,
-  format: 'image/png' | 'image/jpeg' = 'image/png',
-  renderScale = 2
-): Promise<{ zipBuffer: ArrayBuffer; previewImages: string[] }> {
+  format: 'image/png' | 'image/jpeg' | 'image/webp' = 'image/png',
+  renderScale = 2,
+  options?: { quality?: number; pageNumbers?: number[] }
+): Promise<{ zipBuffer: ArrayBuffer; previewImages: string[]; renderedPages: number[] }> {
   const pdf = await getSharedPdfDocument(pdfBytes);
   const count = pdf.numPages;
 
+  const targetPages =
+    options?.pageNumbers && options.pageNumbers.length > 0
+      ? Array.from(
+          new Set(options.pageNumbers.filter((n) => Number.isInteger(n) && n >= 1 && n <= count))
+        ).sort((a, b) => a - b)
+      : Array.from({ length: count }, (_, i) => i + 1);
+
   const zip = new JSZip();
   const previewImages: string[] = [];
-  const ext = format === 'image/png' ? 'png' : 'jpg';
+  const renderedPages: number[] = [];
+  const ext = format === 'image/png' ? 'png' : format === 'image/webp' ? 'webp' : 'jpg';
+  const quality = options?.quality ?? 0.92;
 
-  for (let p = 1; p <= count; p++) {
-    const dataUrl = await renderPageToDataUrl(pdfBytes, p, renderScale, format);
+  for (let idx = 0; idx < targetPages.length; idx++) {
+    const p = targetPages[idx];
+    const dataUrl = await renderPageToDataUrl(pdfBytes, p, renderScale, format, quality);
     previewImages.push(dataUrl);
+    renderedPages.push(p);
     const base64 = dataUrl.split(',')[1];
     zip.file(`page-${String(p).padStart(3, '0')}.${ext}`, base64, { base64: true });
-    if (p % 6 === 0) await new Promise((r) => setTimeout(r, 0));
+    if (idx % 6 === 5) await new Promise((r) => setTimeout(r, 0));
   }
 
   const zipBuffer = await zip.generateAsync({ type: 'arraybuffer' });
-  return { zipBuffer, previewImages };
+  return { zipBuffer, previewImages, renderedPages };
 }
 
 export async function splitPdfPagesAsZip(
@@ -161,11 +307,16 @@ export async function splitPdfPagesAsZip(
   const src = await PDFDocument.load(cloneBuffer(pdfBytes), { ignoreEncryption: true });
   assertPdfNotEncrypted(src);
   const totalPages = src.getPageCount();
+  const validPages = Array.from(
+    new Set(pageNumbers1Based.filter((n) => Number.isInteger(n) && n >= 1 && n <= totalPages))
+  );
+  if (validPages.length === 0) {
+    throw new Error('No valid pages selected to split.');
+  }
   const zip = new JSZip();
   const cleanBase = baseName.replace(/\.pdf$/i, '') || 'document';
 
-  for (const pageNum of pageNumbers1Based) {
-    if (pageNum < 1 || pageNum > totalPages) continue;
+  for (const pageNum of validPages) {
     const singleDoc = await PDFDocument.create();
     const [copied] = await singleDoc.copyPages(src, [pageNum - 1]);
     singleDoc.addPage(copied);
@@ -178,18 +329,7 @@ export async function splitPdfPagesAsZip(
   return zip.generateAsync({ type: 'arraybuffer' });
 }
 
-interface PositionedSpan {
-  str: string;
-  x: number;
-  right: number;
-  baselineY: number;
-  topY: number;
-  width: number;
-  fontSize: number;
-  isBold: boolean;
-  isItalic: boolean;
-  fontTone: 'sans' | 'serif' | 'mono';
-}
+type PositionedSpan = RichTextSpan;
 
 interface RowCell {
   x: number;
@@ -224,7 +364,13 @@ type PageBlock =
       left: number;
       right: number;
       colWidths: number[];
-      rows: Array<Array<{ text: string; spans: PositionedSpan[]; isNumeric: boolean }>>;
+      rows: Array<Array<{ text: string; spans: PositionedSpan[]; isNumeric: boolean; fillHex?: string }>>;
+    }
+  | {
+      kind: 'image';
+      topY: number;
+      bottomY: number;
+      image: ExtractedPageImage;
     }
   | {
       kind: 'paragraph';
@@ -241,84 +387,20 @@ type PageBlock =
         italics: boolean;
         fontTone: 'sans' | 'serif' | 'mono';
         fontSize: number;
+        colorHex: string;
       }>;
     };
 
 async function extractVisualSpansPerPage(pdfBytes: ArrayBuffer): Promise<
   Array<{ pageNumber: number; width: number; height: number; spans: PositionedSpan[] }>
 > {
-  const pdf = await getSharedPdfDocument(pdfBytes);
-  const pages: Array<{ pageNumber: number; width: number; height: number; spans: PositionedSpan[] }> = [];
-
-  for (let p = 1; p <= pdf.numPages; p++) {
-    const page = await pdf.getPage(p);
-    const viewport = page.getViewport({ scale: 1 });
-    const tc = await page.getTextContent();
-    const stylesMap = (tc as unknown as { styles?: Record<string, { fontFamily?: string }> }).styles || {};
-    const spans: PositionedSpan[] = [];
-
-    for (const item of tc.items) {
-      if (!('str' in item) || !item.str || !item.str.trim()) continue;
-      const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
-      const scaleX = Math.hypot(tx[0], tx[1]);
-      const scaleY = Math.hypot(tx[2], tx[3]);
-      const fontSize = Math.max(5.5, Math.max(scaleX, scaleY));
-      const x = tx[4];
-      const baselineY = tx[5];
-      const width =
-        item.width && item.width > 0
-          ? item.width
-          : Math.max(4, item.str.length * fontSize * 0.48);
-
-      const styleEntry = item.fontName ? stylesMap[item.fontName] : undefined;
-      const combinedFontDesc = `${item.fontName || ''} ${styleEntry?.fontFamily || ''}`.toLowerCase();
-      const isBold =
-        combinedFontDesc.includes('bold') ||
-        combinedFontDesc.includes('black') ||
-        combinedFontDesc.includes('heavy') ||
-        combinedFontDesc.includes('semibold') ||
-        combinedFontDesc.includes('demi');
-      const isItalic =
-        combinedFontDesc.includes('italic') ||
-        combinedFontDesc.includes('oblique') ||
-        combinedFontDesc.includes('slant');
-      const fontTone: 'sans' | 'serif' | 'mono' =
-        combinedFontDesc.includes('courier') ||
-        combinedFontDesc.includes('mono') ||
-        combinedFontDesc.includes('consolas')
-          ? 'mono'
-          : combinedFontDesc.includes('times') ||
-            combinedFontDesc.includes('serif') ||
-            combinedFontDesc.includes('georgia') ||
-            combinedFontDesc.includes('cambria') ||
-            combinedFontDesc.includes('garamond')
-          ? 'serif'
-          : 'sans';
-
-      spans.push({
-        str: item.str,
-        x,
-        right: x + width,
-        baselineY,
-        topY: baselineY - fontSize * 0.85,
-        width,
-        fontSize,
-        isBold,
-        isItalic,
-        fontTone,
-      });
-    }
-
-    pages.push({
-      pageNumber: p,
-      width: viewport.width,
-      height: viewport.height,
-      spans,
-    });
-    if (p % 10 === 0) await new Promise((r) => setTimeout(r, 0));
-  }
-
-  return pages;
+  const rich = await extractRichPdfLayout(pdfBytes, { extractImages: false });
+  return rich.map((p) => ({
+    pageNumber: p.pageNumber,
+    width: p.width,
+    height: p.height,
+    spans: p.spans,
+  }));
 }
 
 function splitRowIntoCells(spans: PositionedSpan[]): RowCell[] {
@@ -508,6 +590,7 @@ function mergeSpansIntoStyledRuns(
   italics: boolean;
   fontTone: 'sans' | 'serif' | 'mono';
   fontSize: number;
+  colorHex: string;
 }> {
   const runs: Array<{
     text: string;
@@ -515,6 +598,7 @@ function mergeSpansIntoStyledRuns(
     italics: boolean;
     fontTone: 'sans' | 'serif' | 'mono';
     fontSize: number;
+    colorHex: string;
   }> = [];
   let lastRight = -Infinity;
 
@@ -542,6 +626,7 @@ function mergeSpansIntoStyledRuns(
       prev.bold === sp.isBold &&
       prev.italics === sp.isItalic &&
       prev.fontTone === sp.fontTone &&
+      prev.colorHex === sp.colorHex &&
       Math.abs(prev.fontSize - roundedFs) <= 0.8
     ) {
       prev.text += piece;
@@ -552,18 +637,52 @@ function mergeSpansIntoStyledRuns(
         italics: sp.isItalic,
         fontTone: sp.fontTone,
         fontSize: roundedFs,
+        colorHex: sp.colorHex || '1E293B',
       });
     }
   }
   return runs.filter((r) => r.text.length > 0);
 }
 
-function analyzePageBlocks(rows: ClusteredRow[], pageWidth: number): PageBlock[] {
+function buildColumnIntervalsWithLines(
+  multiCellRows: RowCell[][],
+  verticalLines: ExtractedVectorLine[] = []
+): ColInterval[] {
+  const cols = buildColumnIntervals(multiCellRows);
+  if (cols.length >= 2 || verticalLines.length === 0 || multiCellRows.length === 0) {
+    return cols;
+  }
+  // If vertical divider lines exist across the rows, split using unique vertical x coordinates
+  const xs = Array.from(
+    new Set(
+      verticalLines
+        .filter((l) => l.orientation === 'v' && Math.abs(l.y2 - l.y1) >= 24)
+        .map((l) => Math.round(l.x1))
+    )
+  ).sort((a, b) => a - b);
+  if (xs.length >= 3) {
+    const derived: ColInterval[] = [];
+    for (let i = 0; i < xs.length - 1; i++) {
+      if (xs[i + 1] - xs[i] >= 16) {
+        derived.push({ left: xs[i], right: xs[i + 1], center: (xs[i] + xs[i + 1]) / 2 });
+      }
+    }
+    if (derived.length >= 2) return derived;
+  }
+  return cols;
+}
+
+function analyzePageBlocks(
+  rows: ClusteredRow[],
+  pageWidth: number,
+  layout?: Pick<ExtractedPageLayout, 'lines' | 'rects'>
+): PageBlock[] {
   const blocks: PageBlock[] = [];
   let idx = 0;
+  const vLines = (layout?.lines || []).filter((l) => l.orientation === 'v');
+  const shadedRects = layout?.rects || [];
 
   while (idx < rows.length) {
-    // Try to detect a multi-row table starting at idx
     if (rows[idx].cells.length >= 2) {
       let endIdx = idx + 1;
       while (endIdx < rows.length) {
@@ -574,7 +693,6 @@ function analyzePageBlocks(rows: ClusteredRow[], pageWidth: number): PageBlock[]
           endIdx++;
           continue;
         }
-        // Allow a wrapped 1-cell continuation inside a table ONLY if next row returns to >= 2 cells quickly
         if (
           endIdx + 1 < rows.length &&
           rows[endIdx + 1].cells.length >= 2 &&
@@ -589,15 +707,30 @@ function analyzePageBlocks(rows: ClusteredRow[], pageWidth: number): PageBlock[]
       const candidateRows = rows.slice(idx, endIdx);
       const multiRows = candidateRows.filter((r) => r.cells.length >= 2);
       if (multiRows.length >= 2) {
-        const cols = buildColumnIntervals(multiRows.map((r) => r.cells));
+        const cols = buildColumnIntervalsWithLines(
+          multiRows.map((r) => r.cells),
+          vLines
+        );
         if (cols.length >= 2) {
           const tableRows = candidateRows.map((r) => {
-            const rowCells: Array<{ text: string; spans: PositionedSpan[]; isNumeric: boolean }> =
-              Array.from({ length: cols.length }, () => ({
-                text: '',
-                spans: [],
-                isNumeric: false,
-              }));
+            const matchingRect = shadedRects.find(
+              (rect) =>
+                rect.fillHex &&
+                r.avgY >= rect.y - 2 &&
+                r.avgY <= rect.y + rect.height + 2 &&
+                rect.width >= (cols[cols.length - 1].right - cols[0].left) * 0.4
+            );
+            const rowCells: Array<{
+              text: string;
+              spans: PositionedSpan[];
+              isNumeric: boolean;
+              fillHex?: string;
+            }> = Array.from({ length: cols.length }, () => ({
+              text: '',
+              spans: [],
+              isNumeric: false,
+              fillHex: matchingRect?.fillHex,
+            }));
             for (const c of r.cells) {
               const ci = matchCellToColumn(c, cols);
               const existing = rowCells[ci];
@@ -610,7 +743,7 @@ function analyzePageBlocks(rows: ClusteredRow[], pageWidth: number): PageBlock[]
 
           const totalSpanW = Math.max(120, cols[cols.length - 1].right - cols[0].left);
           const colWidths = cols.map((c) =>
-            Math.max(0.08, (Math.max(24, c.right - c.left) / totalSpanW))
+            Math.max(0.08, Math.max(24, c.right - c.left) / totalSpanW)
           );
 
           blocks.push({
@@ -628,18 +761,12 @@ function analyzePageBlocks(rows: ClusteredRow[], pageWidth: number): PageBlock[]
       }
     }
 
-    // Build reflowed paragraph from consecutive compatible text lines
     const paraRows: ClusteredRow[] = [rows[idx]];
     let j = idx + 1;
     while (j < rows.length) {
       const prev = paraRows[paraRows.length - 1];
       const next = rows[j];
-      // Stop before starting a multi-row table
-      if (
-        next.cells.length >= 2 &&
-        j + 1 < rows.length &&
-        rows[j + 1].cells.length >= 2
-      ) {
+      if (next.cells.length >= 2 && j + 1 < rows.length && rows[j + 1].cells.length >= 2) {
         break;
       }
       if (next.cells.length >= 3) break;
@@ -715,6 +842,55 @@ function analyzePageBlocks(rows: ClusteredRow[], pageWidth: number): PageBlock[]
   return blocks;
 }
 
+function buildFlowBlocksForPage(page: ExtractedPageLayout, spans: PositionedSpan[]): PageBlock[] {
+  if (page.columnGutterX !== null) {
+    const gx = page.columnGutterX;
+    const bannerTop: PositionedSpan[] = [];
+    const leftSpans: PositionedSpan[] = [];
+    const rightSpans: PositionedSpan[] = [];
+    const footerSpans: PositionedSpan[] = [];
+
+    const colTopMinY = spans
+      .filter((s) => s.width <= page.width * 0.48)
+      .reduce((m, s) => Math.min(m, s.topY), page.height);
+    const colBotMaxY = spans
+      .filter((s) => s.width <= page.width * 0.48)
+      .reduce((m, s) => Math.max(m, s.baselineY), 0);
+
+    for (const sp of spans) {
+      if (sp.width > page.width * 0.48) {
+        if (sp.baselineY <= colTopMinY + 24) bannerTop.push(sp);
+        else if (sp.topY >= colBotMaxY - 24) footerSpans.push(sp);
+        else leftSpans.push(sp);
+      } else if (sp.right <= gx + 4) {
+        leftSpans.push(sp);
+      } else {
+        rightSpans.push(sp);
+      }
+    }
+
+    const colBlocks = [
+      ...analyzePageBlocks(clusterSpansIntoRows(bannerTop, page.width), page.width, page),
+      ...analyzePageBlocks(clusterSpansIntoRows(leftSpans, page.width), page.width, page),
+      ...analyzePageBlocks(clusterSpansIntoRows(rightSpans, page.width), page.width, page),
+      ...analyzePageBlocks(clusterSpansIntoRows(footerSpans, page.width), page.width, page),
+    ];
+    return colBlocks;
+  }
+
+  const rows = clusterSpansIntoRows(spans, page.width);
+  const textBlocks = analyzePageBlocks(rows, page.width, page);
+  if (page.images.length === 0) return textBlocks;
+
+  const imageBlocks: PageBlock[] = page.images.map((image) => ({
+    kind: 'image',
+    topY: image.y,
+    bottomY: image.y + image.height,
+    image,
+  }));
+  return [...textBlocks, ...imageBlocks].sort((a, b) => a.topY - b.topY);
+}
+
 function mapToneToWordFont(tone: 'sans' | 'serif' | 'mono'): string {
   if (tone === 'serif') return 'Times New Roman';
   if (tone === 'mono') return 'Courier New';
@@ -737,13 +913,18 @@ export async function pdfToDocxBytes(
   const includeVisualOnScanned = options?.includeVisualOnScanned ?? true;
   const useOcr = options?.useOcr ?? false;
   const preservePageBreaks = options?.preservePageBreaks ?? true;
+  const layoutMode = options?.layoutMode ?? 'flowing';
+  const ocrLang: OcrLanguage = options?.ocrLang ?? 'eng+ben';
 
-  const pages = await extractVisualSpansPerPage(pdfBytes);
+  const pages = await extractRichPdfLayout(pdfBytes, { extractImages: true });
+  const { headerTexts, footerTexts } = detectRepeatingHeaderFooterTexts(pages);
 
-  // Estimate dominant body font size across document for heading classification
   const allFontSizes: number[] = [];
   let extractedChars = 0;
   let ocrUsed = false;
+  let detectedHeaderLabel = '';
+  let detectedFooterLabel = '';
+
   for (const pg of pages) {
     for (const sp of pg.spans) {
       extractedChars += sp.str.trim().length;
@@ -765,14 +946,28 @@ export async function pdfToDocxBytes(
         children.push(new Paragraph({ children: [new PageBreak()] }));
       }
 
-      const rows = clusterSpansIntoRows(page.spans, page.width);
-      if (rows.length === 0) {
-        // Scanned or image-only PDF page: embed high-res visual image + optional OCR text
+      // Separate repeating running header/footer bands cleanly on multi-page docs
+      const bodySpans = page.spans.filter((sp) => {
+        const key = normalizeHeaderFooterKey(sp.str);
+        if (sp.baselineY <= page.height * 0.1 && headerTexts.has(key)) {
+          if (!detectedHeaderLabel) detectedHeaderLabel = sp.str.trim();
+          return false;
+        }
+        if (sp.topY >= page.height * 0.9 && footerTexts.has(key)) {
+          if (!detectedFooterLabel && !/^\d+$/.test(sp.str.trim())) {
+            detectedFooterLabel = sp.str.trim();
+          }
+          return false;
+        }
+        return true;
+      });
+
+      if (bodySpans.length === 0 && page.images.length === 0) {
         if (useOcr) {
           const canvas = document.createElement('canvas');
           try {
             if (!ocrSession) {
-              ocrSession = await createOcrWorkerSession('eng+ben');
+              ocrSession = await createOcrWorkerSession(ocrLang);
             }
             await renderPageToCanvas(pdfBytes, page.pageNumber, canvas, 2);
             const ocrText = await ocrSession.recognize(canvas);
@@ -806,30 +1001,43 @@ export async function pdfToDocxBytes(
           }
         }
 
-      if (includeVisualOnScanned) {
-        try {
-          const imgUrl = await renderPageToDataUrl(pdfBytes, page.pageNumber, 2, 'image/jpeg');
-          const { width, height } = await measureImageDataUrlSize(imgUrl);
-          const targetW = 580;
-          const targetH = Math.min(760, Math.round((height / Math.max(1, width)) * targetW));
-          children.push(
-            new Paragraph({
-              alignment: AlignmentType.CENTER,
-              children: [
-                new ImageRun({
-                  data: uint8ArrayFromDataUrl(imgUrl),
-                  transformation: { width: targetW, height: targetH },
-                  type: 'jpg',
-                }),
-              ],
-            })
-          );
-        } catch {
+        if (includeVisualOnScanned) {
+          try {
+            const imgUrl = await renderPageToDataUrl(pdfBytes, page.pageNumber, 2, 'image/jpeg');
+            const { width, height } = await measureImageDataUrlSize(imgUrl);
+            const targetW = 580;
+            const targetH = Math.min(760, Math.round((height / Math.max(1, width)) * targetW));
+            children.push(
+              new Paragraph({
+                alignment: AlignmentType.CENTER,
+                children: [
+                  new ImageRun({
+                    data: uint8ArrayFromDataUrl(imgUrl),
+                    transformation: { width: targetW, height: targetH },
+                    type: 'jpg',
+                  }),
+                ],
+              })
+            );
+          } catch {
+            children.push(
+              new Paragraph({
+                children: [
+                  new TextRun({
+                    text: `(Page ${page.pageNumber}: Scanned graphic page)`,
+                    italics: true,
+                    color: '64748B',
+                  }),
+                ],
+              })
+            );
+          }
+        } else if (!useOcr) {
           children.push(
             new Paragraph({
               children: [
                 new TextRun({
-                  text: `(Page ${page.pageNumber}: Scanned graphic page)`,
+                  text: `(Page ${page.pageNumber}: No extractable text — enable OCR or visual fallback for scanned pages)`,
                   italics: true,
                   color: '64748B',
                 }),
@@ -837,176 +1045,213 @@ export async function pdfToDocxBytes(
             })
           );
         }
-      } else if (!useOcr) {
-        children.push(
-          new Paragraph({
-            children: [
-              new TextRun({
-                text: `(Page ${page.pageNumber}: No extractable text — enable OCR or visual fallback for scanned pages)`,
-                italics: true,
-                color: '64748B',
-              }),
-            ],
-          })
-        );
-      }
-      continue;
-    }
-
-    const blocks = analyzePageBlocks(rows, page.width);
-    if (pageIdx === 0 && blocks.length > 0 && blocks[0].kind === 'paragraph' && blocks[0].fontSize < bodySize * 1.35) {
-      children.push(
-        new Paragraph({
-          text: cleanDocTitle,
-          heading: HeadingLevel.HEADING_1,
-          spacing: { after: 180 },
-        })
-      );
-    }
-
-    for (const blk of blocks) {
-      if (blk.kind === 'table') {
-        const totalDxa = 9360;
-        const colSum = blk.colWidths.reduce((s, w) => s + w, 0) || 1;
-        const dxaWidths = blk.colWidths.map((w) => Math.max(600, Math.round((w / colSum) * totalDxa)));
-
-        const tableRows = blk.rows.map((r, rIdx) => {
-          const isHeader = rIdx === 0;
-          const fillColor = isHeader ? 'EFF6FF' : rIdx % 2 === 1 ? 'FFFFFF' : 'F8FAFC';
-
-          return new TableRow({
-            tableHeader: isHeader,
-            children: r.map((cell, cIdx) => {
-              const cellRuns = cell.spans.length
-                ? mergeSpansIntoStyledRuns(cell.spans).map(
-                    (run) =>
-                      new TextRun({
-                        text: run.text,
-                        bold: isHeader || run.bold,
-                        italics: run.italics,
-                        font: mapToneToWordFont(run.fontTone),
-                        size: Math.max(16, Math.min(28, Math.round(run.fontSize * 2))),
-                        color: isHeader ? '142B4A' : '1E293B',
-                      })
-                  )
-                : [
-                    new TextRun({
-                      text: cell.text || ' ',
-                      bold: isHeader,
-                      font: 'Calibri',
-                      size: 20,
-                      color: isHeader ? '142B4A' : '1E293B',
-                    }),
-                  ];
-
-              return new TableCell({
-                width: { size: dxaWidths[cIdx] || 1500, type: WidthType.DXA },
-                shading: { fill: fillColor, type: ShadingType.CLEAR },
-                margins: { top: 80, bottom: 80, left: 110, right: 110 },
-                borders: {
-                  top: { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' },
-                  bottom: { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' },
-                  left: { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' },
-                  right: { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' },
-                },
-                children: [
-                  new Paragraph({
-                    alignment: cell.isNumeric && !isHeader ? AlignmentType.RIGHT : AlignmentType.LEFT,
-                    spacing: { after: 0, before: 0 },
-                    children: cellRuns,
-                  }),
-                ],
-              });
-            }),
-          });
-        });
-
-        children.push(
-          new Table({
-            width: { size: totalDxa, type: WidthType.DXA },
-            rows: tableRows,
-          })
-        );
-        children.push(new Paragraph({ spacing: { after: 100 }, text: '' }));
         continue;
       }
 
-      const plainText = blk.runs.map((r) => r.text).join('').trim();
-      if (!plainText) continue;
+      const blocks =
+        layoutMode === 'exact'
+          ? [
+              ...analyzePageBlocks(clusterSpansIntoRows(bodySpans, page.width), page.width, page),
+              ...page.images.map(
+                (image): PageBlock => ({
+                  kind: 'image',
+                  topY: image.y,
+                  bottomY: image.y + image.height,
+                  image,
+                })
+              ),
+            ].sort((a, b) => a.topY - b.topY)
+          : buildFlowBlocksForPage(page, bodySpans);
 
-      const alignEnum =
-        blk.align === 'center'
-          ? AlignmentType.CENTER
-          : blk.align === 'right'
-          ? AlignmentType.RIGHT
-          : AlignmentType.LEFT;
-
-      const allBold = blk.runs.every((r) => r.bold || !r.text.trim());
-      const isMajorHeading = blk.fontSize >= bodySize * 1.48 && plainText.length <= 130;
-      const isSubHeading =
-        (blk.fontSize >= bodySize * 1.18 || (allBold && plainText.length <= 85 && !blk.isList)) &&
-        plainText.length <= 130;
-
-      if (isMajorHeading) {
+      if (
+        pageIdx === 0 &&
+        blocks.length > 0 &&
+        blocks[0].kind === 'paragraph' &&
+        blocks[0].fontSize < bodySize * 1.35
+      ) {
         children.push(
           new Paragraph({
-            heading: HeadingLevel.HEADING_2,
-            alignment: alignEnum,
-            spacing: { before: 160, after: 100 },
-            children: blk.runs.map(
-              (r) =>
-                new TextRun({
-                  text: r.text,
-                  bold: true,
-                  italics: r.italics,
-                  font: mapToneToWordFont(r.fontTone),
-                  size: Math.max(24, Math.min(48, Math.round(r.fontSize * 2))),
-                  color: '142B4A',
-                })
-            ),
-          })
-        );
-      } else if (isSubHeading) {
-        children.push(
-          new Paragraph({
-            heading: HeadingLevel.HEADING_3,
-            alignment: alignEnum,
-            spacing: { before: 120, after: 80 },
-            children: blk.runs.map(
-              (r) =>
-                new TextRun({
-                  text: r.text,
-                  bold: true,
-                  italics: r.italics,
-                  font: mapToneToWordFont(r.fontTone),
-                  size: Math.max(20, Math.min(36, Math.round(r.fontSize * 2))),
-                  color: '1E293B',
-                })
-            ),
-          })
-        );
-      } else {
-        children.push(
-          new Paragraph({
-            alignment: alignEnum,
-            indent: blk.isList ? { left: 360, hanging: 180 } : undefined,
-            spacing: { after: 110, line: 276 },
-            children: blk.runs.map(
-              (r) =>
-                new TextRun({
-                  text: r.text,
-                  bold: r.bold,
-                  italics: r.italics,
-                  font: mapToneToWordFont(r.fontTone),
-                  size: Math.max(16, Math.min(32, Math.round(r.fontSize * 2))),
-                  color: '1E293B',
-                })
-            ),
+            text: cleanDocTitle,
+            heading: HeadingLevel.HEADING_1,
+            spacing: { after: 180 },
           })
         );
       }
+
+      for (const blk of blocks) {
+        if (blk.kind === 'image') {
+          try {
+            const imgData = uint8ArrayFromDataUrl(blk.image.dataUrl);
+            const maxImgW = 520;
+            const scale = blk.image.width > maxImgW ? maxImgW / blk.image.width : 1;
+            const drawW = Math.max(48, Math.round(blk.image.width * scale * 1.25));
+            const drawH = Math.max(36, Math.round(blk.image.height * scale * 1.25));
+            children.push(
+              new Paragraph({
+                alignment:
+                  blk.image.x > page.width * 0.2 ? AlignmentType.CENTER : AlignmentType.LEFT,
+                spacing: { before: 80, after: 120 },
+                children: [
+                  new ImageRun({
+                    data: imgData,
+                    transformation: { width: Math.min(560, drawW), height: Math.min(680, drawH) },
+                    type: 'jpg',
+                  }),
+                ],
+              })
+            );
+          } catch {
+            // Skip invalid image
+          }
+          continue;
+        }
+
+        if (blk.kind === 'table') {
+          const totalDxa = 9360;
+          const colSum = blk.colWidths.reduce((s, w) => s + w, 0) || 1;
+          const dxaWidths = blk.colWidths.map((w) =>
+            Math.max(600, Math.round((w / colSum) * totalDxa))
+          );
+
+          const tableRows = blk.rows.map((r, rIdx) => {
+            const isHeader = rIdx === 0;
+            const defaultFill = isHeader ? 'EFF6FF' : rIdx % 2 === 1 ? 'FFFFFF' : 'F8FAFC';
+
+            return new TableRow({
+              tableHeader: isHeader,
+              children: r.map((cell, cIdx) => {
+                const fillColor = cell.fillHex || defaultFill;
+                const cellRuns = cell.spans.length
+                  ? mergeSpansIntoStyledRuns(cell.spans).map(
+                      (run) =>
+                        new TextRun({
+                          text: run.text,
+                          bold: isHeader || run.bold,
+                          italics: run.italics,
+                          font: mapToneToWordFont(run.fontTone),
+                          size: Math.max(16, Math.min(28, Math.round(run.fontSize * 2))),
+                          color: run.colorHex !== '1E293B' ? run.colorHex : isHeader ? '142B4A' : '1E293B',
+                        })
+                    )
+                  : [
+                      new TextRun({
+                        text: cell.text || ' ',
+                        bold: isHeader,
+                        font: 'Calibri',
+                        size: 20,
+                        color: isHeader ? '142B4A' : '1E293B',
+                      }),
+                    ];
+
+                return new TableCell({
+                  width: { size: dxaWidths[cIdx] || 1500, type: WidthType.DXA },
+                  shading: { fill: fillColor, type: ShadingType.CLEAR },
+                  margins: { top: 80, bottom: 80, left: 110, right: 110 },
+                  borders: {
+                    top: { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' },
+                    bottom: { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' },
+                    left: { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' },
+                    right: { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' },
+                  },
+                  children: [
+                    new Paragraph({
+                      alignment:
+                        cell.isNumeric && !isHeader ? AlignmentType.RIGHT : AlignmentType.LEFT,
+                      spacing: { after: 0, before: 0 },
+                      children: cellRuns,
+                    }),
+                  ],
+                });
+              }),
+            });
+          });
+
+          children.push(
+            new Table({
+              width: { size: totalDxa, type: WidthType.DXA },
+              rows: tableRows,
+            })
+          );
+          children.push(new Paragraph({ spacing: { after: 100 }, text: '' }));
+          continue;
+        }
+
+        const plainText = blk.runs.map((r) => r.text).join('').trim();
+        if (!plainText) continue;
+
+        const alignEnum =
+          blk.align === 'center'
+            ? AlignmentType.CENTER
+            : blk.align === 'right'
+            ? AlignmentType.RIGHT
+            : AlignmentType.LEFT;
+
+        const allBold = blk.runs.every((r) => r.bold || !r.text.trim());
+        const isMajorHeading = blk.fontSize >= bodySize * 1.48 && plainText.length <= 130;
+        const isSubHeading =
+          (blk.fontSize >= bodySize * 1.18 || (allBold && plainText.length <= 85 && !blk.isList)) &&
+          plainText.length <= 130;
+
+        if (isMajorHeading) {
+          children.push(
+            new Paragraph({
+              heading: HeadingLevel.HEADING_2,
+              alignment: alignEnum,
+              spacing: { before: 160, after: 100 },
+              children: blk.runs.map(
+                (r) =>
+                  new TextRun({
+                    text: r.text,
+                    bold: true,
+                    italics: r.italics,
+                    font: mapToneToWordFont(r.fontTone),
+                    size: Math.max(24, Math.min(48, Math.round(r.fontSize * 2))),
+                    color: r.colorHex !== '1E293B' ? r.colorHex : '142B4A',
+                  })
+              ),
+            })
+          );
+        } else if (isSubHeading) {
+          children.push(
+            new Paragraph({
+              heading: HeadingLevel.HEADING_3,
+              alignment: alignEnum,
+              spacing: { before: 120, after: 80 },
+              children: blk.runs.map(
+                (r) =>
+                  new TextRun({
+                    text: r.text,
+                    bold: true,
+                    italics: r.italics,
+                    font: mapToneToWordFont(r.fontTone),
+                    size: Math.max(20, Math.min(36, Math.round(r.fontSize * 2))),
+                    color: r.colorHex || '1E293B',
+                  })
+              ),
+            })
+          );
+        } else {
+          children.push(
+            new Paragraph({
+              alignment: alignEnum,
+              indent: blk.isList ? { left: 360, hanging: 180 } : undefined,
+              spacing: { after: 110, line: 276 },
+              children: blk.runs.map(
+                (r) =>
+                  new TextRun({
+                    text: r.text,
+                    bold: r.bold,
+                    italics: r.italics,
+                    font: mapToneToWordFont(r.fontTone),
+                    size: Math.max(16, Math.min(32, Math.round(r.fontSize * 2))),
+                    color: r.colorHex || '1E293B',
+                  })
+              ),
+            })
+          );
+        }
+      }
     }
-  }
   } finally {
     await ocrSession?.terminate().catch(() => {});
   }
@@ -1020,6 +1265,54 @@ export async function pdfToDocxBytes(
           page: {
             margin: { top: 1080, bottom: 1080, left: 1080, right: 1080 },
           },
+        },
+        ...(detectedHeaderLabel
+          ? {
+              headers: {
+                default: new Header({
+                  children: [
+                    new Paragraph({
+                      alignment: AlignmentType.RIGHT,
+                      children: [
+                        new TextRun({
+                          text: detectedHeaderLabel,
+                          font: 'Calibri',
+                          size: 18,
+                          color: '64748B',
+                        }),
+                      ],
+                    }),
+                  ],
+                }),
+              },
+            }
+          : {}),
+        footers: {
+          default: new Footer({
+            children: [
+              new Paragraph({
+                alignment: AlignmentType.RIGHT,
+                children: [
+                  ...(detectedFooterLabel
+                    ? [
+                        new TextRun({
+                          text: `${detectedFooterLabel}   `,
+                          font: 'Calibri',
+                          size: 18,
+                          color: '64748B',
+                        }),
+                      ]
+                    : []),
+                  new TextRun({
+                    children: ['Page ', PageNumber.CURRENT, ' of ', PageNumber.TOTAL_PAGES],
+                    font: 'Calibri',
+                    size: 18,
+                    color: '64748B',
+                  }),
+                ],
+              }),
+            ],
+          }),
         },
         children,
       },
@@ -1041,6 +1334,38 @@ function parseExcelCellValue(raw: string): ParsedExcelCell {
   // Preserve phone numbers / IDs with leading zeros like "017123456" as text
   if (/^0\d+$/.test(trimmed)) return { value: trimmed };
 
+  // ISO dates YYYY-MM-DD -> Excel serial date with date numFmt
+  const isoDateMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (isoDateMatch) {
+    const y = Number(isoDateMatch[1]);
+    const m = Number(isoDateMatch[2]);
+    const d = Number(isoDateMatch[3]);
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      const utcMs = Date.UTC(y, m - 1, d);
+      const excelSerial = Math.round((utcMs - Date.UTC(1899, 11, 30)) / 86400000);
+      if (Number.isFinite(excelSerial) && excelSerial > 0) {
+        return { value: excelSerial, numFmt: 'yyyy-mm-dd' };
+      }
+    }
+  }
+
+  // DD/MM/YYYY or DD-MM-YYYY
+  const slashDateMatch = trimmed.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+  if (slashDateMatch) {
+    const a = Number(slashDateMatch[1]);
+    const b = Number(slashDateMatch[2]);
+    const y = Number(slashDateMatch[3]);
+    const month = b <= 12 && a > 12 ? b : a <= 12 ? a : b;
+    const day = b <= 12 && a > 12 ? a : a <= 12 ? b : a;
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && y >= 1900 && y <= 2100) {
+      const utcMs = Date.UTC(y, month - 1, day);
+      const excelSerial = Math.round((utcMs - Date.UTC(1899, 11, 30)) / 86400000);
+      if (Number.isFinite(excelSerial) && excelSerial > 0) {
+        return { value: excelSerial, numFmt: 'yyyy-mm-dd' };
+      }
+    }
+  }
+
   // Percentage: e.g. "12.5%" or "-4%"
   const pctMatch = trimmed.match(/^(-?\d+(?:\.\d+)?)\s*%$/);
   if (pctMatch) {
@@ -1049,7 +1374,9 @@ function parseExcelCellValue(raw: string): ParsedExcelCell {
   }
 
   // Parenthesized accounting negative e.g. "(1,234.50)" or "($1,234.50)"
-  const parenNeg = trimmed.match(/^\(\s*([$€£₹৳])?\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*\)$/);
+  const parenNeg = trimmed.match(
+    /^\(\s*([$€£₹৳])?\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*\)$/
+  );
   if (parenNeg) {
     const n = Number(parenNeg[2].replace(/,/g, ''));
     if (Number.isFinite(n)) {
@@ -1061,7 +1388,9 @@ function parseExcelCellValue(raw: string): ParsedExcelCell {
   }
 
   // Currency values e.g. "$1,200.50", "৳ 500", "-$45.00"
-  const curMatch = trimmed.match(/^(-?)\s*([$€£₹৳])\s*(-?\d{1,3}(?:,\d{3})*(?:\.\d+)?|-?\d+(?:\.\d+)?)$/);
+  const curMatch = trimmed.match(
+    /^(-?)\s*([$€£₹৳])\s*(-?\d{1,3}(?:,\d{3})*(?:\.\d+)?|-?\d+(?:\.\d+)?)$/
+  );
   if (curMatch) {
     const sign = curMatch[1] === '-' || curMatch[3].startsWith('-') ? -1 : 1;
     const rawNum = curMatch[3].replace(/^-/, '').replace(/,/g, '');
@@ -1077,7 +1406,9 @@ function parseExcelCellValue(raw: string): ParsedExcelCell {
   // Comma-grouped integers/decimals
   if (/^-?\d{1,3}(,\d{3})+(\.\d+)?$/.test(trimmed)) {
     const n = Number(trimmed.replace(/,/g, ''));
-    if (Number.isFinite(n)) return { value: n, numFmt: trimmed.includes('.') ? '#,##0.00' : '#,##0' };
+    if (Number.isFinite(n)) {
+      return { value: n, numFmt: trimmed.includes('.') ? '#,##0.00' : '#,##0' };
+    }
   }
 
   // Plain integer/decimal
@@ -1089,15 +1420,14 @@ function parseExcelCellValue(raw: string): ParsedExcelCell {
   return { value: trimmed };
 }
 
-function buildSheetFromRows(
-  parsedRows: Array<Array<ParsedExcelCell>>
-): XLSX.WorkSheet {
-  const aoa = parsedRows.length > 0
-    ? parsedRows.map((r) => r.map((c) => c.value))
-    : [['No tabular text detected']];
+function buildSheetFromRows(parsedRows: Array<Array<ParsedExcelCell>>): XLSX.WorkSheet {
+  const aoa =
+    parsedRows.length > 0
+      ? parsedRows.map((r) => r.map((c) => c.value))
+      : [['No tabular text detected']];
   const ws = XLSX.utils.aoa_to_sheet(aoa);
 
-  // Apply number/currency/percentage formatting cleanly to individual cells
+  // Apply number/currency/percentage/date formatting cleanly to individual cells
   parsedRows.forEach((row, rIdx) => {
     row.forEach((cell, cIdx) => {
       if (cell.numFmt && typeof cell.value === 'number') {
@@ -1111,14 +1441,30 @@ function buildSheetFromRows(
 
   const maxCols = Math.max(...aoa.map((r) => r.length), 1);
   ws['!cols'] = Array.from({ length: maxCols }, (_, cIdx) => {
-    const longest = aoa.reduce(
-      (max, r) => Math.max(max, String(r[cIdx] ?? '').length),
-      8
-    );
+    const longest = aoa.reduce((max, r) => Math.max(max, String(r[cIdx] ?? '').length), 8);
     return { wch: Math.min(52, Math.max(11, longest + 3)) };
   });
 
-  // Enable Excel AutoFilter when tabular rows have >= 2 columns & >= 2 rows
+  // Merge single-cell title banner rows across the detected table width
+  if (maxCols >= 2) {
+    const merges: XLSX.Range[] = [];
+    for (let rIdx = 0; rIdx < aoa.length; rIdx++) {
+      const nonEmpty = aoa[rIdx].filter((v) => v !== '' && v !== undefined && v !== null);
+      if (
+        nonEmpty.length === 1 &&
+        aoa[rIdx][0] !== '' &&
+        rIdx + 1 < aoa.length &&
+        aoa[rIdx + 1].filter((v) => v !== '').length >= 2
+      ) {
+        merges.push({ s: { r: rIdx, c: 0 }, e: { r: rIdx, c: maxCols - 1 } });
+      }
+    }
+    if (merges.length > 0) {
+      ws['!merges'] = merges;
+    }
+  }
+
+  // Enable Excel AutoFilter + frozen header row when tabular rows have >= 2 columns & >= 2 rows
   if (maxCols >= 2 && aoa.length >= 2) {
     const headerIdx = aoa.findIndex((r) => r.filter((v) => v !== '').length >= 2);
     if (headerIdx >= 0 && headerIdx < aoa.length - 1) {
@@ -1128,6 +1474,9 @@ function buildSheetFromRows(
           e: { r: aoa.length - 1, c: maxCols - 1 },
         }),
       };
+      (ws as Record<string, unknown>)['!views'] = [
+        { state: 'frozen', ySplit: headerIdx + 1 },
+      ];
     }
   }
   return ws;
@@ -1139,8 +1488,10 @@ export async function pdfToXlsxBytes(
 ): Promise<{ buffer: ArrayBuffer; extractedChars: number; ocrUsed: boolean }> {
   const mergeSheets = options?.mergeSheets ?? false;
   const useOcr = options?.useOcr ?? false;
+  const tablesOnly = options?.tablesOnly ?? false;
+  const ocrLang: OcrLanguage = options?.ocrLang ?? 'eng+ben';
 
-  const pages = await extractVisualSpansPerPage(pdfBytes);
+  const pages = await extractRichPdfLayout(pdfBytes, { extractImages: false });
   const wb = XLSX.utils.book_new();
   let extractedChars = 0;
   let ocrUsed = false;
@@ -1160,44 +1511,50 @@ export async function pdfToXlsxBytes(
           })
         );
 
-        // Build stable column intervals ONLY from multi-cell rows so centered titles/headers never shift columns
         const multiCellRows = rows.filter((r) => r.cells.length >= 2).map((r) => r.cells);
-        const colIntervals = buildColumnIntervals(multiCellRows);
+        const vLines = page.lines.filter((l) => l.orientation === 'v');
+        const colIntervals = buildColumnIntervalsWithLines(multiCellRows, vLines);
 
-        pageParsedRows = rows.map((row) => {
-          if (colIntervals.length <= 1 || row.cells.length === 1) {
-            if (row.cells.length === 1 && colIntervals.length > 1) {
-              const ci = matchCellToColumn(row.cells[0], colIntervals);
-              const arr: ParsedExcelCell[] = Array.from({ length: ci + 1 }, () => ({ value: '' }));
-              // Place wide full-width headings at column 0; place aligned single values in their matched column
-              const targetIdx =
-                row.cells[0].right - row.cells[0].x > page.width * 0.45 ? 0 : ci;
-              arr[targetIdx] = parseExcelCellValue(row.cells[0].text);
-              return arr;
+        const candidateRows = tablesOnly
+          ? rows.filter((r) => r.cells.length >= 2 || colIntervals.length >= 2)
+          : rows;
+
+        pageParsedRows = candidateRows
+          .filter((row) => !tablesOnly || row.cells.length >= 2)
+          .map((row) => {
+            if (colIntervals.length <= 1 || row.cells.length === 1) {
+              if (row.cells.length === 1 && colIntervals.length > 1) {
+                const ci = matchCellToColumn(row.cells[0], colIntervals);
+                const arr: ParsedExcelCell[] = Array.from({ length: ci + 1 }, () => ({
+                  value: '',
+                }));
+                const targetIdx =
+                  row.cells[0].right - row.cells[0].x > page.width * 0.45 ? 0 : ci;
+                arr[targetIdx] = parseExcelCellValue(row.cells[0].text);
+                return arr;
+              }
+              return row.cells.map((c) => parseExcelCellValue(c.text));
             }
-            return row.cells.map((c) => parseExcelCellValue(c.text));
-          }
 
-          const rowArr: Array<{ raw: string }> = Array.from(
-            { length: colIntervals.length },
-            () => ({ raw: '' })
-          );
-          for (const cell of row.cells) {
-            const ci = matchCellToColumn(cell, colIntervals);
-            rowArr[ci].raw = rowArr[ci].raw ? `${rowArr[ci].raw} ${cell.text}` : cell.text;
-          }
-          const parsed = rowArr.map((c) => parseExcelCellValue(c.raw));
-          while (parsed.length > 1 && parsed[parsed.length - 1].value === '') {
-            parsed.pop();
-          }
-          return parsed;
-        });
+            const rowArr: Array<{ raw: string }> = Array.from(
+              { length: colIntervals.length },
+              () => ({ raw: '' })
+            );
+            for (const cell of row.cells) {
+              const ci = matchCellToColumn(cell, colIntervals);
+              rowArr[ci].raw = rowArr[ci].raw ? `${rowArr[ci].raw} ${cell.text}` : cell.text;
+            }
+            const parsed = rowArr.map((c) => parseExcelCellValue(c.raw));
+            while (parsed.length > 1 && parsed[parsed.length - 1].value === '') {
+              parsed.pop();
+            }
+            return parsed;
+          });
       } else if (useOcr) {
-        // Scanned page fallback via on-device OCR splitting multi-space gaps into columns
         const canvas = document.createElement('canvas');
         try {
           if (!ocrSession) {
-            ocrSession = await createOcrWorkerSession('eng+ben');
+            ocrSession = await createOcrWorkerSession(ocrLang);
           }
           await renderPageToCanvas(pdfBytes, page.pageNumber, canvas, 2);
           const ocrText = await ocrSession.recognize(canvas);
@@ -1209,10 +1566,9 @@ export async function pdfToXlsxBytes(
               .map((line) => line.trim())
               .filter(Boolean)
               .map((line) =>
-                line
-                  .split(/\s{2,}|\t+/)
-                  .map((col) => parseExcelCellValue(col))
-              );
+                line.split(/\s{2,}|\t+/).map((col) => parseExcelCellValue(col))
+              )
+              .filter((r) => !tablesOnly || r.length >= 2);
           }
         } catch {
           // leave empty fallback message
@@ -1293,9 +1649,19 @@ export async function pdfToPptxBytes(
 ): Promise<{ buffer: ArrayBuffer; slideCount: number; editableBlocks: number }> {
   const mode = options?.mode ?? 'editable';
   const useOcr = options?.useOcr ?? false;
+  const ocrLang: OcrLanguage = options?.ocrLang ?? 'eng+ben';
 
-  const pages = await extractVisualSpansPerPage(pdfBytes);
-  const firstPage = pages[0] || { pageNumber: 1, width: 792, height: 612, spans: [] };
+  const pages = await extractRichPdfLayout(pdfBytes, { extractImages: mode === 'editable' });
+  const firstPage = pages[0] || {
+    pageNumber: 1,
+    width: 792,
+    height: 612,
+    spans: [],
+    lines: [],
+    rects: [],
+    images: [],
+    columnGutterX: null,
+  };
   const isFirstLandscape = firstPage.width >= firstPage.height;
   const slideW = isFirstLandscape ? 12192000 : 6858000;
   const slideH = Math.max(
@@ -1405,68 +1771,75 @@ export async function pdfToPptxBytes(
     return { buffer, slideCount: previewImages.length, editableBlocks: 0 };
   }
 
-  // Editable Slides Mode: real positioned DrawingML text shapes + native PowerPoint tables + scanned visual fallback
   let hasAnyImage = false;
   let ocrSession: OcrWorkerSession | null = null;
+  let globalMediaIdx = 0;
 
   try {
-  for (let pIdx = 0; pIdx < pages.length; pIdx++) {
-    const page = pages[pIdx];
-    const slideIdx = pIdx + 1;
-    const rows = clusterSpansIntoRows(page.spans, page.width);
-    const scaleToSlide = Math.min(slideW / Math.max(1, page.width), slideH / Math.max(1, page.height));
-    const offsetX = Math.round((slideW - page.width * scaleToSlide) / 2);
-    const offsetY = Math.round((slideH - page.height * scaleToSlide) / 2);
+    for (let pIdx = 0; pIdx < pages.length; pIdx++) {
+      const page = pages[pIdx];
+      const slideIdx = pIdx + 1;
+      const rows = clusterSpansIntoRows(page.spans, page.width);
+      const scaleToSlide = Math.min(
+        slideW / Math.max(1, page.width),
+        slideH / Math.max(1, page.height)
+      );
+      const offsetX = Math.round((slideW - page.width * scaleToSlide) / 2);
+      const offsetY = Math.round((slideH - page.height * scaleToSlide) / 2);
 
-    const shapesXml: string[] = [];
-    let relXml = '';
-    let nextShapeId = 2;
+      const shapesXml: string[] = [];
+      const relEntries: string[] = [];
+      let nextRelIdx = 1;
+      let nextShapeId = 2;
 
-    if (rows.length === 0) {
-      // Scanned page: embed crisp slide picture + optional OCR editable box
-      hasAnyImage = true;
-      const imgUrl = await renderPageToDataUrl(pdfBytes, page.pageNumber, 2, 'image/jpeg');
-      const { width, height } = await measureImageDataUrlSize(imgUrl);
-      const b64 = imgUrl.split(',')[1];
-      zip.file(`ppt/media/image${slideIdx}.jpg`, b64, { base64: true });
-      relXml = `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image${slideIdx}.jpg"/>`;
+      if (rows.length === 0 && page.images.length === 0) {
+        hasAnyImage = true;
+        const imgUrl = await renderPageToDataUrl(pdfBytes, page.pageNumber, 2, 'image/jpeg');
+        const { width, height } = await measureImageDataUrlSize(imgUrl);
+        const b64 = imgUrl.split(',')[1];
+        const mediaName = `image${++globalMediaIdx}.jpg`;
+        const rId = `rId${nextRelIdx++}`;
+        zip.file(`ppt/media/${mediaName}`, b64, { base64: true });
+        relEntries.push(
+          `<Relationship Id="${rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/${mediaName}"/>`
+        );
 
-      const ratio = Math.min(slideW / Math.max(1, width), slideH / Math.max(1, height));
-      const drawCx = Math.max(1, Math.round(width * ratio));
-      const drawCy = Math.max(1, Math.round(height * ratio));
-      const picX = Math.max(0, Math.round((slideW - drawCx) / 2));
-      const picY = Math.max(0, Math.round((slideH - drawCy) / 2));
+        const ratio = Math.min(slideW / Math.max(1, width), slideH / Math.max(1, height));
+        const drawCx = Math.max(1, Math.round(width * ratio));
+        const drawCy = Math.max(1, Math.round(height * ratio));
+        const picX = Math.max(0, Math.round((slideW - drawCx) / 2));
+        const picY = Math.max(0, Math.round((slideH - drawCy) / 2));
 
-      shapesXml.push(`
+        shapesXml.push(`
       <p:pic>
         <p:nvPicPr><p:cNvPr id="${nextShapeId++}" name="ScannedSlide${slideIdx}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
-        <p:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>
+        <p:blipFill><a:blip r:embed="${rId}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>
         <p:spPr>
           <a:xfrm><a:off x="${picX}" y="${picY}"/><a:ext cx="${drawCx}" cy="${drawCy}"/></a:xfrm>
           <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
         </p:spPr>
       </p:pic>`);
 
-      if (useOcr) {
-        const canvas = document.createElement('canvas');
-        try {
-          if (!ocrSession) {
-            ocrSession = await createOcrWorkerSession('eng+ben');
-          }
-          await renderPageToCanvas(pdfBytes, page.pageNumber, canvas, 2);
-          const ocrText = await ocrSession.recognize(canvas);
-          if (ocrText.trim()) {
-            editableBlocks++;
-            const paras = ocrText
-              .split(/\r?\n/)
-              .map((l) => l.trim())
-              .filter(Boolean)
-              .map(
-                (l) =>
-                  `<a:p><a:r><a:rPr lang="en-US" sz="1200"><a:solidFill><a:srgbClr val="1E293B"/></a:solidFill></a:rPr><a:t>${escapeXmlText(l)}</a:t></a:r></a:p>`
-              )
-              .join('');
-            shapesXml.push(`
+        if (useOcr) {
+          const canvas = document.createElement('canvas');
+          try {
+            if (!ocrSession) {
+              ocrSession = await createOcrWorkerSession(ocrLang);
+            }
+            await renderPageToCanvas(pdfBytes, page.pageNumber, canvas, 2);
+            const ocrText = await ocrSession.recognize(canvas);
+            if (ocrText.trim()) {
+              editableBlocks++;
+              const paras = ocrText
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .filter(Boolean)
+                .map(
+                  (l) =>
+                    `<a:p><a:r><a:rPr lang="en-US" sz="1200"><a:solidFill><a:srgbClr val="1E293B"/></a:solidFill></a:rPr><a:t>${escapeXmlText(l)}</a:t></a:r></a:p>`
+                )
+                .join('');
+              shapesXml.push(`
       <p:sp>
         <p:nvSpPr><p:cNvPr id="${nextShapeId++}" name="OcrTextBox${slideIdx}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
         <p:spPr>
@@ -1476,38 +1849,94 @@ export async function pdfToPptxBytes(
         </p:spPr>
         <p:txBody><a:bodyPr wrap="square"/><a:lstStyle/>${paras}</p:txBody>
       </p:sp>`);
+            }
+          } catch {
+            // ignore OCR error
+          } finally {
+            canvas.width = 0;
+            canvas.height = 0;
           }
-        } catch {
-          // ignore OCR error
-        } finally {
-          canvas.width = 0;
-          canvas.height = 0;
         }
-      }
-    } else {
-      const blocks = analyzePageBlocks(rows, page.width);
-      for (const blk of blocks) {
-        editableBlocks++;
-        if (blk.kind === 'table') {
-          const tblX = Math.max(180000, Math.round(offsetX + blk.left * scaleToSlide));
-          const tblY = Math.max(180000, Math.round(offsetY + blk.topY * scaleToSlide));
-          const tblW = Math.max(914400, Math.min(slideW - tblX - 180000, Math.round((blk.right - blk.left) * scaleToSlide + 260000)));
-          const rowH = Math.max(290000, Math.round(((blk.bottomY - blk.topY) * scaleToSlide) / Math.max(1, blk.rows.length)));
-          const tblH = Math.min(slideH - tblY - 120000, rowH * blk.rows.length);
+      } else {
+        // Render background shaded card rects before foreground text/tables
+        for (const rect of page.rects.slice(0, 12)) {
+          if (!rect.fillHex) continue;
+          const rX = Math.max(0, Math.round(offsetX + rect.x * scaleToSlide));
+          const rY = Math.max(0, Math.round(offsetY + rect.y * scaleToSlide));
+          const rW = Math.max(120000, Math.round(rect.width * scaleToSlide));
+          const rH = Math.max(100000, Math.round(rect.height * scaleToSlide));
+          shapesXml.push(`
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="${nextShapeId++}" name="CardShape${slideIdx}_${nextShapeId}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr>
+          <a:xfrm><a:off x="${rX}" y="${rY}"/><a:ext cx="${rW}" cy="${rH}"/></a:xfrm>
+          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+          <a:solidFill><a:srgbClr val="${rect.fillHex}"/></a:solidFill>
+          ${rect.strokeHex ? `<a:ln w="12700"><a:solidFill><a:srgbClr val="${rect.strokeHex}"/></a:solidFill></a:ln>` : '<a:ln><a:noFill/></a:ln>'}
+        </p:spPr>
+      </p:sp>`);
+        }
 
-          const colSum = blk.colWidths.reduce((s, w) => s + w, 0) || 1;
-          const gridColsXml = blk.colWidths
-            .map((w) => `<a:gridCol w="${Math.max(360000, Math.round((w / colSum) * tblW))}"/>`)
-            .join('');
+        // Embed extracted figures/photos as movable PowerPoint pictures
+        for (const img of page.images) {
+          hasAnyImage = true;
+          editableBlocks++;
+          const b64 = img.dataUrl.split(',')[1] || '';
+          const mediaName = `image${++globalMediaIdx}.jpg`;
+          const rId = `rId${nextRelIdx++}`;
+          zip.file(`ppt/media/${mediaName}`, b64, { base64: true });
+          relEntries.push(
+            `<Relationship Id="${rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/${mediaName}"/>`
+          );
+          const picX = Math.max(0, Math.round(offsetX + img.x * scaleToSlide));
+          const picY = Math.max(0, Math.round(offsetY + img.y * scaleToSlide));
+          const picW = Math.max(180000, Math.round(img.width * scaleToSlide));
+          const picH = Math.max(180000, Math.round(img.height * scaleToSlide));
+          shapesXml.push(`
+      <p:pic>
+        <p:nvPicPr><p:cNvPr id="${nextShapeId++}" name="EmbeddedFigure${slideIdx}_${nextShapeId}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+        <p:blipFill><a:blip r:embed="${rId}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>
+        <p:spPr>
+          <a:xfrm><a:off x="${picX}" y="${picY}"/><a:ext cx="${picW}" cy="${picH}"/></a:xfrm>
+          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+        </p:spPr>
+      </p:pic>`);
+        }
 
-          const trXml = blk.rows
-            .map((r, rIdx) => {
-              const isHeader = rIdx === 0;
-              const fillHex = isHeader ? '142B4A' : rIdx % 2 === 1 ? 'FFFFFF' : 'F8FAFC';
-              const textHex = isHeader ? 'FFFFFF' : '1E293B';
-              const cellsXml = r
-                .map(
-                  (c) => `<a:tc>
+        const blocks = analyzePageBlocks(rows, page.width, page);
+        for (const blk of blocks) {
+          if (blk.kind === 'image') continue;
+          editableBlocks++;
+          if (blk.kind === 'table') {
+            const tblX = Math.max(180000, Math.round(offsetX + blk.left * scaleToSlide));
+            const tblY = Math.max(180000, Math.round(offsetY + blk.topY * scaleToSlide));
+            const tblW = Math.max(
+              914400,
+              Math.min(
+                slideW - tblX - 180000,
+                Math.round((blk.right - blk.left) * scaleToSlide + 260000)
+              )
+            );
+            const rowH = Math.max(
+              290000,
+              Math.round(((blk.bottomY - blk.topY) * scaleToSlide) / Math.max(1, blk.rows.length))
+            );
+            const tblH = Math.min(slideH - tblY - 120000, rowH * blk.rows.length);
+
+            const colSum = blk.colWidths.reduce((s, w) => s + w, 0) || 1;
+            const gridColsXml = blk.colWidths
+              .map((w) => `<a:gridCol w="${Math.max(360000, Math.round((w / colSum) * tblW))}"/>`)
+              .join('');
+
+            const trXml = blk.rows
+              .map((r, rIdx) => {
+                const isHeader = rIdx === 0;
+                const defaultFill = isHeader ? '142B4A' : rIdx % 2 === 1 ? 'FFFFFF' : 'F8FAFC';
+                const cellsXml = r
+                  .map((c) => {
+                    const fillHex = c.fillHex || defaultFill;
+                    const textHex = isHeader && !c.fillHex ? 'FFFFFF' : '1E293B';
+                    return `<a:tc>
                     <a:txBody>
                       <a:bodyPr wrap="square"/>
                       <a:lstStyle/>
@@ -1526,14 +1955,14 @@ export async function pdfToPptxBytes(
                       <a:lnB w="12700"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:lnB>
                       <a:solidFill><a:srgbClr val="${fillHex}"/></a:solidFill>
                     </a:tcPr>
-                  </a:tc>`
-                )
-                .join('');
-              return `<a:tr h="${Math.round(tblH / Math.max(1, blk.rows.length))}">${cellsXml}</a:tr>`;
-            })
-            .join('');
+                  </a:tc>`;
+                  })
+                  .join('');
+                return `<a:tr h="${Math.round(tblH / Math.max(1, blk.rows.length))}">${cellsXml}</a:tr>`;
+              })
+              .join('');
 
-          shapesXml.push(`
+            shapesXml.push(`
       <p:graphicFrame>
         <p:nvGraphicFramePr><p:cNvPr id="${nextShapeId++}" name="${escapeXmlAttr(`Table${slideIdx}_${nextShapeId}`)}"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr>
         <p:xfrm><a:off x="${tblX}" y="${tblY}"/><a:ext cx="${tblW}" cy="${Math.max(360000, tblH)}"/></p:xfrm>
@@ -1543,27 +1972,44 @@ export async function pdfToPptxBytes(
           </a:graphicData>
         </a:graphic>
       </p:graphicFrame>`);
-          continue;
-        }
+            continue;
+          }
 
-        const algn = blk.align === 'center' ? 'ctr' : blk.align === 'right' ? 'r' : 'l';
-        const boxLeftPt = blk.align === 'center' ? Math.max(20, blk.left - 30) : blk.left;
-        const boxRightPt = blk.align === 'center' ? Math.min(page.width - 20, blk.right + 30) : Math.max(blk.right + 32, Math.min(page.width - 16, blk.left + 260));
-        const spX = Math.max(91440, Math.round(offsetX + boxLeftPt * scaleToSlide));
-        const spY = Math.max(91440, Math.round(offsetY + blk.topY * scaleToSlide));
-        const spW = Math.max(914400, Math.min(slideW - spX - 91440, Math.round((boxRightPt - boxLeftPt) * scaleToSlide)));
-        const spH = Math.max(260000, Math.round((blk.bottomY - blk.topY) * scaleToSlide + blk.fontSize * 12700 * 0.9));
+          const algn = blk.align === 'center' ? 'ctr' : blk.align === 'right' ? 'r' : 'l';
+          const boxLeftPt = blk.align === 'center' ? Math.max(20, blk.left - 30) : blk.left;
+          const boxRightPt =
+            blk.align === 'center'
+              ? Math.min(page.width - 20, blk.right + 30)
+              : Math.max(blk.right + 32, Math.min(page.width - 16, blk.left + 260));
+          const spX = Math.max(91440, Math.round(offsetX + boxLeftPt * scaleToSlide));
+          const spY = Math.max(91440, Math.round(offsetY + blk.topY * scaleToSlide));
+          const spW = Math.max(
+            914400,
+            Math.min(slideW - spX - 91440, Math.round((boxRightPt - boxLeftPt) * scaleToSlide))
+          );
+          const spH = Math.max(
+            260000,
+            Math.round((blk.bottomY - blk.topY) * scaleToSlide + blk.fontSize * scaleToSlide * 0.9)
+          );
 
-        const runsXml = blk.runs
-          .map((r) => {
-            const ptScaled = Math.max(8, Math.min(48, Math.round(r.fontSize * (scaleToSlide / 12700))));
-            const sz = ptScaled * 100;
-            const colHex = blk.fontSize >= 14 ? '142B4A' : '1E293B';
-            return `<a:r><a:rPr lang="en-US" sz="${sz}"${r.bold ? ' b="1"' : ''}${r.italics ? ' i="1"' : ''}><a:solidFill><a:srgbClr val="${colHex}"/></a:solidFill><a:latin typeface="${mapToneToPptxFont(r.fontTone)}"/></a:rPr><a:t>${escapeXmlText(r.text)}</a:t></a:r>`;
-          })
-          .join('');
+          const runsXml = blk.runs
+            .map((r) => {
+              const ptScaled = Math.max(
+                8,
+                Math.min(54, Math.round(r.fontSize * (scaleToSlide / 12700)))
+              );
+              const sz = ptScaled * 100;
+              const colHex =
+                r.colorHex && r.colorHex !== '1E293B'
+                  ? r.colorHex
+                  : blk.fontSize >= 14
+                  ? '142B4A'
+                  : '1E293B';
+              return `<a:r><a:rPr lang="en-US" sz="${sz}"${r.bold ? ' b="1"' : ''}${r.italics ? ' i="1"' : ''}><a:solidFill><a:srgbClr val="${colHex}"/></a:solidFill><a:latin typeface="${mapToneToPptxFont(r.fontTone)}"/></a:rPr><a:t>${escapeXmlText(r.text)}</a:t></a:r>`;
+            })
+            .join('');
 
-        shapesXml.push(`
+          shapesXml.push(`
       <p:sp>
         <p:nvSpPr><p:cNvPr id="${nextShapeId++}" name="TextBox${slideIdx}_${nextShapeId}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
         <p:spPr>
@@ -1577,12 +2023,12 @@ export async function pdfToPptxBytes(
           <a:p><a:pPr algn="${algn}"/>${runsXml}</a:p>
         </p:txBody>
       </p:sp>`);
+        }
       }
-    }
 
-    zip.file(
-      `ppt/slides/slide${slideIdx}.xml`,
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+      zip.file(
+        `ppt/slides/slide${slideIdx}.xml`,
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
   <p:cSld>
     <p:bg><p:bgPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>
@@ -1592,18 +2038,18 @@ export async function pdfToPptxBytes(
     </p:spTree>
   </p:cSld>
 </p:sld>`
-    );
-
-    if (relXml) {
-      zip.file(
-        `ppt/slides/_rels/slide${slideIdx}.xml.rels`,
-        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  ${relXml}
-</Relationships>`
       );
+
+      if (relEntries.length > 0) {
+        zip.file(
+          `ppt/slides/_rels/slide${slideIdx}.xml.rels`,
+          `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  ${relEntries.join('\n  ')}
+</Relationships>`
+        );
+      }
     }
-  }
   } finally {
     await ocrSession?.terminate().catch(() => {});
   }
@@ -1697,13 +2143,35 @@ export async function xlsxFileToPdf(file: File): Promise<ArrayBuffer> {
   const wb = isCsv
     ? XLSX.read(await file.text(), { type: 'string' })
     : XLSX.read(await file.arrayBuffer(), { type: 'array' });
-  let html = '';
-  for (const sheetName of wb.SheetNames) {
-    const sheet = wb.Sheets[sheetName];
-    const tableHtml = XLSX.utils.sheet_to_html(sheet);
-    html += `<h2 style="margin:12px 0 6px;font-size:16px;font-weight:700;color:#142B4A;">${escapeHtmlText(sheetName)}</h2>${tableHtml}`;
+  if (!wb || !Array.isArray(wb.SheetNames) || wb.SheetNames.length === 0) {
+    throw new Error('The selected spreadsheet is empty or unreadable.');
   }
-  return htmlDocumentToPdf(html, {
+  let html = '';
+  for (let sIdx = 0; sIdx < wb.SheetNames.length; sIdx++) {
+    const sheetName = wb.SheetNames[sIdx];
+    const sheet = wb.Sheets[sheetName];
+    if (!sheet) continue;
+    const aoa = XLSX.utils.sheet_to_json<(string | number | boolean | null)[]>(sheet, {
+      header: 1,
+      defval: '',
+    });
+    const maxCols = Math.max(...aoa.map((r) => r.length), 1);
+    const tableRowsHtml = aoa
+      .map((row, rIdx) => {
+        const isHeader = rIdx === 0;
+        const cellsHtml = Array.from({ length: maxCols }, (_, cIdx) => {
+          const val = row[cIdx] ?? '';
+          const tag = isHeader ? 'th' : 'td';
+          const isNum = !isHeader && typeof val === 'number';
+          const bg = isHeader ? '#EFF6FF' : rIdx % 2 === 0 ? '#F8FAFC' : '#FFFFFF';
+          return `<${tag} style="background:${bg};border:1px solid #CBD5E1;padding:6px 8px;text-align:${isNum ? 'right' : 'left'};">${escapeHtmlText(String(val))}</${tag}>`;
+        }).join('');
+        return `<tr>${cellsHtml}</tr>`;
+      })
+      .join('');
+    html += `${sIdx > 0 ? '<hr class="pdf-page-break"/>' : ''}<h2 style="margin:10px 0 8px;font-size:15px;font-weight:700;color:#142B4A;">${escapeHtmlText(sheetName)}</h2><table style="width:100%;border-collapse:collapse;font-size:10px;">${tableRowsHtml}</table>`;
+  }
+  return htmlDocumentToPdf(html || '<p>(Empty spreadsheet)</p>', {
     paperSize: 'A4',
     orientation: 'landscape',
     customWidthMm: 210,
@@ -1730,6 +2198,11 @@ function escapeHtmlText(text: string): string {
 
 export async function pptxFileToPdf(file: File): Promise<ArrayBuffer> {
   const buf = await file.arrayBuffer();
+  const header = new Uint8Array(buf, 0, Math.min(4, buf.byteLength));
+  const isZipArchive = header.length >= 2 && header[0] === 0x50 && header[1] === 0x4b;
+  if (!isZipArchive) {
+    throw new Error('Only modern .PPTX presentations are supported. Please save legacy .PPT files as .PPTX first.');
+  }
   const zip = await JSZip.loadAsync(buf);
   const slideFiles = Object.keys(zip.files)
     .filter((f) => /^ppt\/slides\/slide\d+\.xml$/.test(f))
@@ -1738,14 +2211,87 @@ export async function pptxFileToPdf(file: File): Promise<ArrayBuffer> {
       const nb = parseInt(b.match(/\d+/)?.[0] || '0', 10);
       return na - nb;
     });
+  if (slideFiles.length === 0) {
+    throw new Error('No slides found in this .PPTX presentation.');
+  }
 
   const sections: string[] = [];
-  for (const sf of slideFiles) {
+  for (let sIdx = 0; sIdx < slideFiles.length; sIdx++) {
+    const sf = slideFiles[sIdx];
     const xml = await zip.files[sf].async('string');
     const parser = new DOMParser();
     const doc = parser.parseFromString(xml, 'application/xml');
-    // Group DrawingML text runs (<a:t>) by paragraph (<a:p>) so styled inline words remain on one line
-    const pNodes = Array.from(doc.getElementsByTagNameNS('*', 'p'));
+
+    // Resolve embedded images via slide relationships
+    const slideName = sf.split('/').pop() || '';
+    const relPath = `ppt/slides/_rels/${slideName}.rels`;
+    const rIdToMedia = new Map<string, string>();
+    if (zip.files[relPath]) {
+      const relXml = await zip.files[relPath].async('string');
+      const relDoc = parser.parseFromString(relXml, 'application/xml');
+      Array.from(relDoc.getElementsByTagName('Relationship')).forEach((rel) => {
+        const id = rel.getAttribute('Id') || '';
+        const target = rel.getAttribute('Target') || '';
+        if (id && target) {
+          const normalized = target.replace(/^\.\.\//, 'ppt/');
+          rIdToMedia.set(id, normalized.startsWith('ppt/') ? normalized : `ppt/slides/${target}`);
+        }
+      });
+    }
+
+    // Detect slide background solid color if defined
+    let bgHex = '#FFFFFF';
+    const bgNode = doc.getElementsByTagNameNS('*', 'bg')[0];
+    if (bgNode) {
+      const clr = bgNode.getElementsByTagNameNS('*', 'srgbClr')[0]?.getAttribute('val');
+      if (clr && /^[0-9a-f]{6}$/i.test(clr)) bgHex = `#${clr}`;
+    }
+
+    // Extract embedded slide pictures (<p:pic>)
+    const imgHtmlParts: string[] = [];
+    const picNodes = Array.from(doc.getElementsByTagNameNS('*', 'pic'));
+    for (const pic of picNodes.slice(0, 6)) {
+      const blip = pic.getElementsByTagNameNS('*', 'blip')[0];
+      const embedId = blip?.getAttribute('r:embed') || blip?.getAttributeNS('*', 'embed') || '';
+      const mediaPath = embedId ? rIdToMedia.get(embedId) : undefined;
+      if (mediaPath && zip.files[mediaPath]) {
+        try {
+          const base64 = await zip.files[mediaPath].async('base64');
+          const ext = mediaPath.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
+          imgHtmlParts.push(
+            `<p style="text-align:center;margin:8px 0;"><img src="data:${ext};base64,${base64}" style="max-width:85%;max-height:320px;" /></p>`
+          );
+        } catch {
+          // ignore unreadable media
+        }
+      }
+    }
+
+    // Extract native PowerPoint tables (<a:tbl>)
+    const tableHtmlParts: string[] = [];
+    const tblNodes = Array.from(doc.getElementsByTagNameNS('*', 'tbl'));
+    for (const tbl of tblNodes) {
+      const trs = Array.from(tbl.getElementsByTagNameNS('*', 'tr')).map((tr, rIdx) => {
+        const cells = Array.from(tr.getElementsByTagNameNS('*', 'tc')).map((tc) => {
+          const txt = Array.from(tc.getElementsByTagNameNS('*', 't'))
+            .map((t) => t.textContent || '')
+            .join(' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const tag = rIdx === 0 ? 'th' : 'td';
+          return `<${tag}>${escapeHtmlText(txt)}</${tag}>`;
+        });
+        return `<tr>${cells.join('')}</tr>`;
+      });
+      if (trs.length > 0) {
+        tableHtmlParts.push(`<table>${trs.join('')}</table>`);
+      }
+    }
+
+    // Extract paragraphs outside tables
+    const pNodes = Array.from(doc.getElementsByTagNameNS('*', 'p')).filter(
+      (p) => !p.closest('tbl') && p.parentElement?.localName !== 'tc'
+    );
     const paragraphs = pNodes
       .map((pEl) =>
         Array.from(pEl.getElementsByTagNameNS('*', 't'))
@@ -1756,21 +2302,21 @@ export async function pptxFileToPdf(file: File): Promise<ArrayBuffer> {
       )
       .filter(Boolean);
 
-    const bodyHtml = paragraphs.length
-      ? paragraphs
-          .map((para, idx) =>
-            idx === 0
-              ? `<h2>${escapeHtmlText(para)}</h2>`
-              : `<p style="font-size:13.5px;line-height:1.55;">${escapeHtmlText(para)}</p>`
-          )
-          .join('')
-      : '<p>(Slide with graphic content)</p>';
+    const textHtml = paragraphs
+      .map((para, idx) =>
+        idx === 0
+          ? `<h2>${escapeHtmlText(para)}</h2>`
+          : `<p style="font-size:13.5px;line-height:1.55;">${escapeHtmlText(para)}</p>`
+      )
+      .join('');
+
+    const slideBody = [textHtml, ...tableHtmlParts, ...imgHtmlParts].filter(Boolean).join('');
 
     sections.push(
-      `<div>
-        <div style="font-size:11px;color:#64748b;margin-bottom:8px;">Slide ${sections.length + 1} of ${slideFiles.length}</div>
-        ${bodyHtml}
-      </div>${sections.length + 1 < slideFiles.length ? '<hr class="pdf-page-break"/>' : ''}`
+      `<div style="${bgHex !== '#FFFFFF' ? `background:${bgHex};padding:12px;` : ''}">
+        <div style="font-size:11px;color:#64748b;margin-bottom:8px;">Slide ${sIdx + 1} of ${slideFiles.length}</div>
+        ${slideBody || '<p>(Slide with graphic content)</p>'}
+      </div>${sIdx + 1 < slideFiles.length ? '<hr class="pdf-page-break"/>' : ''}`
     );
   }
   return htmlDocumentToPdf(sections.join('') || '<p>No slides found</p>', {
@@ -1837,6 +2383,105 @@ export async function htmlDocumentToPdf(
   const mLeftPt = Math.max(12, settings.marginLeftMm * mmToPt);
   const mRightPt = Math.max(12, settings.marginRightMm * mmToPt);
 
+  // Try Desktop Electron Headless Chromium Vector Print-to-PDF when available
+  const desktopDocHtml = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+    @page {
+      size: ${(pageWidthPt / mmToPt).toFixed(2)}mm ${(pageHeightPt / mmToPt).toFixed(2)}mm;
+      margin: ${settings.marginTopMm}mm ${settings.marginRightMm}mm ${settings.marginBottomMm}mm ${settings.marginLeftMm}mm;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: ${settings.backgroundColor || '#FFFFFF'};
+      color: #1E293B;
+      font-family: 'Segoe UI', 'DM Sans', 'Noto Sans Bengali', Arial, sans-serif;
+      font-size: 11.5pt;
+      line-height: 1.5;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+    h1 { font-size: 20pt; color: #142B4A; margin: 0 0 8pt; }
+    h2 { font-size: 15.5pt; color: #142B4A; margin: 10pt 0 6pt; }
+    h3 { font-size: 13pt; color: #1E293B; margin: 8pt 0 4pt; }
+    p { margin: 0 0 6pt; }
+    table { width: 100%; border-collapse: collapse; margin: 8pt 0; page-break-inside: auto; }
+    tr { page-break-inside: avoid; }
+    th, td { border: 1px solid #CBD5E1; padding: 5pt 7pt; font-size: 9.5pt; text-align: left; }
+    th { background: #EFF6FF; font-weight: 700; color: #142B4A; }
+    img { max-width: 100%; height: auto; }
+    hr.pdf-page-break, .pdf-page-break { border: none; page-break-after: always; break-after: page; height: 0; margin: 0; }
+  </style></head><body>${htmlContent}</body></html>`;
+
+  const desktopPdfBuf = await renderHtmlToVectorPdf(desktopDocHtml, {
+    pageSize: settings.paperSize === 'Letter' ? 'Letter' : 'A4',
+    landscape: settings.orientation === 'landscape',
+    preferCSSPageSize: true,
+    marginInches: 0,
+  });
+
+  if (desktopPdfBuf) {
+    try {
+      const needsOverlay =
+        settings.borderEnabled ||
+        Boolean(settings.headerText.trim()) ||
+        Boolean(settings.footerText.trim()) ||
+        settings.pageNumbering;
+      if (!needsOverlay) return desktopPdfBuf;
+
+      const postDoc = await PDFDocument.load(desktopPdfBuf, { ignoreEncryption: true });
+      const helv = await postDoc.embedFont(StandardFonts.Helvetica);
+      const total = postDoc.getPageCount();
+      for (let i = 0; i < total; i++) {
+        const pg = postDoc.getPage(i);
+        const { width, height } = pg.getSize();
+        if (settings.borderEnabled) {
+          pg.drawRectangle({
+            x: mLeftPt * 0.55,
+            y: mBotPt * 0.55,
+            width: width - (mLeftPt + mRightPt) * 0.55,
+            height: height - (mTopPt + mBotPt) * 0.55,
+            borderColor: hexToRgb(settings.borderColor || '#CBD5E1'),
+            borderWidth: 1.5,
+          });
+        }
+        if (settings.headerText.trim()) {
+          pg.drawText(settings.headerText.trim().slice(0, 90), {
+            x: mLeftPt,
+            y: height - mTopPt * 0.55,
+            size: 9,
+            font: helv,
+            color: rgb(0.39, 0.45, 0.55),
+          });
+        }
+        if (settings.footerText.trim()) {
+          pg.drawText(settings.footerText.trim().slice(0, 90), {
+            x: mLeftPt,
+            y: mBotPt * 0.5,
+            size: 9,
+            font: helv,
+            color: rgb(0.39, 0.45, 0.55),
+          });
+        }
+        if (settings.pageNumbering) {
+          const pn = `${i + 1} / ${total}`;
+          const pw = helv.widthOfTextAtSize(pn, 9);
+          pg.drawText(pn, {
+            x: width - mRightPt - pw,
+            y: mBotPt * 0.5,
+            size: 9,
+            font: helv,
+            color: rgb(0.39, 0.45, 0.55),
+          });
+        }
+      }
+      postDoc.setProducer('PDF MASTER Desktop Vector Engine');
+      const saved = await postDoc.save();
+      return saved.buffer.slice(saved.byteOffset, saved.byteOffset + saved.byteLength) as ArrayBuffer;
+    } catch {
+      return desktopPdfBuf;
+    }
+  }
+
   const contentW = Math.max(100, pageWidthPt - mLeftPt - mRightPt);
   const contentH = Math.max(100, pageHeightPt - mTopPt - mBotPt);
 
@@ -1853,6 +2498,14 @@ export async function htmlDocumentToPdf(
     fontTone: 'sans' | 'serif' | 'mono';
   }
 
+  interface TableCellMeta {
+    text: string;
+    colspan: number;
+    bgHex?: string;
+    align?: 'left' | 'center' | 'right';
+    isHeader?: boolean;
+  }
+
   interface RenderBlock {
     kind: 'heading' | 'paragraph' | 'list-item' | 'table' | 'image' | 'page-break';
     text?: string;
@@ -1864,7 +2517,7 @@ export async function htmlDocumentToPdf(
     underline?: boolean;
     color?: string;
     align?: 'left' | 'center' | 'right';
-    rows?: string[][];
+    rows?: TableCellMeta[][];
     imgSrc?: string;
   }
 
@@ -1978,12 +2631,22 @@ export async function htmlDocumentToPdf(
       return;
     }
     if (tag === 'table') {
-      const rows: string[][] = [];
+      const rows: TableCellMeta[][] = [];
       node.querySelectorAll('tr').forEach((tr) => {
-        const cols: string[] = [];
-        tr.querySelectorAll('th,td').forEach((cell) =>
-          cols.push((cell.textContent || '').replace(/\s+/g, ' ').trim())
-        );
+        const cols: TableCellMeta[] = [];
+        tr.querySelectorAll('th,td').forEach((cell) => {
+          const styleAttr = cell.getAttribute('style') || '';
+          const bgMatch = styleAttr.match(/background(?:-color)?:\s*([^;]+)/i);
+          const alignMatch = styleAttr.match(/text-align:\s*(left|center|right)/i);
+          const colspanRaw = parseInt(cell.getAttribute('colspan') || '1', 10);
+          cols.push({
+            text: (cell.textContent || '').replace(/\s+/g, ' ').trim(),
+            colspan: Number.isFinite(colspanRaw) && colspanRaw > 1 ? colspanRaw : 1,
+            bgHex: bgMatch ? normalizeCssColorToHex(bgMatch[1]) : undefined,
+            align: (alignMatch?.[1]?.toLowerCase() as 'left' | 'center' | 'right') || undefined,
+            isHeader: cell.tagName.toLowerCase() === 'th',
+          });
+        });
         if (cols.length) rows.push(cols);
       });
       if (rows.length) blocks.push({ kind: 'table', rows });
@@ -2210,8 +2873,9 @@ export async function htmlDocumentToPdf(
   };
 
   const measureCanvas = document.createElement('canvas');
-  const mCtx = measureCanvas.getContext('2d')!;
+  const mCtx = measureCanvas.getContext('2d');
 
+  try {
   const measureTextWithFallback = async (
     text: string,
     fontSize: number,
@@ -2222,6 +2886,9 @@ export async function htmlDocumentToPdf(
     const vec = await tryPickVectorFontForText(text, tone, bold, italic);
     if (vec) {
       return vec.widthOfTextAtSize(text, fontSize);
+    }
+    if (!mCtx) {
+      return text.length * fontSize * 0.52;
     }
     const familyCss =
       tone === 'serif'
@@ -2419,13 +3086,9 @@ export async function htmlDocumentToPdf(
         });
         c.width = imgEl.naturalWidth || 400;
         c.height = imgEl.naturalHeight || 300;
-        c.getContext('2d')!.drawImage(imgEl, 0, 0);
-        const pngData = c.toDataURL('image/png').split(',')[1];
-        c.width = 0;
-        c.height = 0;
-        const bin = atob(pngData);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        requireConversionCanvas2d(c).drawImage(imgEl, 0, 0);
+        const pngDataUrl = c.toDataURL('image/png');
+        const bytes = decodeDataUrlBase64Bytes(pngDataUrl, 'embedded HTML image');
         const embedded = await pdfDoc.embedPng(bytes);
 
         const drawW = Math.min(contentW, (imgEl.naturalWidth || 300) * 0.75);
@@ -2439,6 +3102,8 @@ export async function htmlDocumentToPdf(
         });
         cursorTopOffset += drawH + 10;
       } catch {
+        // Skip broken embedded image without aborting document export
+      } finally {
         c.width = 0;
         c.height = 0;
       }
@@ -2446,54 +3111,71 @@ export async function htmlDocumentToPdf(
     }
 
     if (blk.kind === 'table' && blk.rows) {
-      const colCount = Math.max(...blk.rows.map((r) => r.length));
-      const colW = contentW / Math.max(1, colCount);
+      const totalLogicalCols = Math.max(
+        ...blk.rows.map((r) => r.reduce((s, c) => s + Math.max(1, c.colspan), 0)),
+        1
+      );
+      const colUnitW = contentW / totalLogicalCols;
       const cellFs = 9.5;
       const cellLineH = 12.5;
-      const innerCellW = Math.max(20, colW - 10);
 
       for (let rIdx = 0; rIdx < blk.rows.length; rIdx++) {
         const row = blk.rows[rIdx];
-        const isHeader = rIdx === 0;
+        const isHeaderRow = rIdx === 0 || row.every((c) => c.isHeader);
         const wrappedCells = await Promise.all(
-          row.map((rawCell) => wrapWordsToWidth(rawCell, innerCellW, cellFs, 'sans', isHeader, false))
+          row.map((cell) => {
+            const cSpan = Math.max(1, cell.colspan);
+            const cellW = Math.max(20, colUnitW * cSpan - 10);
+            return wrapWordsToWidth(
+              cell.text,
+              cellW,
+              cellFs,
+              'sans',
+              isHeaderRow || Boolean(cell.isHeader),
+              false
+            );
+          })
         );
         const maxLines = Math.max(...wrappedCells.map((lines) => lines.length), 1);
         const rowH = Math.max(22, maxLines * cellLineH + 10);
         ensureSpace(rowH);
 
-        const fillHex = isHeader ? '#EFF6FF' : rIdx % 2 === 0 ? '#F8FAFC' : '#FFFFFF';
+        const defaultFill = isHeaderRow ? '#EFF6FF' : rIdx % 2 === 0 ? '#F8FAFC' : '#FFFFFF';
         const rowBottomY = pageHeightPt - cursorTopOffset - rowH;
-        currentPage.drawRectangle({
-          x: mLeftPt,
-          y: rowBottomY,
-          width: contentW,
-          height: rowH,
-          color: hexToRgb(fillHex),
-          borderColor: hexToRgb('#CBD5E1'),
-          borderWidth: 0.75,
-        });
 
+        let logicalColCursor = 0;
         for (let cIdx = 0; cIdx < row.length; cIdx++) {
-          if (cIdx > 0) {
-            currentPage.drawLine({
-              start: { x: mLeftPt + cIdx * colW, y: rowBottomY },
-              end: { x: mLeftPt + cIdx * colW, y: rowBottomY + rowH },
-              thickness: 0.5,
-              color: hexToRgb('#CBD5E1'),
-            });
-          }
-          const cellText = row[cIdx];
-          const cellX = mLeftPt + cIdx * colW + 5;
-          if (!cellText) continue;
+          const cell = row[cIdx];
+          const cSpan = Math.max(1, cell.colspan);
+          const cellBoxW = colUnitW * cSpan;
+          const cellBoxX = mLeftPt + logicalColCursor * colUnitW;
+          logicalColCursor += cSpan;
 
-          const vecCellFont = await tryPickVectorFontForText(cellText, 'sans', isHeader, false);
+          currentPage.drawRectangle({
+            x: cellBoxX,
+            y: rowBottomY,
+            width: cellBoxW,
+            height: rowH,
+            color: hexToRgb(cell.bgHex || defaultFill),
+            borderColor: hexToRgb('#CBD5E1'),
+            borderWidth: 0.75,
+          });
+
+          const cellText = cell.text;
+          if (!cellText) continue;
+          const innerW = Math.max(16, cellBoxW - 10);
+          const isBoldCell = isHeaderRow || Boolean(cell.isHeader);
+          const vecCellFont = await tryPickVectorFontForText(cellText, 'sans', isBoldCell, false);
           if (vecCellFont) {
             wrappedCells[cIdx].forEach((lineStr, lIdx) => {
               if (!lineStr) return;
               const y = rowBottomY + rowH - 5 - cellFs * 0.85 - lIdx * cellLineH;
+              const lw = vecCellFont.widthOfTextAtSize(lineStr, cellFs);
+              let textX = cellBoxX + 5;
+              if (cell.align === 'center') textX = cellBoxX + Math.max(4, (cellBoxW - lw) / 2);
+              if (cell.align === 'right') textX = cellBoxX + Math.max(4, cellBoxW - lw - 5);
               currentPage.drawText(lineStr, {
-                x: cellX,
+                x: textX,
                 y,
                 size: cellFs,
                 font: vecCellFont,
@@ -2506,20 +3188,20 @@ export async function htmlDocumentToPdf(
               fontSize: cellFs,
               fontFamily: 'sans',
               color: '#1E293B',
-              bold: isHeader,
+              bold: isBoldCell,
               italic: false,
               underline: false,
-              align: 'left',
-              maxWidth: innerCellW,
+              align: cell.align || 'left',
+              maxWidth: innerW,
             });
             const img = await pdfDoc.embedPng(rendered.pngBytes);
             const drawH = Math.min(rowH - 4, rendered.heightPt);
             const drawW =
               rendered.heightPt > rowH - 4
-                ? Math.min(innerCellW, rendered.widthPt * (drawH / rendered.heightPt))
-                : Math.min(innerCellW, rendered.widthPt);
+                ? Math.min(innerW, rendered.widthPt * (drawH / rendered.heightPt))
+                : Math.min(innerW, rendered.widthPt);
             currentPage.drawImage(img, {
-              x: cellX - 1,
+              x: cellBoxX + 4,
               y: rowBottomY + rowH - 3 - drawH,
               width: drawW,
               height: drawH,
@@ -2648,9 +3330,6 @@ export async function htmlDocumentToPdf(
     cursorTopOffset += blk.kind === 'heading' ? 8 : 6;
   }
 
-  measureCanvas.width = 0;
-  measureCanvas.height = 0;
-
   // Draw Header, Footer & Page Numbers
   const totalPages = createdPages.length;
   const fontReg = fonts.sans.reg;
@@ -2739,4 +3418,8 @@ export async function htmlDocumentToPdf(
   pdfDoc.setProducer('PDF MASTER Document Creator');
   const out = await pdfDoc.save();
   return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+  } finally {
+    measureCanvas.width = 0;
+    measureCanvas.height = 0;
+  }
 }

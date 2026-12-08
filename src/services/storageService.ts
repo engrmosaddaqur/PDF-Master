@@ -53,7 +53,11 @@ export function loadSettings(): AppSettings {
 }
 
 export function saveSettings(settings: AppSettings): void {
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore storage quota or private-browsing localStorage write restrictions
+  }
 }
 
 export function isBackupDue(settings: AppSettings, docsCount: number): boolean {
@@ -324,8 +328,27 @@ export async function pruneDocumentVersions(
   return { updatedDocs, prunedCount, freedBytes };
 }
 
+let sharedDbPromise: Promise<IDBDatabase> | null = null;
+
+function normalizeIdbError(err: DOMException | Error | null | undefined, fallback: string): Error {
+  const name = err?.name || '';
+  const msg = err?.message || '';
+  if (name === 'QuotaExceededError' || /quota/i.test(msg)) {
+    return new Error(
+      'Local storage quota is full. Prune old versions or empty Trash in Settings to free space.'
+    );
+  }
+  return err instanceof Error ? err : new Error(msg || fallback);
+}
+
 function openVaultDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (sharedDbPromise) return sharedDbPromise;
+  sharedDbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      sharedDbPromise = null;
+      reject(new Error('IndexedDB is unavailable in this browser context.'));
+      return;
+    }
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -339,9 +362,27 @@ function openVaultDB(): Promise<IDBDatabase> {
         db.createObjectStore(STORE_SIGNATURES, { keyPath: 'id' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onblocked = () => {
+      sharedDbPromise = null;
+      reject(new Error('Document Vault database upgrade was blocked by another open tab.'));
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+        sharedDbPromise = null;
+      };
+      db.onclose = () => {
+        sharedDbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      sharedDbPromise = null;
+      reject(normalizeIdbError(req.error, 'Failed to open Document Vault database.'));
+    };
   });
+  return sharedDbPromise;
 }
 
 async function getAllFromStore<T>(storeName: string): Promise<T[]> {
@@ -351,7 +392,8 @@ async function getAllFromStore<T>(storeName: string): Promise<T[]> {
     const store = tx.objectStore(storeName);
     const req = store.getAll();
     req.onsuccess = () => resolve((req.result as T[]) || []);
-    req.onerror = () => reject(req.error);
+    req.onerror = () => reject(normalizeIdbError(req.error, `Failed to read from ${storeName}.`));
+    tx.onabort = () => reject(normalizeIdbError(tx.error, `Transaction aborted while reading ${storeName}.`));
   });
 }
 
@@ -361,7 +403,8 @@ async function putInStore<T>(storeName: string, item: T): Promise<void> {
     const tx = db.transaction(storeName, 'readwrite');
     tx.objectStore(storeName).put(item);
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    tx.onerror = () => reject(normalizeIdbError(tx.error, `Failed to save item in ${storeName}.`));
+    tx.onabort = () => reject(normalizeIdbError(tx.error, `Save aborted for ${storeName}.`));
   });
 }
 
@@ -371,7 +414,8 @@ async function deleteFromStore(storeName: string, id: string): Promise<void> {
     const tx = db.transaction(storeName, 'readwrite');
     tx.objectStore(storeName).delete(id);
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    tx.onerror = () => reject(normalizeIdbError(tx.error, `Failed to delete item from ${storeName}.`));
+    tx.onabort = () => reject(normalizeIdbError(tx.error, `Delete aborted for ${storeName}.`));
   });
 }
 
@@ -423,7 +467,8 @@ export async function deleteAllDocuments(): Promise<void> {
     const tx = db.transaction(STORE_DOCS, 'readwrite');
     tx.objectStore(STORE_DOCS).clear();
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    tx.onerror = () => reject(normalizeIdbError(tx.error, 'Failed to clear documents.'));
+    tx.onabort = () => reject(normalizeIdbError(tx.error, 'Clear documents transaction aborted.'));
   });
 }
 
@@ -455,7 +500,13 @@ export async function deleteSignature(id: string): Promise<void> {
 
 export async function seedInitialDocumentsIfNeeded(): Promise<DocumentRecord[]> {
   const existing = await getAllDocuments();
-  if (existing.length > 0 || localStorage.getItem(SEEDED_FLAG)) {
+  let alreadySeeded = false;
+  try {
+    alreadySeeded = Boolean(localStorage.getItem(SEEDED_FLAG));
+  } catch {
+    alreadySeeded = false;
+  }
+  if (existing.length > 0 || alreadySeeded) {
     return existing;
   }
 
@@ -495,7 +546,11 @@ export async function seedInitialDocumentsIfNeeded(): Promise<DocumentRecord[]> 
       await saveDocument(record);
       created.push(record);
     }
-    localStorage.setItem(SEEDED_FLAG, '1');
+    try {
+      localStorage.setItem(SEEDED_FLAG, '1');
+    } catch {
+      // Ignore restricted localStorage write
+    }
     return created;
   } catch (err) {
     console.warn('Could not seed starter PDFs:', err);
@@ -548,8 +603,15 @@ export function arrayBufferToBase64(buf: ArrayBuffer): string {
 }
 
 export function base64ToArrayBuffer(b64: string): ArrayBuffer {
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return bytes.buffer;
+  if (!b64 || typeof b64 !== 'string') {
+    throw new Error('Missing or malformed base64 document payload.');
+  }
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes.buffer;
+  } catch {
+    throw new Error('Corrupted base64 document payload in backup.');
+  }
 }

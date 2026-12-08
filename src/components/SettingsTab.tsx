@@ -449,6 +449,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                       : `Cleared ${res.prunedCount} old version(s), freeing ${formatBytes(res.freedBytes)}.`
                   );
                   setTimeout(() => setBackupNotice(null), 3200);
+                } catch {
+                  setBackupNotice(
+                    settings.language === 'bn'
+                      ? 'পুরনো সংস্করণ মুছতে সমস্যা হয়েছে।'
+                      : 'Failed to prune old versions.'
+                  );
+                  setTimeout(() => setBackupNotice(null), 3200);
                 } finally {
                   setPruningVersions(false);
                 }

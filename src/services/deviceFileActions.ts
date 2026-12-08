@@ -96,7 +96,7 @@ export async function saveBufferToDeviceStorage(
         saveFile?: (
           name: string,
           data: Uint8Array
-        ) => Promise<{ saved?: boolean; canceled?: boolean; filePath?: string }>;
+        ) => Promise<{ saved?: boolean; canceled?: boolean; filePath?: string; error?: string }>;
       };
     }
   ).desktopPdfBridge;
@@ -109,8 +109,14 @@ export async function saveBufferToDeviceStorage(
           message: `Saved to ${res.filePath || safeName}`,
           variant: 'success',
         });
+        return;
       }
-      if (!res?.canceled || res?.saved) return;
+      if (!res?.canceled) {
+        emitAppToast({
+          message: res?.error || 'Failed to save file.',
+          variant: 'error',
+        });
+      }
       return;
     } catch (err) {
       emitAppToast({

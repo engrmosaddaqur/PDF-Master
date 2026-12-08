@@ -45,6 +45,13 @@ export type DesktopShellAction =
   | 'toggleDevTools'
   | 'quit';
 
+export interface DesktopHtmlToPdfOptions {
+  pageSize?: 'A4' | 'Letter';
+  landscape?: boolean;
+  marginInches?: number;
+  preferCSSPageSize?: boolean;
+}
+
 export interface DesktopPdfBridge {
   isDesktop?: boolean;
   platform?: string;
@@ -53,7 +60,11 @@ export interface DesktopPdfBridge {
   saveFile?: (
     name: string,
     data: Uint8Array
-  ) => Promise<{ saved?: boolean; canceled?: boolean; filePath?: string }>;
+  ) => Promise<{ saved?: boolean; canceled?: boolean; filePath?: string; error?: string }>;
+  printHtmlToPdf?: (
+    html: string,
+    options?: DesktopHtmlToPdfOptions
+  ) => Promise<{ ok: boolean; bytes?: unknown; error?: string }>;
   setLanguage?: (lang: 'en' | 'bn') => Promise<{ ok: boolean }>;
   setThemeBackground?: (isDark: boolean) => Promise<{ ok: boolean }>;
   windowMinimize?: () => Promise<{ ok: boolean }>;
@@ -152,4 +163,19 @@ export function toArrayBufferFromDesktopBytes(raw: unknown): ArrayBuffer | null 
     return new Uint8Array((raw as { data: number[] }).data).buffer;
   }
   return null;
+}
+
+export async function renderHtmlToVectorPdf(
+  html: string,
+  options?: DesktopHtmlToPdfOptions
+): Promise<ArrayBuffer | null> {
+  const bridge = getDesktopBridge();
+  if (!bridge?.printHtmlToPdf) return null;
+  try {
+    const res = await bridge.printHtmlToPdf(html, options);
+    if (!res?.ok || !res.bytes) return null;
+    return toArrayBufferFromDesktopBytes(res.bytes);
+  } catch {
+    return null;
+  }
 }

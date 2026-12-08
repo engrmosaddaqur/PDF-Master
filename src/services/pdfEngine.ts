@@ -20,6 +20,16 @@ import {
   PDFDropdown,
   PDFOptionList,
   PDFRadioGroup,
+  decodePDFRawStream,
+  moveTo,
+  appendQuadraticCurve,
+  lineTo,
+  stroke,
+  setLineWidth,
+  setLineCap,
+  setStrokingColor,
+  pushGraphicsState,
+  popGraphicsState,
   type PDFFont,
 } from 'pdf-lib';
 import type {
@@ -34,9 +44,72 @@ import type {
   TextReplacementEdit,
 } from '../types';
 import { resolveScanPageDimensions, type ScanCompileOptions } from './imageProcessing';
-export { encryptPdfWithPassword } from './pdfSecurity';
+import { sanitizePageContentStreamsForBoxes, type PdfBox } from './pdfContentStream';
+export {
+  encryptPdfWithPassword,
+  decryptPdfWithPassword,
+  type PdfEncryptionCipher,
+  type PdfPermissionsOptions,
+  type EncryptPdfOptions,
+} from './pdfSecurity';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+function getPdfJsAssetConfig(): { standardFontDataUrl: string; cMapUrl: string; cMapPacked: true } {
+  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+  if (env?.VITE_PDFJS_STANDARD_FONTS_URL && env?.VITE_PDFJS_CMAPS_URL) {
+    return {
+      standardFontDataUrl: env.VITE_PDFJS_STANDARD_FONTS_URL,
+      cMapUrl: env.VITE_PDFJS_CMAPS_URL,
+      cMapPacked: true,
+    };
+  }
+  const base = env?.BASE_URL || '/';
+  const prefix = base.endsWith('/') ? base : `${base}/`;
+  return {
+    standardFontDataUrl: `${prefix}pdfjs/standard_fonts/`,
+    cMapUrl: `${prefix}pdfjs/cmaps/`,
+    cMapPacked: true,
+  };
+}
+
+function buildPdfJsDocParams(
+  data: Uint8Array,
+  extra?: { password?: string }
+) {
+  return {
+    data,
+    ...getPdfJsAssetConfig(),
+    ...(extra?.password !== undefined ? { password: extra.password } : {}),
+  };
+}
+
+function requireCanvas2dContext(
+  canvas: HTMLCanvasElement,
+  options?: CanvasRenderingContext2DSettings
+): CanvasRenderingContext2D {
+  const ctx = options ? canvas.getContext('2d', options) : canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Canvas 2D graphics context is unavailable (insufficient memory or disabled hardware acceleration).');
+  }
+  return ctx;
+}
+
+function decodeDataUrlToUint8Array(dataUrl: string, label = 'encoded image'): Uint8Array {
+  const commaIdx = dataUrl.indexOf(',');
+  const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+  if (!base64) {
+    throw new Error(`Invalid ${label} data URL.`);
+  }
+  try {
+    const bin = atob(base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  } catch {
+    throw new Error(`Malformed base64 payload in ${label}.`);
+  }
+}
 
 export const PAPER_DIMENSIONS: Record<PaperSizeKey, PaperDimension> = {
   A0: { key: 'A0', label: 'A0 (841 × 1189 mm)', widthPt: PageSizes.A0[0], heightPt: PageSizes.A0[1], widthMm: 841, heightMm: 1189 },
@@ -59,15 +132,17 @@ export function cloneBuffer(buf: ArrayBuffer): ArrayBuffer {
 }
 
 export function hexToRgb(hex: string) {
-  const clean = hex.replace('#', '');
+  const clean = (hex || '').replace('#', '').replace(/[^0-9a-fA-F]/g, '');
+  if (!clean) return rgb(0, 0, 0);
   const full =
     clean.length === 3
       ? clean
           .split('')
           .map((c) => c + c)
           .join('')
-      : clean.padEnd(6, '0');
+      : clean.slice(0, 6).padEnd(6, '0');
   const num = parseInt(full, 16);
+  if (Number.isNaN(num)) return rgb(0, 0, 0);
   const r = ((num >> 16) & 255) / 255;
   const g = ((num >> 8) & 255) / 255;
   const b = (num & 255) / 255;
@@ -345,7 +420,7 @@ export async function renderUnicodeTextPng(opts: {
   const fontSpec = `${opts.italic ? 'italic ' : ''}${opts.bold ? '700 ' : '400 '}${opts.fontSize}px ${cssStack}`;
 
   const measureCanvas = document.createElement('canvas');
-  const mCtx = measureCanvas.getContext('2d')!;
+  const mCtx = requireCanvas2dContext(measureCanvas);
   mCtx.font = fontSpec;
   if (opts.letterSpacing && 'letterSpacing' in mCtx) {
     (mCtx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = `${opts.letterSpacing}px`;
@@ -421,39 +496,43 @@ export async function renderUnicodeTextPng(opts: {
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.ceil(widthPt * dpr));
   canvas.height = Math.max(1, Math.ceil(heightPt * dpr));
-  const ctx = canvas.getContext('2d')!;
-  ctx.scale(dpr, dpr);
-  ctx.font = fontSpec;
-  ctx.fillStyle = opts.color;
-  ctx.textBaseline = 'top';
-  if (opts.letterSpacing && 'letterSpacing' in ctx) {
-    (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = `${opts.letterSpacing}px`;
-  }
-
-  wrappedLines.forEach((line, idx) => {
-    const y = padTop + idx * lineHeight;
-    const m = ctx.measureText(line);
-    const lw = Math.max(m.width, (m.actualBoundingBoxRight || 0) + Math.max(0, m.actualBoundingBoxLeft || 0));
-    let x = 4;
-    if (opts.align === 'center') x = (widthPt - lw) / 2;
-    if (opts.align === 'right') x = widthPt - lw - 4;
-    ctx.fillText(line, x, y);
-    if (opts.underline && lw > 0) {
-      ctx.strokeStyle = opts.color;
-      ctx.lineWidth = Math.max(1, opts.fontSize * 0.07);
-      ctx.beginPath();
-      ctx.moveTo(x, y + opts.fontSize * 1.12);
-      ctx.lineTo(x + lw, y + opts.fontSize * 1.12);
-      ctx.stroke();
+  try {
+    const ctx = requireCanvas2dContext(canvas);
+    ctx.scale(dpr, dpr);
+    ctx.font = fontSpec;
+    ctx.fillStyle = opts.color;
+    ctx.textBaseline = 'top';
+    if (opts.letterSpacing && 'letterSpacing' in ctx) {
+      (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = `${opts.letterSpacing}px`;
     }
-  });
 
-  const dataUrl = canvas.toDataURL('image/png');
-  const base64 = dataUrl.split(',')[1];
-  const bin = atob(base64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return { pngBytes: bytes, widthPt, heightPt };
+    wrappedLines.forEach((line, idx) => {
+      const y = padTop + idx * lineHeight;
+      const m = ctx.measureText(line);
+      const lw = Math.max(m.width, (m.actualBoundingBoxRight || 0) + Math.max(0, m.actualBoundingBoxLeft || 0));
+      let x = 4;
+      if (opts.align === 'center') x = (widthPt - lw) / 2;
+      if (opts.align === 'right') x = widthPt - lw - 4;
+      ctx.fillText(line, x, y);
+      if (opts.underline && lw > 0) {
+        ctx.strokeStyle = opts.color;
+        ctx.lineWidth = Math.max(1, opts.fontSize * 0.07);
+        ctx.beginPath();
+        ctx.moveTo(x, y + opts.fontSize * 1.12);
+        ctx.lineTo(x + lw, y + opts.fontSize * 1.12);
+        ctx.stroke();
+      }
+    });
+
+    const dataUrl = canvas.toDataURL('image/png');
+    const bytes = decodeDataUrlToUint8Array(dataUrl, 'text overlay PNG');
+    return { pngBytes: bytes, widthPt, heightPt };
+  } finally {
+    measureCanvas.width = 0;
+    measureCanvas.height = 0;
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 // Cache a single PDFDocumentProxy per ArrayBuffer so 150+ page PDFs are parsed once instead of per-page
@@ -469,7 +548,7 @@ export async function getSharedPdfDocument(
   }
   let cached = pdfDocCache.get(pdfBytes);
   if (!cached) {
-    const task = pdfjsLib.getDocument({ data: new Uint8Array(cloneBuffer(pdfBytes)) });
+    const task = pdfjsLib.getDocument(buildPdfJsDocParams(new Uint8Array(cloneBuffer(pdfBytes))));
     cached = task.promise.catch((err) => {
       pdfDocCache.delete(pdfBytes);
       throw err;
@@ -485,13 +564,15 @@ export async function getPdfDocumentInfo(
 ): Promise<{ pageCount: number; title?: string; author?: string; subject?: string; keywords?: string }> {
   let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
   const pdf = password
-    ? await (loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(cloneBuffer(pdfBytes)), password })).promise
+    ? await (loadingTask = pdfjsLib.getDocument(
+        buildPdfJsDocParams(new Uint8Array(cloneBuffer(pdfBytes)), { password })
+      )).promise
     : await getSharedPdfDocument(pdfBytes);
   const meta = await pdf.getMetadata().catch(() => null);
   const info = (meta?.info ?? {}) as Record<string, unknown>;
   const pageCount = pdf.numPages;
   if (loadingTask) {
-    await loadingTask.destroy();
+    await loadingTask.destroy().catch(() => {});
   }
   return {
     pageCount,
@@ -561,7 +642,7 @@ export async function renderPageToCanvas(
       canvas.width = Math.max(1, Math.floor(viewport.width));
       canvas.height = Math.max(1, Math.floor(viewport.height));
 
-      const ctx = canvas.getContext('2d')!;
+      const ctx = requireCanvas2dContext(canvas);
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       if (transparentBackground) {
         ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -617,18 +698,24 @@ export async function renderPageThumbnail(
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.floor(viewport.width));
   canvas.height = Math.max(1, Math.floor(viewport.height));
-  const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  await page.render({ canvasContext: ctx, viewport, canvas }).promise;
-  return canvas.toDataURL('image/jpeg', 0.8);
+  try {
+    const ctx = requireCanvas2dContext(canvas);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+    return canvas.toDataURL('image/jpeg', 0.8);
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 export async function renderPageToDataUrl(
   pdfBytes: ArrayBuffer,
   pageNumber: number,
   scale = 2,
-  format: 'image/png' | 'image/jpeg' = 'image/png'
+  format: 'image/png' | 'image/jpeg' | 'image/webp' = 'image/png',
+  quality = 0.92
 ): Promise<string> {
   const pdf = await getSharedPdfDocument(pdfBytes);
   const page = await pdf.getPage(Math.max(1, Math.min(pageNumber, pdf.numPages)));
@@ -636,11 +723,16 @@ export async function renderPageToDataUrl(
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.floor(viewport.width));
   canvas.height = Math.max(1, Math.floor(viewport.height));
-  const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  await page.render({ canvasContext: ctx, viewport, canvas }).promise;
-  return canvas.toDataURL(format, 0.92);
+  try {
+    const ctx = requireCanvas2dContext(canvas);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+    return canvas.toDataURL(format, Math.max(0.4, Math.min(1, quality)));
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 export async function extractSinglePageText(
@@ -1154,15 +1246,27 @@ export async function applyPdfEditsToBytes(
     return bold ? bundle.bold : bundle.regular;
   };
 
-  const isCustomDesktopFont = (family: PdfFontFamily) =>
-    family === 'calibri' ||
-    family === 'cambria' ||
-    family === 'georgia' ||
-    family === 'verdana' ||
-    family === 'tahoma' ||
-    family === 'garamond' ||
-    family === 'trebuchet' ||
-    family === 'bengali';
+  const hasArabicCjkOrEmoji = (text: string) => {
+    for (const ch of text) {
+      const cp = ch.codePointAt(0) ?? 0;
+      if (cp <= 0xff) continue;
+      if (cp >= 0x0980 && cp <= 0x09ff) continue;
+      if (cp === 0x0964 || cp === 0x0965 || cp === 0x200c || cp === 0x200d) continue;
+      if (
+        cp === 0x2013 ||
+        cp === 0x2014 ||
+        cp === 0x2018 ||
+        cp === 0x2019 ||
+        cp === 0x201c ||
+        cp === 0x201d ||
+        cp === 0x2026
+      ) {
+        continue;
+      }
+      return true;
+    }
+    return false;
+  };
 
   const pickStandardFont = (family: PdfFontFamily, bold: boolean, italic: boolean) => {
     if (family === 'mono' || family === 'courier') {
@@ -1200,14 +1304,15 @@ export async function applyPdfEditsToBytes(
       const c = document.createElement('canvas');
       c.width = Math.max(1, img.naturalWidth || 200);
       c.height = Math.max(1, img.naturalHeight || 200);
-      const ctx = c.getContext('2d')!;
-      ctx.drawImage(img, 0, 0, c.width, c.height);
-      const pngUrl = c.toDataURL('image/png');
-      const b64 = pngUrl.split(',')[1] || '';
-      const bin = atob(b64);
-      const out = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-      return out;
+      try {
+        const ctx = requireCanvas2dContext(c);
+        ctx.drawImage(img, 0, 0, c.width, c.height);
+        const pngUrl = c.toDataURL('image/png');
+        return decodeDataUrlToUint8Array(pngUrl, 'normalized PNG overlay');
+      } finally {
+        c.width = 0;
+        c.height = 0;
+      }
     };
 
     const base64 = dataUrl.split(',')[1];
@@ -1300,57 +1405,62 @@ export async function applyPdfEditsToBytes(
     const c = document.createElement('canvas');
     c.width = cw;
     c.height = ch;
-    const ctx = c.getContext('2d')!;
+    try {
+      const ctx = requireCanvas2dContext(c);
 
-    const radiusPx = Math.min(cw, ch) * (radiusPct / 100);
-    const traceRoundedPath = (inset = 0) => {
-      const rw = Math.max(4, cw - inset * 2);
-      const rh = Math.max(4, ch - inset * 2);
-      const r = Math.max(0, Math.min(Math.min(rw, rh) / 2, radiusPx - inset));
-      ctx.beginPath();
-      if (typeof ctx.roundRect === 'function') {
-        ctx.roundRect(inset, inset, rw, rh, r);
-      } else {
-        ctx.moveTo(inset + r, inset);
-        ctx.lineTo(inset + rw - r, inset);
-        ctx.quadraticCurveTo(inset + rw, inset, inset + rw, inset + r);
-        ctx.lineTo(inset + rw, inset + rh - r);
-        ctx.quadraticCurveTo(inset + rw, inset + rh, inset + rw - r, inset + rh);
-        ctx.lineTo(inset + r, inset + rh);
-        ctx.quadraticCurveTo(inset, inset + rh, inset, inset + rh - r);
-        ctx.lineTo(inset, inset + r);
-        ctx.quadraticCurveTo(inset, inset, inset + r, inset);
-      }
-      ctx.closePath();
-    };
+      const radiusPx = Math.min(cw, ch) * (radiusPct / 100);
+      const traceRoundedPath = (inset = 0) => {
+        const rw = Math.max(4, cw - inset * 2);
+        const rh = Math.max(4, ch - inset * 2);
+        const r = Math.max(0, Math.min(Math.min(rw, rh) / 2, radiusPx - inset));
+        ctx.beginPath();
+        if (typeof ctx.roundRect === 'function') {
+          ctx.roundRect(inset, inset, rw, rh, r);
+        } else {
+          ctx.moveTo(inset + r, inset);
+          ctx.lineTo(inset + rw - r, inset);
+          ctx.quadraticCurveTo(inset + rw, inset, inset + rw, inset + r);
+          ctx.lineTo(inset + rw, inset + rh - r);
+          ctx.quadraticCurveTo(inset + rw, inset + rh, inset + rw - r, inset + rh);
+          ctx.lineTo(inset + r, inset + rh);
+          ctx.quadraticCurveTo(inset, inset + rh, inset, inset + rh - r);
+          ctx.lineTo(inset, inset + r);
+          ctx.quadraticCurveTo(inset, inset, inset + r, inset);
+        }
+        ctx.closePath();
+      };
 
-    ctx.save();
-    if (radiusPx > 0) {
-      traceRoundedPath(0);
-      ctx.clip();
-    }
-    const filters: string[] = [];
-    if (brightness !== 100) filters.push(`brightness(${brightness}%)`);
-    if (contrast !== 100) filters.push(`contrast(${contrast}%)`);
-    if (grayscale) filters.push('grayscale(100%)');
-    if (filters.length > 0) ctx.filter = filters.join(' ');
-
-    ctx.translate(cw / 2, ch / 2);
-    ctx.scale(flipX ? -1 : 1, flipY ? -1 : 1);
-    ctx.drawImage(imgEl, -cw / 2, -ch / 2, cw, ch);
-    ctx.restore();
-
-    if (borderW > 0) {
-      const strokePx = borderW * pxScale;
       ctx.save();
-      traceRoundedPath(strokePx / 2);
-      ctx.strokeStyle = imgOv.borderColor || '#142B4A';
-      ctx.lineWidth = strokePx;
-      ctx.stroke();
-      ctx.restore();
-    }
+      if (radiusPx > 0) {
+        traceRoundedPath(0);
+        ctx.clip();
+      }
+      const filters: string[] = [];
+      if (brightness !== 100) filters.push(`brightness(${brightness}%)`);
+      if (contrast !== 100) filters.push(`contrast(${contrast}%)`);
+      if (grayscale) filters.push('grayscale(100%)');
+      if (filters.length > 0) ctx.filter = filters.join(' ');
 
-    return c.toDataURL('image/png');
+      ctx.translate(cw / 2, ch / 2);
+      ctx.scale(flipX ? -1 : 1, flipY ? -1 : 1);
+      ctx.drawImage(imgEl, -cw / 2, -ch / 2, cw, ch);
+      ctx.restore();
+
+      if (borderW > 0) {
+        const strokePx = borderW * pxScale;
+        ctx.save();
+        traceRoundedPath(strokePx / 2);
+        ctx.strokeStyle = imgOv.borderColor || '#142B4A';
+        ctx.lineWidth = strokePx;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      return c.toDataURL('image/png');
+    } finally {
+      c.width = 0;
+      c.height = 0;
+    }
   };
 
   type PageRef = ReturnType<PDFDocument['getPages']>[number];
@@ -1381,39 +1491,64 @@ export async function applyPdfEditsToBytes(
       let drewVectorBengali = false;
       if (
         canUseNotoBengaliVector(rep.newText, rep.fontFamily) &&
-        (rep.letterSpacing || 0) === 0 &&
-        !rep.italic &&
-        !rep.newText.includes('\n')
+        !rep.italic
       ) {
         const bnFont = await getBengaliFont(rep.bold);
         if (bnFont) {
           try {
             const col = hexToRgb(rep.color);
-            const tw = bnFont.widthOfTextAtSize(rep.newText, rep.fontSize);
-            const boxW = Math.max(rep.width, tw);
-            let drawX = rep.x;
-            if (rep.align === 'center') drawX = rep.x + (boxW - tw) / 2;
-            if (rep.align === 'right') drawX = rep.x + boxW - tw;
-            const baselineTop = rep.y + rep.fontSize * 0.9;
-            const txtPt = vm.mapBaselineText(drawX, baselineTop, 0);
-            page.drawText(rep.newText, {
-              x: txtPt.x,
-              y: txtPt.y,
-              size: rep.fontSize,
-              font: bnFont,
-              color: col,
-              ...(txtPt.angleDeg !== 0 ? { rotate: degrees(txtPt.angleDeg) } : {}),
-            });
-            if (rep.underline && tw > 0) {
-              const u1 = vm.mapPoint(drawX, baselineTop + 2);
-              const u2 = vm.mapPoint(drawX + tw, baselineTop + 2);
-              page.drawLine({
-                start: { x: u1.x, y: u1.y },
-                end: { x: u2.x, y: u2.y },
-                thickness: Math.max(0.8, rep.fontSize * 0.07),
-                color: col,
-              });
+            const spacing = rep.letterSpacing || 0;
+            const rawLines = rep.newText.split('\n');
+            const maxLineW = Math.max(rep.width + 40, vm.visW - rep.x - 12);
+            const wrappedLines: string[] = [];
+            for (const rawLine of rawLines) {
+              if (!rawLine.trim()) {
+                wrappedLines.push('');
+                continue;
+              }
+              const words = rawLine.split(/\s+/);
+              let cur = '';
+              for (const w of words) {
+                const test = cur ? `${cur} ${w}` : w;
+                if (bnFont.widthOfTextAtSize(test, rep.fontSize) > maxLineW && cur) {
+                  wrappedLines.push(cur);
+                  cur = w;
+                } else {
+                  cur = test;
+                }
+              }
+              if (cur) wrappedLines.push(cur);
             }
+
+            const lineStep = rep.fontSize * 1.38;
+            wrappedLines.forEach((ln, idx) => {
+              if (!ln) return;
+              const tw = bnFont.widthOfTextAtSize(ln, rep.fontSize) + Math.max(0, ln.length - 1) * spacing;
+              const boxW = Math.max(rep.width, tw);
+              let drawX = rep.x;
+              if (rep.align === 'center') drawX = rep.x + (boxW - tw) / 2;
+              if (rep.align === 'right') drawX = rep.x + boxW - tw;
+              const baselineTop = rep.y + rep.fontSize * 0.9 + idx * lineStep;
+              const txtPt = vm.mapBaselineText(drawX, baselineTop, 0);
+              page.drawText(ln, {
+                x: txtPt.x,
+                y: txtPt.y,
+                size: rep.fontSize,
+                font: bnFont,
+                color: col,
+                ...(txtPt.angleDeg !== 0 ? { rotate: degrees(txtPt.angleDeg) } : {}),
+              });
+              if (rep.underline && tw > 0) {
+                const u1 = vm.mapPoint(drawX, baselineTop + 2);
+                const u2 = vm.mapPoint(drawX + tw, baselineTop + 2);
+                page.drawLine({
+                  start: { x: u1.x, y: u1.y },
+                  end: { x: u2.x, y: u2.y },
+                  thickness: Math.max(0.8, rep.fontSize * 0.07),
+                  color: col,
+                });
+              }
+            });
             drewVectorBengali = true;
           } catch {
             drewVectorBengali = false;
@@ -1422,12 +1557,7 @@ export async function applyPdfEditsToBytes(
       }
 
       if (!drewVectorBengali) {
-        if (
-          hasNonWinAnsiChars(rep.newText) ||
-          (rep.letterSpacing || 0) !== 0 ||
-          rep.newText.includes('\n') ||
-          isCustomDesktopFont(rep.fontFamily)
-        ) {
+        if (hasNonWinAnsiChars(rep.newText) || hasArabicCjkOrEmoji(rep.newText)) {
           const availableW = rep.newText.includes('\n')
             ? Math.max(rep.width + 24, 320)
             : Math.max(rep.width + 40, vm.visW - rep.x - 12);
@@ -1453,33 +1583,81 @@ export async function applyPdfEditsToBytes(
             ...(imgPt.angleDeg !== 0 ? { rotate: degrees(imgPt.angleDeg) } : {}),
           });
         } else {
+          // True vector rendering for Latin & custom desktop fonts, including multiline & letterSpacing
           const font = pickStandardFont(rep.fontFamily, rep.bold, rep.italic);
           const col = hexToRgb(rep.color);
-          const tw = font.widthOfTextAtSize(rep.newText, rep.fontSize);
-          const boxW = Math.max(rep.width, tw);
-          let drawX = rep.x;
-          if (rep.align === 'center') drawX = rep.x + (boxW - tw) / 2;
-          if (rep.align === 'right') drawX = rep.x + boxW - tw;
-          const baselineTop = rep.y + rep.fontSize * 0.9;
-          const txtPt = vm.mapBaselineText(drawX, baselineTop, 0);
-          page.drawText(rep.newText, {
-            x: txtPt.x,
-            y: txtPt.y,
-            size: rep.fontSize,
-            font,
-            color: col,
-            ...(txtPt.angleDeg !== 0 ? { rotate: degrees(txtPt.angleDeg) } : {}),
-          });
-          if (rep.underline && tw > 0) {
-            const u1 = vm.mapPoint(drawX, baselineTop + 2);
-            const u2 = vm.mapPoint(drawX + tw, baselineTop + 2);
-            page.drawLine({
-              start: { x: u1.x, y: u1.y },
-              end: { x: u2.x, y: u2.y },
-              thickness: Math.max(0.8, rep.fontSize * 0.07),
-              color: col,
-            });
+          const spacing = rep.letterSpacing || 0;
+          const maxLineW = rep.newText.includes('\n')
+            ? Math.max(rep.width + 24, 320)
+            : Math.max(rep.width + 40, vm.visW - rep.x - 12);
+          const outLines: string[] = [];
+          for (const rawLine of rep.newText.split('\n')) {
+            if (!rawLine.trim()) {
+              outLines.push('');
+              continue;
+            }
+            const words = rawLine.split(/\s+/);
+            let cur = '';
+            for (const w of words) {
+              const test = cur ? `${cur} ${w}` : w;
+              const estW = font.widthOfTextAtSize(test, rep.fontSize) + Math.max(0, test.length - 1) * spacing;
+              if (estW > maxLineW && cur) {
+                outLines.push(cur);
+                cur = w;
+              } else {
+                cur = test;
+              }
+            }
+            if (cur) outLines.push(cur);
           }
+
+          const lineStep = rep.fontSize * 1.32;
+          outLines.forEach((line, idx) => {
+            if (!line) return;
+            const tw = font.widthOfTextAtSize(line, rep.fontSize) + Math.max(0, line.length - 1) * spacing;
+            const boxW = Math.max(rep.width, tw);
+            let drawX = rep.x;
+            if (rep.align === 'center') drawX = rep.x + (boxW - tw) / 2;
+            if (rep.align === 'right') drawX = rep.x + boxW - tw;
+            const baselineTop = rep.y + rep.fontSize * 0.9 + idx * lineStep;
+
+            if (Math.abs(spacing) > 0.05) {
+              let cursorX = drawX;
+              for (const ch of line) {
+                const chPt = vm.mapBaselineText(cursorX, baselineTop, 0);
+                page.drawText(ch, {
+                  x: chPt.x,
+                  y: chPt.y,
+                  size: rep.fontSize,
+                  font,
+                  color: col,
+                  ...(chPt.angleDeg !== 0 ? { rotate: degrees(chPt.angleDeg) } : {}),
+                });
+                cursorX += font.widthOfTextAtSize(ch, rep.fontSize) + spacing;
+              }
+            } else {
+              const txtPt = vm.mapBaselineText(drawX, baselineTop, 0);
+              page.drawText(line, {
+                x: txtPt.x,
+                y: txtPt.y,
+                size: rep.fontSize,
+                font,
+                color: col,
+                ...(txtPt.angleDeg !== 0 ? { rotate: degrees(txtPt.angleDeg) } : {}),
+              });
+            }
+
+            if (rep.underline && tw > 0) {
+              const u1 = vm.mapPoint(drawX, baselineTop + 2);
+              const u2 = vm.mapPoint(drawX + tw, baselineTop + 2);
+              page.drawLine({
+                start: { x: u1.x, y: u1.y },
+                end: { x: u2.x, y: u2.y },
+                thickness: Math.max(0.8, rep.fontSize * 0.07),
+                color: col,
+              });
+            }
+          });
         }
       }
     }
@@ -1590,11 +1768,7 @@ export async function applyPdfEditsToBytes(
 
     if (drewVectorBengali) return;
 
-    if (
-      hasNonWinAnsiChars(tb.text) ||
-      (tb.letterSpacing || 0) !== 0 ||
-      isCustomDesktopFont(tb.fontFamily)
-    ) {
+    if (hasNonWinAnsiChars(tb.text) || hasArabicCjkOrEmoji(tb.text)) {
       const rendered = await renderUnicodeTextPng({
         text: tb.text,
         fontSize: tb.fontSize,
@@ -1897,39 +2071,66 @@ export async function applyPdfEditsToBytes(
       const pts = ann.points;
       const thick = ann.strokeWidth || 2.5;
       const op = ann.opacity ?? 1;
-      const smoothPts: Array<{ x: number; y: number }> = [pts[0]];
-      if (pts.length === 2) {
-        smoothPts.push(pts[1]);
-      } else {
-        for (let i = 1; i < pts.length - 1; i++) {
-          const prev = smoothPts[smoothPts.length - 1];
-          const ctrl = pts[i];
-          const nextMid = {
-            x: (pts[i].x + pts[i + 1].x) / 2,
-            y: (pts[i].y + pts[i + 1].y) / 2,
-          };
-          for (let s = 1; s <= 4; s++) {
-            const t = s / 4;
-            const mt = 1 - t;
-            smoothPts.push({
-              x: mt * mt * prev.x + 2 * mt * t * ctrl.x + t * t * nextMid.x,
-              y: mt * mt * prev.y + 2 * mt * t * ctrl.y + t * t * nextMid.y,
-            });
+
+      if (op >= 0.98 && pts.length >= 2) {
+        // Emit crisp native PDF cubic Bézier path operators for pen ink
+        const mappedPts = pts.map((p) => vm.mapPoint(p.x, p.y));
+        const ops = [
+          pushGraphicsState(),
+          setStrokingColor(color),
+          setLineWidth(thick),
+          setLineCap(LineCapStyle.Round),
+          moveTo(mappedPts[0].x, mappedPts[0].y),
+        ];
+        if (mappedPts.length === 2) {
+          ops.push(lineTo(mappedPts[1].x, mappedPts[1].y));
+        } else {
+          for (let i = 1; i < mappedPts.length - 1; i++) {
+            const ctrl = mappedPts[i];
+            const midX = (mappedPts[i].x + mappedPts[i + 1].x) / 2;
+            const midY = (mappedPts[i].y + mappedPts[i + 1].y) / 2;
+            ops.push(appendQuadraticCurve(ctrl.x, ctrl.y, midX, midY));
           }
+          const last = mappedPts[mappedPts.length - 1];
+          ops.push(lineTo(last.x, last.y));
         }
-        smoothPts.push(pts[pts.length - 1]);
-      }
-      for (let i = 1; i < smoothPts.length; i++) {
-        const p1 = vm.mapPoint(smoothPts[i - 1].x, smoothPts[i - 1].y);
-        const p2 = vm.mapPoint(smoothPts[i].x, smoothPts[i].y);
-        page.drawLine({
-          start: { x: p1.x, y: p1.y },
-          end: { x: p2.x, y: p2.y },
-          thickness: thick,
-          color,
-          lineCap: LineCapStyle.Round,
-          opacity: op,
-        });
+        ops.push(stroke(), popGraphicsState());
+        page.pushOperators(...ops);
+      } else {
+        const smoothPts: Array<{ x: number; y: number }> = [pts[0]];
+        if (pts.length === 2) {
+          smoothPts.push(pts[1]);
+        } else {
+          for (let i = 1; i < pts.length - 1; i++) {
+            const prev = smoothPts[smoothPts.length - 1];
+            const ctrl = pts[i];
+            const nextMid = {
+              x: (pts[i].x + pts[i + 1].x) / 2,
+              y: (pts[i].y + pts[i + 1].y) / 2,
+            };
+            for (let s = 1; s <= 4; s++) {
+              const t = s / 4;
+              const mt = 1 - t;
+              smoothPts.push({
+                x: mt * mt * prev.x + 2 * mt * t * ctrl.x + t * t * nextMid.x,
+                y: mt * mt * prev.y + 2 * mt * t * ctrl.y + t * t * nextMid.y,
+              });
+            }
+          }
+          smoothPts.push(pts[pts.length - 1]);
+        }
+        for (let i = 1; i < smoothPts.length; i++) {
+          const p1 = vm.mapPoint(smoothPts[i - 1].x, smoothPts[i - 1].y);
+          const p2 = vm.mapPoint(smoothPts[i].x, smoothPts[i].y);
+          page.drawLine({
+            start: { x: p1.x, y: p1.y },
+            end: { x: p2.x, y: p2.y },
+            thickness: thick,
+            color,
+            lineCap: LineCapStyle.Round,
+            opacity: op,
+          });
+        }
       }
     } else if (ann.kind === 'sticky') {
       const boxW = Math.max(84, ann.width || 165);
@@ -2152,6 +2353,65 @@ export async function applyPdfEditsToBytes(
           }
         }
       }
+    } else if (ann.kind === 'formField') {
+      const form = doc.getForm();
+      const baseName = (ann.fieldName || `field_${ann.id}`).replace(/[^A-Za-z0-9_.-]/g, '_');
+      let uniqueName = baseName;
+      let suffix = 1;
+      const existingNames = new Set(form.getFields().map((f) => f.getName()));
+      while (existingNames.has(uniqueName)) {
+        uniqueName = `${baseName}_${suffix++}`;
+      }
+      const w = Math.max(16, ann.width || (ann.fieldType === 'checkbox' ? 20 : 160));
+      const h = Math.max(16, ann.height || (ann.fieldType === 'checkbox' ? 20 : 26));
+      const pt = vm.mapRect(ann.x, ann.y, w, h, 0);
+      const borderCol = hexToRgb(ann.color || '#2563EB');
+      const bgCol = ann.fillColor ? hexToRgb(ann.fillColor) : rgb(0.97, 0.98, 1);
+
+      if (ann.fieldType === 'checkbox') {
+        const cb = form.createCheckBox(uniqueName);
+        cb.addToPage(page, {
+          x: pt.x,
+          y: pt.y,
+          width: w,
+          height: h,
+          borderColor: borderCol,
+          backgroundColor: bgCol,
+          borderWidth: 1.4,
+        });
+        if (ann.fieldDefault === 'true') cb.check();
+      } else if (ann.fieldType === 'dropdown') {
+        const dd = form.createDropdown(uniqueName);
+        const opts = ann.fieldOptions?.length ? ann.fieldOptions : ['Option 1', 'Option 2', 'Option 3'];
+        dd.addOptions(opts);
+        dd.addToPage(page, {
+          x: pt.x,
+          y: pt.y,
+          width: w,
+          height: h,
+          borderColor: borderCol,
+          backgroundColor: bgCol,
+          borderWidth: 1.2,
+          font: fontHelv,
+        });
+        if (ann.fieldDefault && opts.includes(ann.fieldDefault)) {
+          dd.select(ann.fieldDefault);
+        }
+      } else {
+        const tf = form.createTextField(uniqueName);
+        tf.addToPage(page, {
+          x: pt.x,
+          y: pt.y,
+          width: w,
+          height: h,
+          borderColor: borderCol,
+          backgroundColor: bgCol,
+          borderWidth: 1.2,
+          font: fontHelv,
+        });
+        tf.setFontSize(Math.max(8, Math.min(18, ann.fontSize || 11)));
+        if (ann.fieldDefault) tf.setText(ann.fieldDefault);
+      }
     }
   };
 
@@ -2161,12 +2421,45 @@ export async function applyPdfEditsToBytes(
     | { kind: 'annotation'; z: number; order: number; behind: boolean; item: AnnotationOverlay };
 
   const pages = doc.getPages();
+  const pagesNeedingRasterRedact = new Set<number>();
+
   for (let pIdx = 0; pIdx < pages.length; pIdx++) {
     const pageNum = pIdx + 1;
     const page = pages[pIdx];
     const vm = makeVisualMapper(page);
 
     const pageReps = edits.replacements.filter((r) => r.pageNumber === pageNum);
+    const pageRedacts = edits.annotations.filter(
+      (an) => an.pageNumber === pageNum && an.kind === 'redact' && an.visible !== false
+    );
+
+    // Strip underlying replaced text from PDF content stream so Ctrl+F / copy-paste won't leak old text
+    if (pageReps.length > 0) {
+      const repBoxes: PdfBox[] = pageReps.map((rep) => {
+        const mx = rep.maskX ?? rep.x;
+        const my = rep.maskY ?? rep.y;
+        const mw = rep.maskWidth ?? rep.width;
+        const mh = rep.maskHeight ?? rep.height;
+        const pt = vm.mapRect(mx, my, mw, mh, 0);
+        return { x1: pt.x, y1: pt.y, x2: pt.x + mw, y2: pt.y + mh };
+      });
+      sanitizePageContentStreamsForBoxes(doc, page, repBoxes);
+    }
+
+    // Object-level Vector Redaction: remove redacted text & interior rules from content stream without rasterizing unless an image intersects
+    if (pageRedacts.length > 0) {
+      const redactBoxes: PdfBox[] = pageRedacts.map((r) => {
+        const pt = vm.mapRect(r.x, r.y, r.width, r.height, 0);
+        return { x1: pt.x, y1: pt.y, x2: pt.x + r.width, y2: pt.y + r.height };
+      });
+      const res = sanitizePageContentStreamsForBoxes(doc, page, redactBoxes, {
+        stripPathsInBoxes: true,
+      });
+      if (res.overlappingImageDetected) {
+        pagesNeedingRasterRedact.add(pageNum);
+      }
+    }
+
     const items: UnifiedRenderItem[] = [];
     edits.addedTexts.forEach((tb, i) => {
       if (tb.pageNumber === pageNum && tb.visible !== false) {
@@ -2240,18 +2533,20 @@ export async function applyPdfEditsToBytes(
     }
   }
 
-  // Forensic Redaction: Permanently raster-flatten any page containing visible redact bars so hidden text cannot be selected or extracted
-  const redactedPages = new Set<number>(
-    edits.annotations
-      .filter((an) => an.kind === 'redact' && an.visible !== false)
-      .map((an) => an.pageNumber)
-  );
-  if (redactedPages.size > 0) {
+  // Scrub identifying document metadata whenever any redaction bar was applied
+  if (edits.annotations.some((an) => an.kind === 'redact' && an.visible !== false)) {
+    doc.setAuthor('');
+    doc.setKeywords([]);
+    doc.setSubject('');
+  }
+
+  // Selective Raster Fallback ONLY on pages where a redact rectangle overlaps an embedded raster image/XObject
+  if (pagesNeedingRasterRedact.size > 0) {
     const preRedactBytes = await doc.save();
-    const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(preRedactBytes) });
+    const loadingTask = pdfjsLib.getDocument(buildPdfJsDocParams(new Uint8Array(preRedactBytes)));
     try {
       const renderedPdf = await loadingTask.promise;
-      const orderedNums = Array.from(redactedPages).sort((a, b) => a - b);
+      const orderedNums = Array.from(pagesNeedingRasterRedact).sort((a, b) => a - b);
       for (const pNum of orderedNums) {
         if (pNum < 1 || pNum > renderedPdf.numPages) continue;
         const pdfJsPage = await renderedPdf.getPage(pNum);
@@ -2262,20 +2557,23 @@ export async function applyPdfEditsToBytes(
         const canvas = document.createElement('canvas');
         canvas.width = Math.max(1, Math.floor(vp.width));
         canvas.height = Math.max(1, Math.floor(vp.height));
-        const ctx = canvas.getContext('2d')!;
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        await pdfJsPage.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
+        try {
+          const ctx = requireCanvas2dContext(canvas);
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          await pdfJsPage.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
 
-        const jpgDataUrl = canvas.toDataURL('image/jpeg', 0.95);
-        const bin = atob(jpgDataUrl.split(',')[1] || '');
-        const jpgBytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) jpgBytes[i] = bin.charCodeAt(i);
-        const embedded = await doc.embedJpg(jpgBytes);
-        const idxZero = pNum - 1;
-        doc.removePage(idxZero);
-        const cleanPage = doc.insertPage(idxZero, [vp1.width, vp1.height]);
-        cleanPage.drawImage(embedded, { x: 0, y: 0, width: vp1.width, height: vp1.height });
+          const jpgDataUrl = canvas.toDataURL('image/jpeg', 0.95);
+          const jpgBytes = decodeDataUrlToUint8Array(jpgDataUrl, 'redacted page JPEG');
+          const embedded = await doc.embedJpg(jpgBytes);
+          const idxZero = pNum - 1;
+          doc.removePage(idxZero);
+          const cleanPage = doc.insertPage(idxZero, [vp1.width, vp1.height]);
+          cleanPage.drawImage(embedded, { x: 0, y: 0, width: vp1.width, height: vp1.height });
+        } finally {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
       }
     } finally {
       await loadingTask.destroy().catch(() => {});
@@ -2316,6 +2614,49 @@ export async function splitPdfByRanges(
   copied.forEach((p) => target.addPage(p));
   const out = await target.save();
   return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+}
+
+export async function splitPdfByMaxSize(
+  buf: ArrayBuffer,
+  maxBytesPerPart: number
+): Promise<ArrayBuffer[]> {
+  const safeMax = Math.max(64 * 1024, maxBytesPerPart);
+  const src = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
+  assertPdfNotEncrypted(src);
+  const total = src.getPageCount();
+  if (total === 0) return [];
+
+  const parts: ArrayBuffer[] = [];
+  let cursor = 0;
+
+  while (cursor < total) {
+    let chunkDoc = await PDFDocument.create();
+    const [firstPage] = await chunkDoc.copyPages(src, [cursor]);
+    chunkDoc.addPage(firstPage);
+    let lastValidBytes = await chunkDoc.save({ useObjectStreams: true });
+    cursor++;
+
+    while (cursor < total) {
+      const testDoc = await PDFDocument.load(lastValidBytes);
+      const [nextPage] = await testDoc.copyPages(src, [cursor]);
+      testDoc.addPage(nextPage);
+      const nextBytes = await testDoc.save({ useObjectStreams: true });
+      if (nextBytes.byteLength > safeMax) {
+        break;
+      }
+      lastValidBytes = nextBytes;
+      cursor++;
+    }
+
+    parts.push(
+      lastValidBytes.buffer.slice(
+        lastValidBytes.byteOffset,
+        lastValidBytes.byteOffset + lastValidBytes.byteLength
+      ) as ArrayBuffer
+    );
+  }
+
+  return parts;
 }
 
 export async function organizePdfPages(
@@ -2725,6 +3066,57 @@ export async function addPageNumbersToPdf(
   return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
 }
 
+export interface BatesNumberingOptions {
+  prefix: string;
+  suffix?: string;
+  startNumber: number;
+  digits: number;
+  position: PageNumberPosition;
+  fontSize?: number;
+  color?: string;
+}
+
+export async function applyBatesNumberingToPdf(
+  buf: ArrayBuffer,
+  options: BatesNumberingOptions
+): Promise<ArrayBuffer> {
+  const doc = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
+  assertPdfNotEncrypted(doc);
+  const font = await doc.embedFont(StandardFonts.HelveticaBold);
+  const pages = doc.getPages();
+  const digits = Math.max(1, Math.min(10, Math.floor(options.digits || 6)));
+  const start = Math.max(0, Math.floor(options.startNumber ?? 1));
+  const fontSize = Math.max(7, Math.min(20, options.fontSize ?? 10));
+  const color = options.color ? hexToRgb(options.color) : rgb(0.12, 0.22, 0.38);
+  const prefix = (options.prefix || '').slice(0, 40);
+  const suffix = (options.suffix || '').slice(0, 40);
+
+  pages.forEach((page, idx) => {
+    const numStr = String(start + idx).padStart(digits, '0');
+    const label = `${prefix}${numStr}${suffix}`;
+    const { visW, visH, toPdfPoint } = getVisualPageGeometry(page);
+    const tw = font.widthOfTextAtSize(label, fontSize);
+    const isTop = options.position.startsWith('top');
+    const vy = isTop ? visH - 24 : 18;
+    let vx = (visW - tw) / 2;
+    if (options.position.endsWith('-left')) vx = 28;
+    else if (options.position.endsWith('-right')) vx = Math.max(28, visW - tw - 28);
+
+    const pt = toPdfPoint(vx, vy, 0);
+    page.drawText(label, {
+      x: pt.x,
+      y: pt.y,
+      size: fontSize,
+      font,
+      color,
+      ...(pt.angleDeg !== 0 ? { rotate: degrees(pt.angleDeg) } : {}),
+    });
+  });
+
+  const out = await doc.save();
+  return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+}
+
 export async function addHeaderFooterToPdf(
   buf: ArrayBuffer,
   headerText: string,
@@ -2848,7 +3240,7 @@ async function rasterCompressPdf(
   scale: number,
   quality: number
 ): Promise<ArrayBuffer> {
-  const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(cloneBuffer(buf)) });
+  const loadingTask = pdfjsLib.getDocument(buildPdfJsDocParams(new Uint8Array(cloneBuffer(buf))));
   try {
     const srcPdf = await loadingTask.promise;
     const outDoc = await PDFDocument.create();
@@ -2860,17 +3252,18 @@ async function rasterCompressPdf(
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(1, Math.floor(vp.width));
       canvas.height = Math.max(1, Math.floor(vp.height));
-      const ctx = canvas.getContext('2d')!;
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      await page.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
-
-      const jpgDataUrl = canvas.toDataURL('image/jpeg', quality);
-      canvas.width = 0;
-      canvas.height = 0;
-      const bin = atob(jpgDataUrl.split(',')[1]);
-      const jpgBytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) jpgBytes[i] = bin.charCodeAt(i);
+      let jpgDataUrl = '';
+      try {
+        const ctx = requireCanvas2dContext(canvas);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
+        jpgDataUrl = canvas.toDataURL('image/jpeg', quality);
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+      const jpgBytes = decodeDataUrlToUint8Array(jpgDataUrl, 'compressed page JPEG');
       const embedded = await outDoc.embedJpg(jpgBytes);
       const newPage = outDoc.addPage([vp1.width, vp1.height]);
       newPage.drawImage(embedded, { x: 0, y: 0, width: vp1.width, height: vp1.height });
@@ -2883,80 +3276,161 @@ async function rasterCompressPdf(
   }
 }
 
-async function smartImageCompressPdf(buf: ArrayBuffer): Promise<ArrayBuffer> {
+async function smartImageCompressPdf(
+  buf: ArrayBuffer,
+  options?: { maxDim?: number; quality?: number }
+): Promise<{ bytes: ArrayBuffer; imagesOptimized: number }> {
+  const maxDim = options?.maxDim ?? 1500;
+  const quality = options?.quality ?? 0.68;
   const doc = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
   assertPdfNotEncrypted(doc);
   const objects = doc.context.enumerateIndirectObjects();
+  let imagesOptimized = 0;
 
   for (const [ref, obj] of objects) {
     if (!(obj instanceof PDFRawStream)) continue;
     const subtype = obj.dict.lookup(PDFName.of('Subtype'));
     if (subtype !== PDFName.of('Image')) continue;
 
-    // Skip images with alpha soft-masks or non-JPEG filters so transparency & sharp line-art stay crisp
+    // Skip images with alpha soft-masks so transparency stays clean
     if (obj.dict.lookup(PDFName.of('SMask')) || obj.dict.lookup(PDFName.of('Mask'))) continue;
+
     const filter = obj.dict.lookup(PDFName.of('Filter'));
     const isJpeg =
       filter === PDFName.of('DCTDecode') ||
       (filter instanceof PDFArray && filter.size() === 1 && filter.get(0) === PDFName.of('DCTDecode'));
-    if (!isJpeg || obj.contents.length < 48 * 1024) continue;
+    const isFlate =
+      filter === PDFName.of('FlateDecode') ||
+      (filter instanceof PDFArray && filter.size() === 1 && filter.get(0) === PDFName.of('FlateDecode'));
+
+    if (!isJpeg && !isFlate) continue;
+    if (obj.contents.length < (isJpeg ? 36 * 1024 : 64 * 1024)) continue;
 
     try {
-      const blob = new Blob([new Uint8Array(obj.contents)], { type: 'image/jpeg' });
-      let drawSrc: CanvasImageSource;
-      let natW = 0;
-      let natH = 0;
-      let cleanup: (() => void) | null = null;
+      let c: HTMLCanvasElement;
+      let targetW = 0;
+      let targetH = 0;
 
-      if (typeof createImageBitmap === 'function') {
-        const bmp = await createImageBitmap(blob);
-        drawSrc = bmp;
-        natW = bmp.width;
-        natH = bmp.height;
-        cleanup = () => bmp.close?.();
-      } else {
-        const url = URL.createObjectURL(blob);
-        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-          const el = new Image();
-          el.onload = () => resolve(el);
-          el.onerror = () => reject(new Error('Decode failed'));
-          el.src = url;
-        }).finally(() => URL.revokeObjectURL(url));
-        drawSrc = img;
-        natW = img.naturalWidth;
-        natH = img.naturalHeight;
-      }
+      if (isJpeg) {
+        const blob = new Blob([new Uint8Array(obj.contents)], { type: 'image/jpeg' });
+        let drawSrc: CanvasImageSource;
+        let natW = 0;
+        let natH = 0;
+        let cleanup: (() => void) | null = null;
 
-      if (natW < 1 || natH < 1) {
+        if (typeof createImageBitmap === 'function') {
+          const bmp = await createImageBitmap(blob);
+          drawSrc = bmp;
+          natW = bmp.width;
+          natH = bmp.height;
+          cleanup = () => bmp.close?.();
+        } else {
+          const url = URL.createObjectURL(blob);
+          const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+            const el = new Image();
+            el.onload = () => resolve(el);
+            el.onerror = () => reject(new Error('Decode failed'));
+            el.src = url;
+          }).finally(() => URL.revokeObjectURL(url));
+          drawSrc = img;
+          natW = img.naturalWidth;
+          natH = img.naturalHeight;
+        }
+
+        if (natW < 1 || natH < 1) {
+          cleanup?.();
+          continue;
+        }
+
+        targetW = natW;
+        targetH = natH;
+        if (Math.max(natW, natH) > maxDim) {
+          const s = maxDim / Math.max(natW, natH);
+          targetW = Math.max(1, Math.round(natW * s));
+          targetH = Math.max(1, Math.round(natH * s));
+        }
+
+        c = document.createElement('canvas');
+        c.width = targetW;
+        c.height = targetH;
+        const ctx = requireCanvas2dContext(c);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, targetW, targetH);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(drawSrc, 0, 0, targetW, targetH);
         cleanup?.();
-        continue;
+      } else {
+        // FlateDecode RGB / Grayscale uncompressed/lossless bitmap > 64KB -> downsample & re-encode cleanly
+        const wNum = obj.dict.lookup(PDFName.of('Width'));
+        const hNum = obj.dict.lookup(PDFName.of('Height'));
+        const bpcNum = obj.dict.lookup(PDFName.of('BitsPerComponent'));
+        const cs = obj.dict.lookup(PDFName.of('ColorSpace'));
+        const w = wNum instanceof PDFNumber ? wNum.asNumber() : 0;
+        const h = hNum instanceof PDFNumber ? hNum.asNumber() : 0;
+        const bpc = bpcNum instanceof PDFNumber ? bpcNum.asNumber() : 8;
+        const isRgb = cs === PDFName.of('DeviceRGB');
+        const isGray = cs === PDFName.of('DeviceGray');
+        if (w < 64 || h < 64 || bpc !== 8 || (!isRgb && !isGray) || obj.dict.lookup(PDFName.of('DecodeParms'))) {
+          continue;
+        }
+        const decoded = decodePDFRawStream(obj).decode();
+        const channels = isRgb ? 3 : 1;
+        if (decoded.length < w * h * channels) continue;
+
+        const srcCanvas = document.createElement('canvas');
+        srcCanvas.width = w;
+        srcCanvas.height = h;
+        try {
+          const sCtx = requireCanvas2dContext(srcCanvas);
+          const imgData = sCtx.createImageData(w, h);
+          const px = imgData.data;
+          if (isRgb) {
+            for (let i = 0, p = 0; i < w * h; i++, p += 3) {
+              const o = i * 4;
+              px[o] = decoded[p];
+              px[o + 1] = decoded[p + 1];
+              px[o + 2] = decoded[p + 2];
+              px[o + 3] = 255;
+            }
+          } else {
+            for (let i = 0; i < w * h; i++) {
+              const o = i * 4;
+              const g = decoded[i];
+              px[o] = g;
+              px[o + 1] = g;
+              px[o + 2] = g;
+              px[o + 3] = 255;
+            }
+          }
+          sCtx.putImageData(imgData, 0, 0);
+
+          targetW = w;
+          targetH = h;
+          if (Math.max(w, h) > maxDim) {
+            const s = maxDim / Math.max(w, h);
+            targetW = Math.max(1, Math.round(w * s));
+            targetH = Math.max(1, Math.round(h * s));
+          }
+
+          c = document.createElement('canvas');
+          c.width = targetW;
+          c.height = targetH;
+          const ctx = requireCanvas2dContext(c);
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(srcCanvas, 0, 0, targetW, targetH);
+        } finally {
+          srcCanvas.width = 0;
+          srcCanvas.height = 0;
+        }
       }
 
-      const maxDim = 1500;
-      let targetW = natW;
-      let targetH = natH;
-      if (Math.max(natW, natH) > maxDim) {
-        const s = maxDim / Math.max(natW, natH);
-        targetW = Math.max(1, Math.round(natW * s));
-        targetH = Math.max(1, Math.round(natH * s));
-      }
-
-      const c = document.createElement('canvas');
-      c.width = targetW;
-      c.height = targetH;
-      const ctx = c.getContext('2d')!;
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, targetW, targetH);
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(drawSrc, 0, 0, targetW, targetH);
-      cleanup?.();
-
-      const jpgDataUrl = c.toDataURL('image/jpeg', 0.68);
-      const bin = atob(jpgDataUrl.split(',')[1] || '');
-      if (bin.length > 0 && bin.length < obj.contents.length * 0.92) {
-        const nextBytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) nextBytes[i] = bin.charCodeAt(i);
+      const jpgDataUrl = c.toDataURL('image/jpeg', quality);
+      c.width = 0;
+      c.height = 0;
+      const nextBytes = decodeDataUrlToUint8Array(jpgDataUrl, 'optimized image JPEG');
+      if (nextBytes.length > 0 && nextBytes.length < obj.contents.length * 0.9) {
         const nextDict = PDFDict.withContext(doc.context);
         nextDict.set(PDFName.of('Type'), PDFName.of('XObject'));
         nextDict.set(PDFName.of('Subtype'), PDFName.of('Image'));
@@ -2967,21 +3441,30 @@ async function smartImageCompressPdf(buf: ArrayBuffer): Promise<ArrayBuffer> {
         nextDict.set(PDFName.of('Filter'), PDFName.of('DCTDecode'));
         nextDict.set(PDFName.of('Length'), PDFNumber.of(nextBytes.length));
         doc.context.assign(ref, PDFRawStream.of(nextDict, nextBytes));
+        imagesOptimized++;
       }
     } catch {
-      // Leave image untouched if browser cannot decode its color encoding
+      // Leave image untouched if decode fails
     }
   }
 
   const out = await doc.save({ useObjectStreams: true });
-  return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+  return {
+    bytes: out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer,
+    imagesOptimized,
+  };
 }
 
 export async function compressPdfWithReport(
   buf: ArrayBuffer,
   mode: 'object-streams' | 'smart-images' | 'raster-medium' | 'raster-compact' | 'target-size',
   targetBytes?: number
-): Promise<{ bytes: ArrayBuffer; achievedTarget: boolean }> {
+): Promise<{
+  bytes: ArrayBuffer;
+  achievedTarget: boolean;
+  vectorPreserved: boolean;
+  imagesOptimized: number;
+}> {
   const doc = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
   assertPdfNotEncrypted(doc);
   const losslessOut = await doc.save({ useObjectStreams: true });
@@ -2994,30 +3477,64 @@ export async function compressPdfWithReport(
     losslessBuf.byteLength <= buf.byteLength ? losslessBuf : cloneBuffer(buf);
 
   if (mode === 'object-streams') {
-    return { bytes: smallestLosslessOrOrig, achievedTarget: true };
+    return {
+      bytes: smallestLosslessOrOrig,
+      achievedTarget: true,
+      vectorPreserved: true,
+      imagesOptimized: 0,
+    };
   }
 
   if (mode === 'smart-images') {
-    const smartBuf = await smartImageCompressPdf(buf);
-    const bytes =
-      smartBuf.byteLength <= smallestLosslessOrOrig.byteLength
-        ? smartBuf
+    const smart = await smartImageCompressPdf(buf, { maxDim: 1600, quality: 0.72 });
+    const picked =
+      smart.bytes.byteLength <= smallestLosslessOrOrig.byteLength
+        ? smart.bytes
         : smallestLosslessOrOrig;
-    return { bytes, achievedTarget: true };
+    return {
+      bytes: picked,
+      achievedTarget: true,
+      vectorPreserved: true,
+      imagesOptimized: smart.bytes.byteLength <= smallestLosslessOrOrig.byteLength ? smart.imagesOptimized : 0,
+    };
   }
 
   if (mode === 'target-size' && targetBytes && targetBytes > 0) {
     if (smallestLosslessOrOrig.byteLength <= targetBytes) {
-      return { bytes: smallestLosslessOrOrig, achievedTarget: true };
+      return {
+        bytes: smallestLosslessOrOrig,
+        achievedTarget: true,
+        vectorPreserved: true,
+        imagesOptimized: 0,
+      };
     }
-    const smartBuf = await smartImageCompressPdf(buf);
-    if (smartBuf.byteLength <= targetBytes) {
-      return { bytes: smartBuf, achievedTarget: true };
+
+    // Try progressive vector-preserving DPI image downsampling BEFORE touching vector text
+    const smartTiers = [
+      { maxDim: 1500, quality: 0.68 },
+      { maxDim: 1150, quality: 0.54 },
+      { maxDim: 850, quality: 0.42 },
+    ];
+    let bestVector = smallestLosslessOrOrig;
+    let bestImagesOpt = 0;
+
+    for (const tier of smartTiers) {
+      const smart = await smartImageCompressPdf(buf, tier);
+      if (smart.bytes.byteLength < bestVector.byteLength) {
+        bestVector = smart.bytes;
+        bestImagesOpt = smart.imagesOptimized;
+      }
+      if (smart.bytes.byteLength <= targetBytes) {
+        return {
+          bytes: smart.bytes,
+          achievedTarget: true,
+          vectorPreserved: true,
+          imagesOptimized: smart.imagesOptimized,
+        };
+      }
     }
-    let bestBytes =
-      smartBuf.byteLength < smallestLosslessOrOrig.byteLength
-        ? smartBuf
-        : smallestLosslessOrOrig;
+
+    let bestBytes = bestVector;
     const presets: Array<{ scale: number; quality: number }> = [
       { scale: 1.35, quality: 0.78 },
       { scale: 1.15, quality: 0.65 },
@@ -3032,21 +3549,32 @@ export async function compressPdfWithReport(
         bestBytes = candidate;
       }
       if (candidate.byteLength <= targetBytes) {
-        return { bytes: candidate, achievedTarget: true };
+        return {
+          bytes: candidate,
+          achievedTarget: true,
+          vectorPreserved: false,
+          imagesOptimized: bestImagesOpt,
+        };
       }
     }
-    return { bytes: bestBytes, achievedTarget: bestBytes.byteLength <= targetBytes };
+    return {
+      bytes: bestBytes,
+      achievedTarget: bestBytes.byteLength <= targetBytes,
+      vectorPreserved: bestBytes === bestVector,
+      imagesOptimized: bestImagesOpt,
+    };
   }
 
   const scale = mode === 'raster-medium' ? 1.35 : 1.0;
   const quality = mode === 'raster-medium' ? 0.72 : 0.52;
   const candidate = await rasterCompressPdf(buf, scale, quality);
-  // Never return a bloated rasterized file when lossless/original is already smaller
-  const bytes =
-    candidate.byteLength <= smallestLosslessOrOrig.byteLength
-      ? candidate
-      : smallestLosslessOrOrig;
-  return { bytes, achievedTarget: true };
+  const useLossless = smallestLosslessOrOrig.byteLength < candidate.byteLength;
+  return {
+    bytes: useLossless ? smallestLosslessOrOrig : candidate,
+    achievedTarget: true,
+    vectorPreserved: useLossless,
+    imagesOptimized: 0,
+  };
 }
 
 export async function compressPdfBytes(
@@ -3059,13 +3587,96 @@ export async function compressPdfBytes(
 }
 
 export async function repairPdfBytes(buf: ArrayBuffer): Promise<ArrayBuffer> {
-  const doc = await PDFDocument.load(cloneBuffer(buf), {
-    ignoreEncryption: true,
-    updateMetadata: true,
-  });
-  assertPdfNotEncrypted(doc);
-  const out = await doc.save({ useObjectStreams: true });
-  return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+  const tryLoadAndSave = async (candidate: ArrayBuffer): Promise<ArrayBuffer> => {
+    const doc = await PDFDocument.load(cloneBuffer(candidate), {
+      ignoreEncryption: true,
+      updateMetadata: true,
+      throwOnInvalidObject: false,
+    });
+    assertPdfNotEncrypted(doc);
+    const out = await doc.save({ useObjectStreams: true });
+    return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+  };
+
+  try {
+    return await tryLoadAndSave(buf);
+  } catch (err) {
+    // Attempt header %PDF- / trailer %%EOF trimming in case leading/trailing garbage corrupted offsets
+    const raw = new Uint8Array(buf);
+    const headerSig = [0x25, 0x50, 0x44, 0x46, 0x2d]; // %PDF-
+    let startIdx = -1;
+    for (let i = 0; i <= Math.min(raw.length - 5, 4096); i++) {
+      if (
+        raw[i] === headerSig[0] &&
+        raw[i + 1] === headerSig[1] &&
+        raw[i + 2] === headerSig[2] &&
+        raw[i + 3] === headerSig[3] &&
+        raw[i + 4] === headerSig[4]
+      ) {
+        startIdx = i;
+        break;
+      }
+    }
+
+    if (startIdx >= 0) {
+      const eofSig = [0x25, 0x25, 0x45, 0x4f, 0x46]; // %%EOF
+      let endIdx = raw.length;
+      for (let i = raw.length - 5; i >= Math.max(startIdx, raw.length - 4096); i--) {
+        if (
+          raw[i] === eofSig[0] &&
+          raw[i + 1] === eofSig[1] &&
+          raw[i + 2] === eofSig[2] &&
+          raw[i + 3] === eofSig[3] &&
+          raw[i + 4] === eofSig[4]
+        ) {
+          endIdx = Math.min(raw.length, i + 7);
+          break;
+        }
+      }
+      const trimmed = raw.slice(startIdx, endIdx).buffer;
+      try {
+        return await tryLoadAndSave(trimmed);
+      } catch {
+        // Fall through to PDF.js tolerant recovery
+      }
+    }
+
+    // Last-resort tolerant page-by-page rescue via pdfjs-dist when xref/catalog is damaged
+    const loadingTask = pdfjsLib.getDocument(buildPdfJsDocParams(new Uint8Array(cloneBuffer(buf))));
+    try {
+      const pdf = await loadingTask.promise;
+      const rescuedDoc = await PDFDocument.create();
+      for (let p = 1; p <= pdf.numPages; p++) {
+        const page = await pdf.getPage(p);
+        const vp1 = page.getViewport({ scale: 1 });
+        const vp = page.getViewport({ scale: 2 });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.floor(vp.width));
+        canvas.height = Math.max(1, Math.floor(vp.height));
+        let jpgUrl = '';
+        try {
+          const ctx = requireCanvas2dContext(canvas);
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          await page.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
+          jpgUrl = canvas.toDataURL('image/jpeg', 0.94);
+        } finally {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+        const bytes = decodeDataUrlToUint8Array(jpgUrl, 'repaired page JPEG');
+        const img = await rescuedDoc.embedJpg(bytes);
+        const outPage = rescuedDoc.addPage([vp1.width, vp1.height]);
+        outPage.drawImage(img, { x: 0, y: 0, width: vp1.width, height: vp1.height });
+      }
+      const saved = await rescuedDoc.save({ useObjectStreams: true });
+      return saved.buffer.slice(saved.byteOffset, saved.byteOffset + saved.byteLength) as ArrayBuffer;
+    } catch {
+      throw err instanceof Error ? err : new Error('Unable to repair corrupted PDF.');
+    } finally {
+      await loadingTask.destroy().catch(() => {});
+    }
+  }
 }
 
 export async function updatePdfMetadata(
@@ -3085,7 +3696,7 @@ export async function updatePdfMetadata(
         .filter(Boolean)
     );
   }
-  doc.setProducer('PDF MASTER Mobile Suite');
+  doc.setProducer('PDF MASTER Desktop & Mobile Suite');
   const out = await doc.save();
   return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
 }
@@ -3094,10 +3705,35 @@ export async function unlockPasswordProtectedPdf(
   buf: ArrayBuffer,
   password: string
 ): Promise<ArrayBuffer> {
-  const loadingTask = pdfjsLib.getDocument({
-    data: new Uint8Array(cloneBuffer(buf)),
-    password,
-  });
+  // 1. Try lossless vector-preserving decryption first (keeps text, fonts, links, bookmarks intact)
+  try {
+    const { decryptPdfWithPassword } = await import('./pdfSecurity');
+    const decrypted = await decryptPdfWithPassword(buf, password);
+    // Verify decrypted PDF opens cleanly in PDF.js without prompting for a password
+    const verifyTask = pdfjsLib.getDocument(
+      buildPdfJsDocParams(new Uint8Array(cloneBuffer(decrypted)))
+    );
+    try {
+      const verified = await verifyTask.promise;
+      if (verified.numPages > 0) {
+        return decrypted;
+      }
+    } finally {
+      await verifyTask.destroy().catch(() => {});
+    }
+  } catch (err) {
+    // If password is definitively wrong on Standard handler, surface clear error immediately
+    const msg = err instanceof Error ? err.message : '';
+    if (/incorrect pdf password/i.test(msg)) {
+      throw err;
+    }
+    // Otherwise fall back for encrypted /ObjStm or custom security handlers
+  }
+
+  // 2. Fallback: unlock via PDF.js password engine
+  const loadingTask = pdfjsLib.getDocument(
+    buildPdfJsDocParams(new Uint8Array(cloneBuffer(buf)), { password })
+  );
   try {
     const srcPdf = await loadingTask.promise;
     const outDoc = await PDFDocument.create();
@@ -3106,22 +3742,23 @@ export async function unlockPasswordProtectedPdf(
       const page = await srcPdf.getPage(p);
       const vp1 = page.getViewport({ scale: 1 });
       const maxDim = Math.max(vp1.width, vp1.height, 1);
-      const safeScale = Math.min(2.0, Math.max(1.25, 2200 / maxDim));
+      const safeScale = Math.min(2.2, Math.max(1.4, 2200 / maxDim));
       const vp = page.getViewport({ scale: safeScale });
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(1, Math.floor(vp.width));
       canvas.height = Math.max(1, Math.floor(vp.height));
-      const ctx = canvas.getContext('2d')!;
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      await page.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
-
-      const jpgDataUrl = canvas.toDataURL('image/jpeg', 0.94);
-      canvas.width = 0;
-      canvas.height = 0;
-      const bin = atob(jpgDataUrl.split(',')[1]);
-      const jpgBytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) jpgBytes[i] = bin.charCodeAt(i);
+      let jpgDataUrl = '';
+      try {
+        const ctx = requireCanvas2dContext(canvas);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
+        jpgDataUrl = canvas.toDataURL('image/jpeg', 0.94);
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+      const jpgBytes = decodeDataUrlToUint8Array(jpgDataUrl, 'unlocked page JPEG');
       const embedded = await outDoc.embedJpg(jpgBytes);
       const newPage = outDoc.addPage([vp1.width, vp1.height]);
       newPage.drawImage(embedded, { x: 0, y: 0, width: vp1.width, height: vp1.height });
@@ -3141,11 +3778,20 @@ export async function unlockPasswordProtectedPdf(
   }
 }
 
+export interface OcrPositionedBox {
+  text: string;
+  /** Normalized 0..1 coordinates from top-left of source image */
+  xNorm: number;
+  yNorm: number;
+  wNorm: number;
+  hNorm: number;
+}
+
 /**
- * Generates a Searchable PDF with the scanned page image and invisible selectable OCR text overlaid.
+ * Generates a Searchable PDF with the scanned page image and invisible selectable OCR text aligned to coordinates.
  */
 export async function createSearchablePdfFromOcr(
-  pages: Array<{ imageDataUrl: string; ocrText: string }>,
+  pages: Array<{ imageDataUrl: string; ocrText: string; boxes?: OcrPositionedBox[] }>,
   options?: ScanCompileOptions
 ): Promise<ArrayBuffer> {
   const doc = await PDFDocument.create();
@@ -3153,6 +3799,26 @@ export async function createSearchablePdfFromOcr(
   const hasAnyBengaliOcr = pages.some((p) => /[\u0980-\u09FF]/.test(p.ocrText));
   const bnFonts = hasAnyBengaliOcr ? await embedBengaliVectorFonts(doc) : null;
   const totalPages = pages.length;
+
+  const sanitizeWinAnsi = (raw: string) => {
+    let out = '';
+    for (const ch of raw) {
+      if (ch === '\n' || ch === ' ') {
+        out += ch;
+        continue;
+      }
+      const code = ch.charCodeAt(0);
+      if (code >= 32 && code <= 255) {
+        try {
+          font.encodeText(ch);
+          out += ch;
+        } catch {
+          out += ' ';
+        }
+      }
+    }
+    return out;
+  };
 
   for (let pIdx = 0; pIdx < totalPages; pIdx++) {
     const p = pages[pIdx];
@@ -3178,58 +3844,71 @@ export async function createSearchablePdfFromOcr(
       });
     }
 
-    const useBnOcrFont = bnFonts && canUseNotoBengaliVector(p.ocrText);
-    let safeText = '';
-    if (useBnOcrFont) {
-      safeText = p.ocrText;
-    } else {
-      // Filter to characters encodable by WinAnsi Helvetica so stray symbols never throw
-      for (const ch of p.ocrText) {
-        if (ch === '\n' || ch === ' ') {
-          safeText += ch;
-          continue;
-        }
-        const code = ch.charCodeAt(0);
-        if (code >= 32 && code <= 255) {
-          try {
-            font.encodeText(ch);
-            safeText += ch;
-          } catch {
-            safeText += ' ';
-          }
-        }
-      }
-    }
+    if (p.boxes && p.boxes.length > 0) {
+      // Exact coordinate-aligned invisible OCR layer so Ctrl+F & mouse drag highlight real word positions
+      for (const box of p.boxes) {
+        const cleanBoxText = box.text.replace(/\s+/g, ' ').trim();
+        if (!cleanBoxText) continue;
+        const useBnBox = Boolean(bnFonts && canUseNotoBengaliVector(cleanBoxText));
+        const activeFont = useBnBox && bnFonts ? bnFonts.regular : font;
+        const drawable = useBnBox ? cleanBoxText : sanitizeWinAnsi(cleanBoxText);
+        if (!drawable.trim()) continue;
 
-    const lines = safeText
-      .split('\n')
-      .map((l) => l.replace(/\s+/g, ' ').trim())
-      .filter(Boolean);
-
-    if (lines.length > 0) {
-      const margin = 12;
-      const usableH = Math.max(40, layout.drawH - margin * 2);
-      const stepY = Math.min(13, Math.max(7, usableH / lines.length));
-      const fontSize = Math.min(9.5, Math.max(5.5, stepY * 0.8));
-      const activeOcrFont = useBnOcrFont && bnFonts ? bnFonts.regular : font;
-      lines.forEach((line, idx) => {
-        const y = layout.drawY + layout.drawH - margin - fontSize - idx * stepY;
-        if (y < layout.drawY + margin) return;
+        const targetH = Math.max(5, Math.min(48, box.hNorm * layout.drawH));
+        const targetW = Math.max(8, box.wNorm * layout.drawW);
+        let fontSize = Math.max(5, Math.min(36, targetH * 0.82));
         try {
-          page.drawText(line, {
-            x: layout.drawX + margin,
-            y,
+          const measured = activeFont.widthOfTextAtSize(drawable, fontSize);
+          if (measured > targetW && measured > 0) {
+            fontSize = Math.max(4, fontSize * (targetW / measured));
+          }
+          const pdfX = layout.drawX + box.xNorm * layout.drawW;
+          const pdfY = layout.drawY + layout.drawH - (box.yNorm * layout.drawH + fontSize * 0.92);
+          page.drawText(drawable, {
+            x: pdfX,
+            y: Math.max(layout.drawY, pdfY),
             size: fontSize,
-            font: activeOcrFont,
+            font: activeFont,
             color: rgb(1, 1, 1),
             opacity: 0.01,
-            maxWidth: Math.max(40, layout.drawW - margin * 2),
-            lineHeight: stepY,
           });
         } catch {
-          // Skip unencodable OCR glyph cleanly without failing PDF export
+          // Skip unencodable OCR token cleanly
         }
-      });
+      }
+    } else {
+      const useBnOcrFont = bnFonts && canUseNotoBengaliVector(p.ocrText);
+      const safeText = useBnOcrFont ? p.ocrText : sanitizeWinAnsi(p.ocrText);
+      const lines = safeText
+        .split('\n')
+        .map((l) => l.replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+
+      if (lines.length > 0) {
+        const margin = 12;
+        const usableH = Math.max(40, layout.drawH - margin * 2);
+        const stepY = Math.min(13, Math.max(7, usableH / lines.length));
+        const fontSize = Math.min(9.5, Math.max(5.5, stepY * 0.8));
+        const activeOcrFont = useBnOcrFont && bnFonts ? bnFonts.regular : font;
+        lines.forEach((line, idx) => {
+          const y = layout.drawY + layout.drawH - margin - fontSize - idx * stepY;
+          if (y < layout.drawY + margin) return;
+          try {
+            page.drawText(line, {
+              x: layout.drawX + margin,
+              y,
+              size: fontSize,
+              font: activeOcrFont,
+              color: rgb(1, 1, 1),
+              opacity: 0.01,
+              maxWidth: Math.max(40, layout.drawW - margin * 2),
+              lineHeight: stepY,
+            });
+          } catch {
+            // Skip unencodable OCR glyph cleanly without failing PDF export
+          }
+        });
+      }
     }
 
     page.drawImage(embedded, {

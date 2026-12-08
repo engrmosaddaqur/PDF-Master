@@ -888,12 +888,32 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
       iframe.setAttribute('aria-hidden', 'true');
       document.body.appendChild(iframe);
 
+      let released = false;
+      const releasePrinting = () => {
+        if (!released) {
+          released = true;
+          setPrintingPdf(false);
+        }
+      };
+
       const cleanup = () => {
+        releasePrinting();
         try {
           iframe.remove();
         } catch {
           // Ignore cleanup errors
         }
+      };
+
+      iframe.onerror = () => {
+        cleanup();
+        emitAppToast({
+          message:
+            language === 'bn'
+              ? 'প্রিন্ট প্রস্তুত করতে সমস্যা হয়েছে।'
+              : 'Could not prepare PDF for printing.',
+          variant: 'error',
+        });
       };
 
       iframe.onload = () => {
@@ -909,12 +929,15 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
             cw.print();
           } catch {
             cleanup();
+          } finally {
+            releasePrinting();
           }
         }, 120);
         setTimeout(cleanup, 60000);
       };
       iframe.srcdoc = printHtml;
     } catch {
+      setPrintingPdf(false);
       emitAppToast({
         message:
           language === 'bn'
@@ -922,8 +945,6 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
             : 'Could not prepare PDF for printing.',
         variant: 'error',
       });
-    } finally {
-      setPrintingPdf(false);
     }
   }, [printingPdf, doc.pageCount, effectivePdfBytes, doc.name, language]);
 
@@ -1168,10 +1189,16 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
       const c = document.createElement('canvas');
       c.width = pw;
       c.height = ph;
-      const ctx = c.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return;
-      ctx.drawImage(img, 0, 0, pw, ph);
-      const data = ctx.getImageData(0, 0, pw, ph).data;
+      let data: Uint8ClampedArray;
+      try {
+        const ctx = c.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return;
+        ctx.drawImage(img, 0, 0, pw, ph);
+        data = ctx.getImageData(0, 0, pw, ph).data;
+      } finally {
+        c.width = 0;
+        c.height = 0;
+      }
 
       let minX = pw;
       let maxX = 0;

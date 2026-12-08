@@ -62,7 +62,11 @@ import {
   createSearchablePdfFromOcr,
   renderPageThumbnail,
 } from '../services/pdfEngine';
-import { runOnDeviceOcrBatch, type OcrLanguage } from '../services/ocrService';
+import {
+  runOnDeviceOcrBatch,
+  runOnDeviceOcrDetailedBatch,
+  type OcrLanguage,
+} from '../services/ocrService';
 import {
   dewarpBookCanvasAsync,
   enhanceCanvasAsync,
@@ -139,17 +143,29 @@ function renderRotatedPreviewUrl(
   const c = document.createElement('canvas');
   c.width = swap ? sourceCanvas.height : sourceCanvas.width;
   c.height = swap ? sourceCanvas.width : sourceCanvas.height;
-  const ctx = c.getContext('2d')!;
-  ctx.save();
-  ctx.translate(c.width / 2, c.height / 2);
-  ctx.rotate((rot * Math.PI) / 180);
-  ctx.drawImage(sourceCanvas, -sourceCanvas.width / 2, -sourceCanvas.height / 2);
-  ctx.restore();
-  return c.toDataURL('image/jpeg', 0.88);
+  try {
+    const ctx = c.getContext('2d');
+    if (!ctx) {
+      return sourceCanvas.toDataURL('image/jpeg', 0.88);
+    }
+    ctx.save();
+    ctx.translate(c.width / 2, c.height / 2);
+    ctx.rotate((rot * Math.PI) / 180);
+    ctx.drawImage(sourceCanvas, -sourceCanvas.width / 2, -sourceCanvas.height / 2);
+    ctx.restore();
+    return c.toDataURL('image/jpeg', 0.88);
+  } finally {
+    c.width = 0;
+    c.height = 0;
+  }
 }
 
 function dataUrlToBuffer(dataUrl: string): ArrayBuffer {
-  const base64 = dataUrl.split(',')[1] || '';
+  const commaIdx = dataUrl.indexOf(',');
+  const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1).trim() : '';
+  if (!base64) {
+    throw new Error('Encoded image payload is empty.');
+  }
   const bin = atob(base64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) {
@@ -630,7 +646,12 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                   c = document.createElement('canvas');
                   c.width = cw;
                   c.height = ch;
-                  c.getContext('2d')!.drawImage(bitmap, 0, 0, cw, ch);
+                  const bCtx = c.getContext('2d');
+                  if (bCtx) {
+                    bCtx.drawImage(bitmap, 0, 0, cw, ch);
+                  } else {
+                    c = null;
+                  }
                   bitmap.close?.();
                 }
               }
@@ -652,7 +673,13 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         }
         c.width = cw;
         c.height = ch;
-        c.getContext('2d')!.drawImage(video, 0, 0, cw, ch);
+        const vCtx = c.getContext('2d');
+        if (!vCtx) {
+          c.width = 0;
+          c.height = 0;
+          return;
+        }
+        vCtx.drawImage(video, 0, 0, cw, ch);
       }
 
       setCaptureFlash(true);
@@ -781,7 +808,13 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         const c = document.createElement('canvas');
         c.width = w;
         c.height = h;
-        const ctx = c.getContext('2d')!;
+        const ctx = c.getContext('2d');
+        if (!ctx) {
+          c.width = 0;
+          c.height = 0;
+          cleanup?.();
+          continue;
+        }
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(srcDrawable, 0, 0, w, h);
@@ -1348,6 +1381,16 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         `Scanned ${readyPages.length} page(s) · ${paperSize.toUpperCase()}`,
         nextAction
       );
+    } catch (err) {
+      emitAppToast({
+        message:
+          err instanceof Error
+            ? err.message
+            : language === 'bn'
+            ? 'স্ক্যান করা পিডিএফ সেভ করা যায়নি।'
+            : 'Could not save scanned PDF.',
+        variant: 'error',
+      });
     } finally {
       setSaving(false);
     }
@@ -1359,18 +1402,31 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     setOcrProgress({ page: 1, total: pagesRef.current.length, pct: 0 });
     try {
       const readyPages = await ensureFullResPages();
-      const texts = await runOnDeviceOcrBatch(
+      const detailed = await runOnDeviceOcrDetailedBatch(
         readyPages.map((p) => p.processedUrl),
         ocrLang,
-        (pageIdx, pct) => {
-          setOcrProgress({ page: pageIdx + 1, total: readyPages.length, pct });
+        {
+          preprocess: true,
+          onPageProgress: (pageIdx, pct) => {
+            setOcrProgress({ page: pageIdx + 1, total: readyPages.length, pct });
+          },
         }
       );
       const pdfBytes = await createSearchablePdfFromOcr(
-        readyPages.map((p, i) => ({
-          imageDataUrl: p.processedUrl,
-          ocrText: texts[i] || '',
-        })),
+        readyPages.map((p, i) => {
+          const item = detailed[i];
+          return {
+            imageDataUrl: p.processedUrl,
+            ocrText: item?.text || '',
+            boxes: item?.boxes.map((b) => ({
+              text: b.text,
+              xNorm: Math.max(0, Math.min(1, b.x / Math.max(1, b.pageWidth))),
+              yNorm: Math.max(0, Math.min(1, b.y / Math.max(1, b.pageHeight))),
+              wNorm: Math.max(0.002, Math.min(1, b.width / Math.max(1, b.pageWidth))),
+              hNorm: Math.max(0.002, Math.min(1, b.height / Math.max(1, b.pageHeight))),
+            })),
+          };
+        }),
         compileOptions
       );
       await persistPdfDocument(
@@ -1438,26 +1494,33 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
   const handleDownloadActiveHdImage = async () => {
     if (!activePage) return;
-    const readyPages = await ensureFullResPages();
-    const target = readyPages[activeIdx] ?? activePage;
-    // Generate lossless PNG at full bicubic warped resolution for maximum print/image quality
-    const pngUrl = applyScanEnhancement(target.warpedCanvas, {
-      filter: target.filter,
-      brightness: target.brightness,
-      contrast: target.contrast,
-      shadowClean: target.shadowClean,
-      sharpen: target.sharpenLevel !== 'off',
-      sharpenLevel: target.sharpenLevel,
-      rotation: target.rotation,
-      skewDeg: target.skewDeg,
-      outputFormat: 'png',
-    });
-    const base = (docTitle.trim() || 'Scanned_Page')
-      .replace(/\.pdf$/i, '')
-      .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_');
-    const filename =
-      readyPages.length > 1 ? `${base}_Page_${activeIdx + 1}.png` : `${base}.png`;
-    await saveBufferToDeviceStorage(dataUrlToBuffer(pngUrl), filename, 'image/png');
+    try {
+      const readyPages = await ensureFullResPages();
+      const target = readyPages[activeIdx] ?? activePage;
+      // Generate lossless PNG at full bicubic warped resolution for maximum print/image quality
+      const pngUrl = applyScanEnhancement(target.warpedCanvas, {
+        filter: target.filter,
+        brightness: target.brightness,
+        contrast: target.contrast,
+        shadowClean: target.shadowClean,
+        sharpen: target.sharpenLevel !== 'off',
+        sharpenLevel: target.sharpenLevel,
+        rotation: target.rotation,
+        skewDeg: target.skewDeg,
+        outputFormat: 'png',
+      });
+      const base = (docTitle.trim() || 'Scanned_Page')
+        .replace(/\.pdf$/i, '')
+        .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_');
+      const filename =
+        readyPages.length > 1 ? `${base}_Page_${activeIdx + 1}.png` : `${base}.png`;
+      await saveBufferToDeviceStorage(dataUrlToBuffer(pngUrl), filename, 'image/png');
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to export HD PNG.',
+        variant: 'error',
+      });
+    }
   };
 
   const handleDownloadAllHdImages = async () => {
@@ -1487,6 +1550,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           'image/png'
         );
       }
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to export HD PNG pages.',
+        variant: 'error',
+      });
     } finally {
       setSaving(false);
     }

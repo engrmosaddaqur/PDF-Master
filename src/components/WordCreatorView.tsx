@@ -111,6 +111,7 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
   const [showOutline, setShowOutline] = useState(false);
   const [headings, setHeadings] = useState<string[]>([]);
   const [estimatedPages, setEstimatedPages] = useState(1);
+  const [pageGuideStepPx, setPageGuideStepPx] = useState(760);
   const [isDirty, setIsDirty] = useState(false);
   const [showExitConfirm, setShowExitConfirm] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -139,6 +140,7 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
     const singlePageHeightPx = Math.max(240, (sheetWidth * ph) / Math.max(1, pw));
     const marginV = ((settings.marginTopMm + settings.marginBottomMm) / Math.max(1, pw)) * sheetWidth;
     const usablePagePx = Math.max(160, singlePageHeightPx - marginV - 40);
+    setPageGuideStepPx(usablePagePx);
     const heightPages = Math.max(1, Math.ceil(ed.scrollHeight / usablePagePx));
     setEstimatedPages(Math.max(1, heightPages, manualBreaks + 1));
   };
@@ -176,6 +178,22 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
       <tr><td style="border:1px solid #cbd5e1;padding:6px;">—</td><td style="border:1px solid #cbd5e1;padding:6px;">—</td><td style="border:1px solid #cbd5e1;padding:6px;">—</td></tr>
     </table><p><br/></p>`;
     exec('insertHTML', html);
+  };
+
+  const toggleTableCellShading = () => {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return;
+    let node: Node | null = sel.anchorNode;
+    while (node && node !== editorRef.current) {
+      if (node instanceof HTMLElement && (node.tagName === 'TD' || node.tagName === 'TH')) {
+        const curBg = (node.style.backgroundColor || '').toLowerCase();
+        node.style.backgroundColor =
+          curBg && curBg !== 'transparent' && curBg !== 'rgb(255, 255, 255)' ? '' : '#EFF6FF';
+        refreshOutline();
+        return;
+      }
+      node = node.parentNode;
+    }
   };
 
   const insertPageBreak = () => {
@@ -257,6 +275,7 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
               for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
             } else {
               const resp = await fetch(src);
+              if (!resp.ok) return null;
               const ab = await resp.arrayBuffer();
               bytes = new Uint8Array(ab);
               if (/\.jpe?g(\?|$)/i.test(src)) imgType = 'jpg';
@@ -566,23 +585,26 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
   };
 
   // Global keyboard shortcuts (Ctrl+S save, Esc close modals/drawer)
+  const keydownRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  keydownRef.current = (e: KeyboardEvent) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      if (!saving) void handleSaveAndExport('saveVault');
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (showLinkModal) setShowLinkModal(false);
+      else if (showPageSettings) setShowPageSettings(false);
+      else if (showExitConfirm) setShowExitConfirm(false);
+      else if (showOutline) setShowOutline(false);
+    }
+  };
+
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-        e.preventDefault();
-        if (!saving) void handleSaveAndExport('saveVault');
-        return;
-      }
-      if (e.key === 'Escape') {
-        if (showLinkModal) setShowLinkModal(false);
-        else if (showPageSettings) setShowPageSettings(false);
-        else if (showExitConfirm) setShowExitConfirm(false);
-        else if (showOutline) setShowOutline(false);
-      }
-    };
+    const onKeyDown = (e: KeyboardEvent) => keydownRef.current(e);
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  }, []);
 
   const basePaperDim = PAPER_DIMENSIONS[settings.paperSize];
   const rawWidthMm =
@@ -764,6 +786,14 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
         <button onClick={() => exec('indent')} className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0" aria-label="Indent"><IndentIncrease className="w-4 h-4" /></button>
         <button onClick={() => exec('outdent')} className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0" aria-label="Outdent"><Outdent className="w-4 h-4" /></button>
         <button onClick={insertTable} className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0" aria-label="Insert Table"><Table2 className="w-4 h-4" /></button>
+        <button
+          type="button"
+          onClick={toggleTableCellShading}
+          title={language === 'bn' ? 'টেবিল সেল শেডিং টগল করুন' : 'Toggle table cell shading'}
+          className="h-9 px-2 rounded-lg text-[11px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0 text-[#2563EB]"
+        >
+          {language === 'bn' ? 'সেল রঙ' : 'Cell Shade'}
+        </button>
         <button onClick={() => imageInputRef.current?.click()} className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0" aria-label="Insert Image"><ImagePlus className="w-4 h-4" /></button>
         <button
           onClick={() => {
@@ -867,14 +897,28 @@ export const WordCreatorView: React.FC<WordCreatorViewProps> = ({
               </div>
             )}
 
-            <div
-              ref={editorRef}
-              contentEditable
-              suppressContentEditableWarning
-              onInput={refreshOutline}
-              style={{ fontFamily, lineHeight: lineSpacing }}
-              className="flex-1 text-[#1E293B] text-[15px] focus:outline-none [&_h1]:text-2xl [&_h1]:font-bold [&_h1]:text-[#142B4A] [&_h1]:mb-3 [&_h2]:text-lg [&_h2]:font-bold [&_h2]:text-[#142B4A] [&_h2]:my-2 [&_p]:mb-2.5 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5"
-            />
+            <div className="relative flex-1 flex flex-col">
+              {estimatedPages > 1 &&
+                Array.from({ length: estimatedPages - 1 }, (_, idx) => (
+                  <div
+                    key={idx}
+                    style={{ top: `${(idx + 1) * pageGuideStepPx}px` }}
+                    className="pointer-events-none absolute inset-x-0 border-t border-dashed border-sky-400/70 flex justify-end"
+                  >
+                    <span className="-mt-2.5 bg-white/95 px-1.5 text-[9.5px] font-mono font-semibold text-sky-600 rounded">
+                      {language === 'bn' ? `পৃষ্ঠা ${idx + 2}` : `Page ${idx + 2}`}
+                    </span>
+                  </div>
+                ))}
+              <div
+                ref={editorRef}
+                contentEditable
+                suppressContentEditableWarning
+                onInput={refreshOutline}
+                style={{ fontFamily, lineHeight: lineSpacing }}
+                className="flex-1 text-[#1E293B] text-[15px] focus:outline-none [&_h1]:text-2xl [&_h1]:font-bold [&_h1]:text-[#142B4A] [&_h1]:mb-3 [&_h2]:text-lg [&_h2]:font-bold [&_h2]:text-[#142B4A] [&_h2]:my-2 [&_p]:mb-2.5 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5"
+              />
+            </div>
 
             {(settings.footerText || settings.pageNumbering) && (
               <div className="text-[11px] text-slate-400 border-t border-slate-100 pt-2 mt-3 flex items-center justify-between">

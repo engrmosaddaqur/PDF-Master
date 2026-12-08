@@ -9,6 +9,8 @@ import {
   cropPdfPages,
   decryptVaultBytes,
   encryptVaultBytes,
+  getPdfDocumentInfo,
+  hexToRgb,
   mergePdfs,
   organizePdfPages,
   repairPdfBytes,
@@ -139,5 +141,17 @@ describe('pdfEngine core operations', () => {
     await expect(
       decryptVaultBytes(enc.encrypted, 'wrongpass', enc.saltB64, enc.ivB64)
     ).rejects.toThrow();
+  });
+
+  it('guards malformed hex colors and reads PDF document info cleanly', async () => {
+    const fallbackColor = hexToRgb('invalid');
+    expect(fallbackColor.red).toBeGreaterThanOrEqual(0);
+    expect(Number.isNaN(fallbackColor.red)).toBe(false);
+    expect(hexToRgb('#FF0000').red).toBeCloseTo(1, 2);
+
+    const pdf = await createBlankPdf({ paperSize: 'A4', orientation: 'portrait', pageCount: 2 });
+    const info = await getPdfDocumentInfo(pdf);
+    expect(info.pageCount).toBe(2);
+    expect(info.title).toBeUndefined();
   });
 });

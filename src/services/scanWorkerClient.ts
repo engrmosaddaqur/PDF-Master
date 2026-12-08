@@ -6,6 +6,17 @@ import {
   warpRgbaBuffer,
 } from './imageFiltersCore';
 
+function requireCanvas2d(
+  canvas: HTMLCanvasElement,
+  options?: CanvasRenderingContext2DSettings
+): CanvasRenderingContext2D {
+  const ctx = canvas.getContext('2d', options);
+  if (!ctx) {
+    throw new Error('2D canvas rendering context is unavailable.');
+  }
+  return ctx;
+}
+
 interface WorkerResponse {
   id: number;
   ok: boolean;
@@ -70,7 +81,7 @@ export async function warpCanvasAsync(
 ): Promise<HTMLCanvasElement> {
   const sw = sourceCanvas.width;
   const sh = sourceCanvas.height;
-  const srcCtx = sourceCanvas.getContext('2d', { willReadFrequently: true })!;
+  const srcCtx = requireCanvas2d(sourceCanvas, { willReadFrequently: true });
   const imgData = srcCtx.getImageData(0, 0, sw, sh);
   const copyBuf = imgData.data.buffer.slice(0);
 
@@ -103,7 +114,7 @@ export async function warpCanvasAsync(
   const outCanvas = document.createElement('canvas');
   outCanvas.width = outW;
   outCanvas.height = outH;
-  const outCtx = outCanvas.getContext('2d', { willReadFrequently: true })!;
+  const outCtx = requireCanvas2d(outCanvas, { willReadFrequently: true });
   const outImg = outCtx.createImageData(outW, outH);
   outImg.data.set(outData);
   outCtx.putImageData(outImg, 0, 0);
@@ -115,7 +126,7 @@ export async function dewarpBookCanvasAsync(
 ): Promise<HTMLCanvasElement> {
   const w = sourceCanvas.width;
   const h = sourceCanvas.height;
-  const srcCtx = sourceCanvas.getContext('2d', { willReadFrequently: true })!;
+  const srcCtx = requireCanvas2d(sourceCanvas, { willReadFrequently: true });
   const imgData = srcCtx.getImageData(0, 0, w, h);
   const copyBuf = imgData.data.buffer.slice(0);
 
@@ -137,7 +148,7 @@ export async function dewarpBookCanvasAsync(
   const outCanvas = document.createElement('canvas');
   outCanvas.width = w;
   outCanvas.height = h;
-  const outCtx = outCanvas.getContext('2d', { willReadFrequently: true })!;
+  const outCtx = requireCanvas2d(outCanvas, { willReadFrequently: true });
   const outImg = outCtx.createImageData(w, h);
   outImg.data.set(outData);
   outCtx.putImageData(outImg, 0, 0);
@@ -163,53 +174,58 @@ export async function enhanceCanvasAsync(
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, w, h);
-  ctx.save();
-  ctx.translate(w / 2, h / 2);
-  ctx.rotate(totalRad);
-  if (Math.abs(skew) > 0.05) {
-    const aRad = (Math.abs(skew) * Math.PI) / 180;
-    const cos = Math.cos(aRad);
-    const sin = Math.sin(aRad);
-    const fillScale = Math.max((w * cos + h * sin) / w, (w * sin + h * cos) / h);
-    ctx.scale(fillScale, fillScale);
+  try {
+    const ctx = requireCanvas2d(canvas, { willReadFrequently: true });
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, w, h);
+    ctx.save();
+    ctx.translate(w / 2, h / 2);
+    ctx.rotate(totalRad);
+    if (Math.abs(skew) > 0.05) {
+      const aRad = (Math.abs(skew) * Math.PI) / 180;
+      const cos = Math.cos(aRad);
+      const sin = Math.sin(aRad);
+      const fillScale = Math.max((w * cos + h * sin) / w, (w * sin + h * cos) / h);
+      ctx.scale(fillScale, fillScale);
+    }
+    ctx.drawImage(sourceCanvas, -sourceCanvas.width / 2, -sourceCanvas.height / 2);
+    ctx.restore();
+
+    const img = ctx.getImageData(0, 0, w, h);
+    const copyBuf = img.data.buffer.slice(0);
+    const coreOpts: CoreEnhanceOptions = {
+      filter: opts.filter,
+      brightness: opts.brightness,
+      contrast: opts.contrast,
+      shadowClean: opts.shadowClean,
+      sharpen: opts.sharpen,
+      sharpenLevel: opts.sharpenLevel,
+    };
+
+    const workerRes = await runWorkerOp(
+      {
+        op: 'enhance',
+        buffer: copyBuf,
+        width: w,
+        height: h,
+        opts: coreOpts,
+      },
+      [copyBuf]
+    );
+
+    if (workerRes && workerRes.buffer) {
+      img.data.set(new Uint8ClampedArray(workerRes.buffer));
+    } else {
+      enhanceRgbaBufferInPlace(img.data, w, h, coreOpts);
+    }
+
+    ctx.putImageData(img, 0, 0);
+    if (opts.outputFormat === 'png') {
+      return canvas.toDataURL('image/png');
+    }
+    return canvas.toDataURL('image/jpeg', opts.jpegQuality ?? 0.95);
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
   }
-  ctx.drawImage(sourceCanvas, -sourceCanvas.width / 2, -sourceCanvas.height / 2);
-  ctx.restore();
-
-  const img = ctx.getImageData(0, 0, w, h);
-  const copyBuf = img.data.buffer.slice(0);
-  const coreOpts: CoreEnhanceOptions = {
-    filter: opts.filter,
-    brightness: opts.brightness,
-    contrast: opts.contrast,
-    shadowClean: opts.shadowClean,
-    sharpen: opts.sharpen,
-    sharpenLevel: opts.sharpenLevel,
-  };
-
-  const workerRes = await runWorkerOp(
-    {
-      op: 'enhance',
-      buffer: copyBuf,
-      width: w,
-      height: h,
-      opts: coreOpts,
-    },
-    [copyBuf]
-  );
-
-  if (workerRes && workerRes.buffer) {
-    img.data.set(new Uint8ClampedArray(workerRes.buffer));
-  } else {
-    enhanceRgbaBufferInPlace(img.data, w, h, coreOpts);
-  }
-
-  ctx.putImageData(img, 0, 0);
-  if (opts.outputFormat === 'png') {
-    return canvas.toDataURL('image/png');
-  }
-  return canvas.toDataURL('image/jpeg', opts.jpegQuality ?? 0.95);
 }

@@ -25,6 +25,22 @@
     });
   }
 
+  // 1b. Promise.try (ES2025)
+  if (typeof (Promise as any).try !== 'function') {
+    Object.defineProperty(Promise, 'try', {
+      configurable: true,
+      writable: true,
+      value: function promiseTry<T>(
+        fn: (...args: any[]) => T | PromiseLike<T>,
+        ...args: any[]
+      ): Promise<T> {
+        return new Promise<T>((resolve) => {
+          resolve(fn(...args));
+        });
+      },
+    });
+  }
+
   // 2. URL.parse (Chrome 126+)
   if (typeof URL !== 'undefined' && typeof (URL as any).parse !== 'function') {
     Object.defineProperty(URL, 'parse', {

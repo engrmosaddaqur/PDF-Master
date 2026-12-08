@@ -20,6 +20,7 @@ import {
   ChevronRight,
   ChevronUp,
   Circle,
+  ClipboardPaste,
   Copy,
   Crop,
   Download,
@@ -30,6 +31,7 @@ import {
   FlipHorizontal2,
   FlipVertical2,
   FolderKanban,
+  FormInput,
   Hand,
   Highlighter,
   ImagePlus,
@@ -44,6 +46,7 @@ import {
   MousePointer2,
   Move,
   PaintBucket,
+  Paintbrush,
   Pen,
   Pencil,
   PenTool,
@@ -52,6 +55,8 @@ import {
   RotateCw,
   Save,
   ScanText,
+  Search,
+  ShieldAlert,
   SlidersHorizontal,
   Square,
   Strikethrough,
@@ -133,7 +138,8 @@ type EditorTool =
   | 'redact'
   | 'sticky'
   | 'signature'
-  | 'stamp';
+  | 'stamp'
+  | 'formField';
 
 type LayerAction =
   | 'forward'
@@ -245,6 +251,9 @@ function getElementBounds(
   }
   if (an.kind === 'stamp') {
     return { x: an.x, y: an.y, w: Math.max(72, an.width || 96), h: Math.max(22, an.height || 28) };
+  }
+  if (an.kind === 'formField') {
+    return { x: an.x, y: an.y, w: Math.max(16, an.width || 140), h: Math.max(16, an.height || 24) };
   }
   return {
     x: an.x,
@@ -851,6 +860,62 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     solidFill: false,
   });
 
+  // AcroForm interactive field builder state
+  const [formFieldType, setFormFieldType] = useState<'text' | 'checkbox' | 'dropdown'>('text');
+  const [editingFormFieldId, setEditingFormFieldId] = useState<string | null>(null);
+  const [formFieldDraft, setFormFieldDraft] = useState<{
+    fieldType: 'text' | 'checkbox' | 'dropdown';
+    fieldName: string;
+    fieldDefault: string;
+    fieldOptionsText: string;
+    fontSize: number;
+  }>({
+    fieldType: 'text',
+    fieldName: '',
+    fieldDefault: '',
+    fieldOptionsText: 'Option 1\nOption 2',
+    fontSize: 11,
+  });
+
+  // Cross-page Clipboard state
+  const [copiedElements, setCopiedElements] = useState<
+    Array<
+      | { kind: 'image'; sourcePage: number; payload: AddedImageOverlay }
+      | { kind: 'textBox'; sourcePage: number; payload: AddedTextBox }
+      | { kind: 'annotation'; sourcePage: number; payload: AnnotationOverlay }
+    >
+  >([]);
+
+  // Format Painter state
+  const [copiedTextFormat, setCopiedTextFormat] = useState<{
+    fontSize: number;
+    fontFamily: PdfFontFamily;
+    color: string;
+    bold: boolean;
+    italic: boolean;
+    underline: boolean;
+    align: 'left' | 'center' | 'right';
+  } | null>(null);
+  const [formatPainterActive, setFormatPainterActive] = useState(false);
+
+  // Document-wide Find & Replace + Pattern Redact state
+  const [showFindModal, setShowFindModal] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [replaceQuery, setReplaceQuery] = useState('');
+  const [findCaseSensitive, setFindCaseSensitive] = useState(false);
+  const [findRegexMode, setFindRegexMode] = useState(false);
+  const [findScanning, setFindScanning] = useState(false);
+  const [findMatches, setFindMatches] = useState<
+    Array<{
+      pageNumber: number;
+      run: ExtractedTextRun;
+      effectiveText: string;
+      source: 'native' | 'addedText';
+      addedTextId?: string;
+    }>
+  >([]);
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0);
+
   const [showSigModal, setShowSigModal] = useState(false);
   const [pendingSig, setPendingSig] = useState<{
     dataUrl: string;
@@ -1013,6 +1078,8 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     setStickyPos(null);
     setEditingStickyId(null);
     setEditingStampId(null);
+    setEditingFormFieldId(null);
+    setShowFindModal(false);
     setCropModalImg(null);
     setShowImageAdjustModal(false);
     setShowSigModal(false);
@@ -1118,10 +1185,15 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     };
   }, []);
 
+  const shortcutActionsRef = useRef<{
+    copy: () => void;
+    paste: () => void;
+  }>({ copy: () => {}, paste: () => {} });
+
   // Keyboard arrow / PageUp / PageDown / Delete / Escape / Ctrl+Z navigation & nudging
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (editingRun || addingBoxPos || stickyPos || showSigModal || cropModalImg || showImageAdjustModal || editingStampId) return;
+      if (editingRun || addingBoxPos || stickyPos || showSigModal || cropModalImg || showImageAdjustModal || editingStampId || editingFormFieldId) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -1130,6 +1202,27 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
           target.tagName === 'SELECT' ||
           target.isContentEditable)
       ) {
+        if (e.key === 'Escape' && showFindModal) {
+          setShowFindModal(false);
+        }
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'h' || e.key.toLowerCase() === 'f')) {
+        e.preventDefault();
+        setShowFindModal(true);
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && selectedElements.length > 0) {
+        e.preventDefault();
+        shortcutActionsRef.current.copy();
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+        e.preventDefault();
+        shortcutActionsRef.current.paste();
         return;
       }
 
@@ -1158,11 +1251,13 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         return;
       }
 
-      if (e.key === 'Escape' && (selectedElements.length > 0 || multiSelectMode || showLayerPanel)) {
+      if (e.key === 'Escape' && (selectedElements.length > 0 || multiSelectMode || showLayerPanel || formatPainterActive || showFindModal)) {
         e.preventDefault();
         setSelectedElements([]);
         setMultiSelectMode(false);
         setShowLayerPanel(false);
+        setFormatPainterActive(false);
+        setShowFindModal(false);
         return;
       }
 
@@ -1424,6 +1519,18 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     });
   };
 
+  const openEditFormField = (ann: AnnotationOverlay) => {
+    closeActiveModals();
+    setEditingFormFieldId(ann.id);
+    setFormFieldDraft({
+      fieldType: ann.fieldType || 'text',
+      fieldName: ann.fieldName || `field_${ann.id.slice(-4)}`,
+      fieldDefault: ann.fieldDefault || '',
+      fieldOptionsText: (ann.fieldOptions && ann.fieldOptions.length > 0 ? ann.fieldOptions : ['Option 1', 'Option 2']).join('\n'),
+      fontSize: Math.round(ann.fontSize || 11),
+    });
+  };
+
   const isDragStrokeTool =
     activeTool === 'draw' ||
     activeTool === 'highlight' ||
@@ -1433,7 +1540,8 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     activeTool === 'circle' ||
     activeTool === 'arrow' ||
     activeTool === 'whiteout' ||
-    activeTool === 'redact';
+    activeTool === 'redact' ||
+    activeTool === 'formField';
 
   const isPlacementTool =
     activeTool === 'addText' ||
@@ -1863,8 +1971,8 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
             return { ...an, width: Math.round(nw), height: Math.round(nh) };
           }
 
-          const minW = an.kind === 'sticky' ? 92 : an.kind === 'stamp' ? 68 : 14;
-          const minH = an.kind === 'sticky' ? 44 : an.kind === 'stamp' ? 22 : 10;
+          const minW = an.kind === 'sticky' ? 92 : an.kind === 'stamp' ? 68 : an.kind === 'formField' ? 18 : 14;
+          const minH = an.kind === 'sticky' ? 44 : an.kind === 'stamp' ? 22 : an.kind === 'formField' ? 16 : 10;
           let nx = origX;
           let ny = origY;
           let nw = origW;
@@ -2370,6 +2478,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
               const ann = stateRef.current.annotations.find((x) => x.id === item.id);
               if (ann?.kind === 'sticky') openEditStickyNote(ann);
               else if (ann?.kind === 'stamp') openEditStamp(ann);
+              else if (ann?.kind === 'formField') openEditFormField(ann);
             }
           }
         }
@@ -2479,6 +2588,48 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
           },
         ],
       }));
+    } else if (activeTool === 'formField' && finalBox) {
+      lastGestureEndTsRef.current = performance.now();
+      const draggedEnough = Math.abs(finalBox.w) > 10 || Math.abs(finalBox.h) > 10;
+      const defaultW = formFieldType === 'checkbox' ? 22 : 160;
+      const defaultH = formFieldType === 'checkbox' ? 22 : 26;
+      const fx = draggedEnough
+        ? Math.max(4, Math.min(pageSize.width - 20, finalBox.x))
+        : Math.max(4, Math.min(pageSize.width - defaultW - 4, finalBox.x - defaultW / 2));
+      const fy = draggedEnough
+        ? Math.max(4, Math.min(pageSize.height - 20, finalBox.y))
+        : Math.max(4, Math.min(pageSize.height - defaultH - 4, finalBox.y - defaultH / 2));
+      const fw = draggedEnough ? Math.max(18, Math.abs(finalBox.w)) : defaultW;
+      const fh = draggedEnough ? Math.max(16, Math.abs(finalBox.h)) : defaultH;
+      const newFieldId = nextElementId('fld');
+      const countExisting = stateRef.current.annotations.filter((a) => a.kind === 'formField').length + 1;
+      const fName = `${formFieldType}_${countExisting}`;
+      commitState((prev) => ({
+        ...prev,
+        annotations: [
+          ...prev.annotations,
+          {
+            id: newFieldId,
+            pageNumber,
+            kind: 'formField',
+            x: fx,
+            y: fy,
+            width: fw,
+            height: fh,
+            color: activeColor || '#2563EB',
+            fontSize: 11,
+            fieldType: formFieldType,
+            fieldName: fName,
+            fieldDefault: formFieldType === 'checkbox' ? 'false' : '',
+            fieldOptions: formFieldType === 'dropdown' ? ['Option 1', 'Option 2', 'Option 3'] : undefined,
+            zIndex: getNextTopZIndex(prev, pageNumber),
+          },
+        ],
+      }), 'Add form field');
+      setSelectedElement({ kind: 'annotation', id: newFieldId });
+      if (!keepToolActive) {
+        setActiveTool('select');
+      }
     } else if (finalBox && (Math.abs(finalBox.w) > 5 || Math.abs(finalBox.h) > 5)) {
       lastGestureEndTsRef.current = performance.now();
       const kindMap: Record<string, AnnotationOverlay['kind']> = {
@@ -2611,8 +2762,50 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     });
   };
 
-  const openRunEditorRef = useRef(handleOpenTextRunEditor);
-  openRunEditorRef.current = handleOpenTextRunEditor;
+  const handleOpenTextRunEditorWithPainter = (run: ExtractedTextRun) => {
+    if (formatPainterActive && copiedTextFormat) {
+      const existing = stateRef.current.replacements.find((r) => r.runId === run.id);
+      const nextRepId = nextElementId('rep');
+      const bgColor = existing?.backgroundColor || sampleCanvasBgHex(run);
+      commitState((prev) => ({
+        ...prev,
+        replacements: [
+          ...prev.replacements.filter((r) => r.runId !== run.id),
+          {
+            id: nextRepId,
+            runId: run.id,
+            pageNumber,
+            originalText: run.str,
+            newText: existing ? existing.newText : run.str,
+            deleted: false,
+            maskX: existing?.maskX ?? run.x,
+            maskY: existing?.maskY ?? run.y,
+            maskWidth: existing?.maskWidth ?? run.width,
+            maskHeight: existing?.maskHeight ?? run.height,
+            x: existing?.x ?? run.x,
+            y: existing?.y ?? run.y,
+            width: existing?.width ?? run.width,
+            height: existing?.height ?? run.height,
+            fontSize: copiedTextFormat.fontSize,
+            fontFamily: copiedTextFormat.fontFamily,
+            color: copiedTextFormat.color,
+            backgroundColor: bgColor,
+            bold: copiedTextFormat.bold,
+            italic: copiedTextFormat.italic,
+            underline: copiedTextFormat.underline,
+            align: copiedTextFormat.align,
+            letterSpacing: existing?.letterSpacing ?? 0,
+          },
+        ],
+      }), 'Apply format painter');
+      flashStatus(language === 'bn' ? 'ফরম্যাট প্রয়োগ হয়েছে' : 'Format style applied', 1600);
+      return;
+    }
+    handleOpenTextRunEditor(run);
+  };
+
+  const openRunEditorRef = useRef(handleOpenTextRunEditorWithPainter);
+  openRunEditorRef.current = handleOpenTextRunEditorWithPainter;
   const handleSelectRunStable = useCallback((run: ExtractedTextRun) => {
     if (performance.now() - lastGestureEndTsRef.current < 160) return;
     openRunEditorRef.current(run);
@@ -2785,10 +2978,20 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     const targetPageW = pageSize.width;
     const targetPageH = pageSize.height;
     const reader = new FileReader();
+    reader.onerror = () => {
+      if (isMountedRef.current) {
+        flashStatus('Unable to read image file.', 2800);
+      }
+    };
     reader.onload = () => {
       if (!isMountedRef.current) return;
       const rawUrl = reader.result as string;
       const img = new Image();
+      img.onerror = () => {
+        if (isMountedRef.current) {
+          flashStatus('Selected image is corrupted or unsupported.', 2800);
+        }
+      };
       img.onload = () => {
         if (!isMountedRef.current) return;
         const natW = Math.max(1, img.naturalWidth || 180);
@@ -2802,8 +3005,18 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
           const c = document.createElement('canvas');
           c.width = cw;
           c.height = ch;
-          c.getContext('2d')!.drawImage(img, 0, 0, cw, ch);
-          finalUrl = c.toDataURL('image/png');
+          try {
+            const ctx = c.getContext('2d');
+            if (!ctx) {
+              flashStatus('Unable to process image canvas.', 2800);
+              return;
+            }
+            ctx.drawImage(img, 0, 0, cw, ch);
+            finalUrl = c.toDataURL('image/png');
+          } finally {
+            c.width = 0;
+            c.height = 0;
+          }
         }
         const w = Math.min(220, natW);
         const h = Math.max(24, Math.round((w / natW) * natH));
@@ -3004,6 +3217,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     { id: 'sticky', label: t.editor.tools.sticky, category: 'insert', icon: <MessageSquare className="w-4 h-4" /> },
     { id: 'signature', label: t.editor.tools.signature, category: 'insert', icon: <PenTool className="w-4 h-4" /> },
     { id: 'stamp', label: t.editor.tools.stamp, category: 'insert', icon: <Calendar className="w-4 h-4" /> },
+    { id: 'formField', label: language === 'bn' ? 'ফর্ম ফিল্ড' : 'Form Field', category: 'insert', icon: <FormInput className="w-4 h-4" /> },
   ];
 
   const handleFitWidth = () => {
@@ -3160,6 +3374,30 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
 
     e.stopPropagation();
     setSelectedRepId(null);
+
+    if (formatPainterActive && copiedTextFormat && kind === 'textBox') {
+      commitState((prev) => ({
+        ...prev,
+        addedTexts: prev.addedTexts.map((tb) =>
+          tb.id === id
+            ? {
+                ...tb,
+                fontSize: copiedTextFormat.fontSize,
+                fontFamily: copiedTextFormat.fontFamily,
+                color: copiedTextFormat.color,
+                bold: copiedTextFormat.bold,
+                italic: copiedTextFormat.italic,
+                underline: copiedTextFormat.underline,
+                align: copiedTextFormat.align,
+              }
+            : tb
+        ),
+      }), 'Apply format painter');
+      setSelectedElements([{ kind: 'textBox', id }]);
+      flashStatus(language === 'bn' ? 'ফরম্যাট প্রয়োগ হয়েছে' : 'Format style applied', 1600);
+      return;
+    }
+
     pointerMovedRef.current = false;
     beginTransaction('Move element');
     const toggleRequested = e.shiftKey || e.ctrlKey || e.metaKey || multiSelectMode;
@@ -3314,6 +3552,358 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       annotations: prev.annotations.filter((an) => !annIds.has(an.id)),
     }), 'Delete selection');
     setSelectedElements([]);
+  };
+
+  const handleCopySelected = () => {
+    if (selectedElements.length === 0) return;
+    const cur = stateRef.current;
+    const items: Array<
+      | { kind: 'image'; sourcePage: number; payload: AddedImageOverlay }
+      | { kind: 'textBox'; sourcePage: number; payload: AddedTextBox }
+      | { kind: 'annotation'; sourcePage: number; payload: AnnotationOverlay }
+    > = [];
+    for (const sel of selectedElements) {
+      if (sel.kind === 'image') {
+        const im = cur.addedImages.find((x) => x.id === sel.id);
+        if (im) items.push({ kind: 'image', sourcePage: im.pageNumber, payload: { ...im } });
+      } else if (sel.kind === 'textBox') {
+        const tb = cur.addedTexts.find((x) => x.id === sel.id);
+        if (tb) items.push({ kind: 'textBox', sourcePage: tb.pageNumber, payload: { ...tb } });
+      } else {
+        const an = cur.annotations.find((x) => x.id === sel.id);
+        if (an) {
+          items.push({
+            kind: 'annotation',
+            sourcePage: an.pageNumber,
+            payload: {
+              ...an,
+              points: an.points?.map((p) => ({ ...p })),
+              fieldOptions: an.fieldOptions ? [...an.fieldOptions] : undefined,
+            },
+          });
+        }
+      }
+    }
+    if (items.length === 0) return;
+    setCopiedElements(items);
+    flashStatus(
+      language === 'bn'
+        ? `${items.length}টি আইটেম কপি হয়েছে (যেকোনো পাতায় Paste করুন)`
+        : `Copied ${items.length} item${items.length > 1 ? 's' : ''} — switch page & Ctrl+V to paste`,
+      2400
+    );
+  };
+
+  const handlePasteCopied = () => {
+    if (copiedElements.length === 0) return;
+    const newRefs: SelectedElementRef[] = [];
+    const groupRemap = new Map<string, string>();
+    const mapGroup = (oldGid?: string) => {
+      if (!oldGid) return undefined;
+      let nextG = groupRemap.get(oldGid);
+      if (!nextG) {
+        nextG = nextElementId('grp');
+        groupRemap.set(oldGid, nextG);
+      }
+      return nextG;
+    };
+
+    commitState((prev) => {
+      let nextZ = getNextTopZIndex(prev, pageNumber);
+      const addedImgs: AddedImageOverlay[] = [];
+      const addedTbs: AddedTextBox[] = [];
+      const addedAnns: AnnotationOverlay[] = [];
+
+      for (const item of copiedElements) {
+        const offset = item.sourcePage === pageNumber ? 18 : 0;
+        if (item.kind === 'image') {
+          const newId = nextElementId('img');
+          newRefs.push({ kind: 'image', id: newId });
+          addedImgs.push({
+            ...item.payload,
+            id: newId,
+            pageNumber,
+            groupId: mapGroup(item.payload.groupId),
+            locked: false,
+            visible: true,
+            x: Math.max(4, Math.min(pageSize.width - 30, item.payload.x + offset)),
+            y: Math.max(4, Math.min(pageSize.height - 30, item.payload.y + offset)),
+            zIndex: nextZ,
+          });
+          nextZ += 10;
+        } else if (item.kind === 'textBox') {
+          const newId = nextElementId('tb');
+          newRefs.push({ kind: 'textBox', id: newId });
+          addedTbs.push({
+            ...item.payload,
+            id: newId,
+            pageNumber,
+            groupId: mapGroup(item.payload.groupId),
+            locked: false,
+            visible: true,
+            x: Math.max(4, Math.min(pageSize.width - 30, item.payload.x + offset)),
+            y: Math.max(4, Math.min(pageSize.height - 30, item.payload.y + offset)),
+            zIndex: nextZ,
+          });
+          nextZ += 10;
+        } else {
+          const newId = nextElementId('ann');
+          newRefs.push({ kind: 'annotation', id: newId });
+          addedAnns.push({
+            ...item.payload,
+            id: newId,
+            pageNumber,
+            groupId: mapGroup(item.payload.groupId),
+            locked: false,
+            visible: true,
+            x: Math.max(4, Math.min(pageSize.width - 24, item.payload.x + offset)),
+            y: Math.max(4, Math.min(pageSize.height - 24, item.payload.y + offset)),
+            points: item.payload.points?.map((p) => ({ x: p.x + offset, y: p.y + offset })),
+            stickyTipX:
+              item.payload.stickyTipX !== undefined
+                ? Math.max(4, Math.min(pageSize.width - 8, item.payload.stickyTipX + offset))
+                : undefined,
+            stickyTipY:
+              item.payload.stickyTipY !== undefined
+                ? Math.max(4, Math.min(pageSize.height - 8, item.payload.stickyTipY + offset))
+                : undefined,
+            zIndex: nextZ,
+          });
+          nextZ += 10;
+        }
+      }
+
+      return {
+        ...prev,
+        addedImages: [...prev.addedImages, ...addedImgs],
+        addedTexts: [...prev.addedTexts, ...addedTbs],
+        annotations: [...prev.annotations, ...addedAnns],
+      };
+    }, 'Paste selection');
+
+    if (newRefs.length > 0) {
+      setSelectedElements(newRefs);
+      setActiveTool('select');
+    }
+  };
+
+  shortcutActionsRef.current = {
+    copy: handleCopySelected,
+    paste: handlePasteCopied,
+  };
+
+  const buildFindRegExp = (query: string, caseSensitive: boolean, regexMode: boolean): RegExp | null => {
+    if (!query) return null;
+    try {
+      const pattern = regexMode
+        ? query
+        : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(pattern, caseSensitive ? 'g' : 'gi');
+    } catch {
+      return null;
+    }
+  };
+
+  const handleRunDocumentSearch = async (overrideQuery?: string, overrideRegex?: boolean) => {
+    const q = overrideQuery ?? findQuery;
+    const isRegex = overrideRegex ?? findRegexMode;
+    const rx = buildFindRegExp(q.trim(), findCaseSensitive, isRegex);
+    if (!rx) {
+      setFindMatches([]);
+      setActiveMatchIdx(0);
+      return;
+    }
+    setFindScanning(true);
+    try {
+      const results: Array<{
+        pageNumber: number;
+        run: ExtractedTextRun;
+        effectiveText: string;
+        source: 'native' | 'addedText';
+        addedTextId?: string;
+      }> = [];
+      const curState = stateRef.current;
+      for (let p = 1; p <= doc.pageCount; p++) {
+        const res = await extractPageTextRuns(basePdfRef.current.bytes, p);
+        const pageRuns = [...res.runs, ...(ocrScannedPages[p] || [])];
+        for (const r of pageRuns) {
+          const rep = curState.replacements.find((rp) => rp.runId === r.id);
+          if (rep?.deleted) continue;
+          const eff = rep ? rep.newText : r.str;
+          rx.lastIndex = 0;
+          if (rx.test(eff)) {
+            results.push({
+              pageNumber: p,
+              run: r,
+              effectiveText: eff,
+              source: 'native',
+            });
+          }
+        }
+        for (const tb of curState.addedTexts) {
+          if (tb.pageNumber !== p) continue;
+          rx.lastIndex = 0;
+          if (rx.test(tb.text)) {
+            results.push({
+              pageNumber: p,
+              run: {
+                id: tb.id,
+                pageNumber: p,
+                str: tb.text,
+                x: tb.x,
+                y: tb.y,
+                width: tb.width,
+                height: Math.max(16, tb.fontSize * 1.4),
+                fontSize: tb.fontSize,
+                fontName: tb.fontFamily,
+              },
+              effectiveText: tb.text,
+              source: 'addedText',
+              addedTextId: tb.id,
+            });
+          }
+        }
+      }
+      if (!isMountedRef.current) return;
+      setFindMatches(results);
+      setActiveMatchIdx(0);
+      if (results.length > 0) {
+        setPageNumber(results[0].pageNumber);
+      }
+    } finally {
+      if (isMountedRef.current) setFindScanning(false);
+    }
+  };
+
+  const handleReplaceMatches = (replaceAll: boolean) => {
+    const q = findQuery.trim();
+    const rx = buildFindRegExp(q, findCaseSensitive, findRegexMode);
+    if (!rx || findMatches.length === 0) return;
+
+    const targets = replaceAll ? findMatches : [findMatches[activeMatchIdx]].filter(Boolean);
+    if (targets.length === 0) return;
+
+    commitState((prev) => {
+      let nextReplacements = [...prev.replacements];
+      let nextTexts = [...prev.addedTexts];
+
+      for (const m of targets) {
+        rx.lastIndex = 0;
+        const replaced = m.effectiveText.replace(rx, replaceQuery);
+        if (replaced === m.effectiveText) continue;
+
+        if (m.source === 'addedText' && m.addedTextId) {
+          nextTexts = nextTexts.map((tb) =>
+            tb.id === m.addedTextId ? { ...tb, text: replaced } : tb
+          );
+        } else {
+          const existing = nextReplacements.find((r) => r.runId === m.run.id);
+          const bg =
+            existing?.backgroundColor ||
+            (m.pageNumber === pageNumber ? sampleCanvasBgHex(m.run) : '#FFFFFF');
+          nextReplacements = nextReplacements.filter((r) => r.runId !== m.run.id);
+          nextReplacements.push({
+            id: nextElementId('rep'),
+            runId: m.run.id,
+            pageNumber: m.pageNumber,
+            originalText: m.run.str,
+            newText: replaced,
+            deleted: replaced.trim().length === 0,
+            maskX: existing?.maskX ?? m.run.x,
+            maskY: existing?.maskY ?? m.run.y,
+            maskWidth: existing?.maskWidth ?? m.run.width,
+            maskHeight: existing?.maskHeight ?? m.run.height,
+            x: existing?.x ?? m.run.x,
+            y: existing?.y ?? m.run.y,
+            width: existing?.width ?? m.run.width,
+            height: existing?.height ?? m.run.height,
+            fontSize: existing?.fontSize ?? Math.round(m.run.fontSize),
+            fontFamily: existing?.fontFamily || inferOfficialFontFromPdfName(m.run.fontName, replaced),
+            color: existing?.color || '#1E293B',
+            backgroundColor: bg,
+            bold: existing?.bold || false,
+            italic: existing?.italic || false,
+            underline: existing?.underline || false,
+            align: existing?.align || 'left',
+            letterSpacing: existing?.letterSpacing || 0,
+          });
+        }
+      }
+
+      return {
+        ...prev,
+        replacements: nextReplacements,
+        addedTexts: nextTexts,
+      };
+    }, replaceAll ? 'Replace all matches' : 'Replace match');
+
+    flashStatus(
+      language === 'bn'
+        ? `${targets.length}টি অংশ পরিবর্তন হয়েছে`
+        : `Replaced ${targets.length} match${targets.length > 1 ? 'es' : ''}`,
+      2400
+    );
+    void handleRunDocumentSearch();
+  };
+
+  const handleRedactAllMatches = () => {
+    const q = findQuery.trim();
+    const rx = buildFindRegExp(q, findCaseSensitive, findRegexMode);
+    if (!rx || findMatches.length === 0) return;
+
+    const createdBoxes: AnnotationOverlay[] = [];
+    for (const m of findMatches) {
+      const localRx = buildFindRegExp(q, findCaseSensitive, findRegexMode);
+      if (!localRx) continue;
+      let match: RegExpExecArray | null;
+      const totalLen = Math.max(1, m.effectiveText.length);
+      while ((match = localRx.exec(m.effectiveText)) !== null) {
+        const matchedStr = match[0];
+        if (!matchedStr) {
+          localRx.lastIndex += 1;
+          continue;
+        }
+        const startRatio = match.index / totalLen;
+        const widthRatio = matchedStr.length / totalLen;
+        const bx = Math.max(0, m.run.x + m.run.width * startRatio - 1.5);
+        const bw = Math.max(12, m.run.width * widthRatio + 3);
+        const by = Math.max(0, m.run.y - 1);
+        const bh = Math.max(10, m.run.height + 2);
+        createdBoxes.push({
+          id: nextElementId('ann'),
+          pageNumber: m.pageNumber,
+          kind: 'redact',
+          x: bx,
+          y: by,
+          width: bw,
+          height: bh,
+          color: '#000000',
+          fillColor: '#000000',
+          opacity: 1,
+        });
+      }
+    }
+
+    if (createdBoxes.length === 0) return;
+    commitState((prev) => ({
+      ...prev,
+      annotations: [
+        ...prev.annotations,
+        ...createdBoxes.map((b, i) => ({
+          ...b,
+          zIndex: getNextTopZIndex(prev, b.pageNumber) + i * 10,
+        })),
+      ],
+    }), 'Search & Redact pattern matches');
+
+    setShowFindModal(false);
+    setPageNumber(createdBoxes[0].pageNumber);
+    flashStatus(
+      language === 'bn'
+        ? `${createdBoxes.length}টি গোপন বক্স যুক্ত হয়েছে`
+        : `Placed ${createdBoxes.length} permanent redaction box${createdBoxes.length > 1 ? 'es' : ''}`,
+      3000
+    );
   };
 
   const groupSelectedElements = () => {
@@ -3784,6 +4374,20 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
             )}
           </button>
           <button
+            type="button"
+            onClick={() => setShowFindModal(true)}
+            title={language === 'bn' ? 'খুঁজুন, বদলান ও গোপন করুন (Ctrl+H)' : 'Find, Replace & Pattern Redact (Ctrl+H)'}
+            aria-label={language === 'bn' ? 'খুঁজুন ও বদলান' : 'Find and Replace'}
+            className={`min-h-[42px] md:min-h-[30px] px-2.5 rounded-xl md:rounded-[5px] border text-xs font-semibold flex items-center gap-1 ${
+              showFindModal
+                ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                : 'bg-slate-100 dark:bg-[#1E2430] border-transparent md:border-slate-200 md:dark:border-[#2C3546] text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-white/10'
+            }`}
+          >
+            <Search className="w-3.5 h-3.5" />
+            <span className="hidden lg:inline">{language === 'bn' ? 'খুঁজুন' : 'Find'}</span>
+          </button>
+          <button
             onClick={() => handleSave('download')}
             disabled={saving}
             aria-label={t.editor.exportPdf}
@@ -3805,8 +4409,24 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
 
       {/* Diagnostic Banner & Zoom */}
       <div className="px-3 py-1.5 md:py-1 bg-[#F8FAFC] dark:bg-[#141821] border-b border-slate-200 dark:border-[#272F3D] flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300">
-        <span className="truncate font-medium">
-          {statusMessage ? (
+        <span className="truncate font-medium flex items-center gap-2">
+          {formatPainterActive && copiedTextFormat ? (
+            <>
+              <span className="font-semibold text-amber-600 dark:text-amber-300 flex items-center gap-1">
+                <Paintbrush className="w-3.5 h-3.5" />
+                {language === 'bn'
+                  ? 'ফরম্যাট পেইন্টার সক্রিয়: যেকোনো টেক্সটে ট্যাপ করুন'
+                  : 'Format Painter Active: tap any text box or PDF line to apply style'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setFormatPainterActive(false)}
+                className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 text-[10px] font-bold"
+              >
+                {language === 'bn' ? 'বন্ধ করুন' : 'Cancel'}
+              </button>
+            </>
+          ) : statusMessage ? (
             <span className="font-semibold text-[#2563EB]">{statusMessage}</span>
           ) : eyedropperActive ? (
             <span className="font-semibold text-[#2563EB]">{t.editor.pickFromPageHint}</span>
@@ -4100,7 +4720,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                       const cssZ = 10 + idx * 2;
                       if (entry.kind === 'annotation') {
                         const ann = entry.item;
-                        if (ann.kind === 'sticky' || ann.kind === 'stamp' || ann.kind === 'signature') {
+                        if (ann.kind === 'sticky' || ann.kind === 'stamp' || ann.kind === 'signature' || ann.kind === 'formField') {
                           if (ann.kind === 'sticky') {
                             if (svgBatch.length === 0) svgZ = cssZ;
                             svgBatch.push(ann);
@@ -4148,6 +4768,32 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                                 className="absolute px-2.5 rounded border-2 font-extrabold tracking-wide flex items-center justify-center whitespace-nowrap"
                               >
                                 {ann.comment || ann.dateStr || ''}
+                              </div>
+                            );
+                          } else if (ann.kind === 'formField') {
+                            const fType = ann.fieldType || 'text';
+                            nodes.push(
+                              <div
+                                key={`behind_${ann.id}`}
+                                style={{
+                                  left: ann.x * scale,
+                                  top: ann.y * scale,
+                                  width: Math.max(18, ann.width || 140) * scale,
+                                  height: Math.max(16, ann.height || 24) * scale,
+                                  borderColor: ann.color || '#2563EB',
+                                  fontSize: Math.max(8, Math.min(18, ann.fontSize || 11)) * scale,
+                                  zIndex: cssZ,
+                                }}
+                                className="absolute rounded border border-indigo-400 bg-indigo-50/70 px-1.5 flex items-center justify-between text-slate-700 overflow-hidden"
+                              >
+                                <span className="truncate font-mono-nums">
+                                  {fType === 'checkbox'
+                                    ? ann.fieldDefault === 'true'
+                                      ? '☑'
+                                      : '☐'
+                                    : ann.fieldDefault || ann.fieldName || fType}
+                                </span>
+                                {fType === 'dropdown' && <ChevronDown className="w-3 h-3 shrink-0" />}
                               </div>
                             );
                           } else {
@@ -4500,7 +5146,30 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                   />
                 )}
 
-                {/* Interactive hitboxes for BEHIND-PDF HTML items (text boxes, images, sticky, stamp, sig) */}
+                {/* Search Match Highlights for Current Page */}
+                {showFindModal &&
+                  findMatches
+                    .map((m, idx) => ({ m, idx }))
+                    .filter((item) => item.m.pageNumber === pageNumber)
+                    .map(({ m, idx }) => (
+                      <div
+                        key={`find_hl_${idx}_${m.run.id}`}
+                        style={{
+                          left: m.run.x * scale,
+                          top: m.run.y * scale,
+                          width: Math.max(12, m.run.width * scale),
+                          height: Math.max(10, m.run.height * scale),
+                          zIndex: 45,
+                        }}
+                        className={`pointer-events-none absolute rounded-sm ${
+                          idx === activeMatchIdx
+                            ? 'bg-orange-400/45 ring-2 ring-orange-500'
+                            : 'bg-yellow-300/45 ring-1 ring-amber-400'
+                        }`}
+                      />
+                    ))}
+
+                {/* Interactive hitboxes for BEHIND-PDF HTML items (text boxes, images, sticky, stamp, sig, formField) */}
                 {!lockExistingElements &&
                   activeTool !== 'pan' &&
                   visibleBehindPageItems
@@ -4510,7 +5179,8 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                         (u.kind !== 'annotation' ||
                           u.item.kind === 'sticky' ||
                           u.item.kind === 'stamp' ||
-                          u.item.kind === 'signature')
+                          u.item.kind === 'signature' ||
+                          u.item.kind === 'formField')
                     )
                     .map((entry) => {
                       const isSel = isElementSelected(entry.kind, entry.id);
@@ -5029,7 +5699,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                     }
 
                     const ann = entry.item;
-                    if (ann.kind === 'sticky' || ann.kind === 'stamp' || ann.kind === 'signature') {
+                    if (ann.kind === 'sticky' || ann.kind === 'stamp' || ann.kind === 'signature' || ann.kind === 'formField') {
                       if (ann.kind === 'sticky') {
                         if (svgBatch.length === 0) svgZ = cssZ;
                         svgBatch.push(ann);
@@ -5197,6 +5867,85 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                             }`}
                           >
                             {label}
+                            {removeBtn}
+                          </div>
+                        );
+                      } else if (ann.kind === 'formField') {
+                        const fType = ann.fieldType || 'text';
+                        const fw = Math.max(18, ann.width || 140);
+                        const fh = Math.max(16, ann.height || 24);
+                        nodes.push(
+                          <div
+                            key={ann.id}
+                            onPointerDown={startDrag}
+                            style={{
+                              left: ann.x * scale,
+                              top: ann.y * scale,
+                              width: fw * scale,
+                              height: fh * scale,
+                              borderColor: isSel ? '#2563EB' : ann.color || '#4F46E5',
+                              fontSize: Math.max(8, Math.min(18, ann.fontSize || 11)) * scale,
+                              touchAction: 'none',
+                              pointerEvents: lockExistingElements || eyedropperActive || ann.locked ? 'none' : 'auto',
+                              zIndex: cssZ,
+                            }}
+                            title="Interactive AcroForm field · Tap again to configure · Pull corners to resize"
+                            className={`absolute rounded border-2 bg-indigo-50/85 text-slate-800 px-1.5 flex items-center justify-between cursor-move overflow-visible shadow-sm ${
+                              isSel ? 'ring-2 ring-[#2563EB]/35' : ''
+                            }`}
+                          >
+                            <span className="truncate font-mono-nums text-[0.95em] pointer-events-none">
+                              {fType === 'checkbox'
+                                ? ann.fieldDefault === 'true'
+                                  ? '☑'
+                                  : '☐'
+                                : ann.fieldDefault || `[${ann.fieldName || fType}]`}
+                            </span>
+                            {fType === 'dropdown' && (
+                              <ChevronDown className="w-3.5 h-3.5 shrink-0 text-indigo-700 pointer-events-none" />
+                            )}
+                            {isSel && (
+                              <span className="pointer-events-none -top-4 left-0 absolute px-1 py-0.5 rounded bg-indigo-700 text-white text-[8px] font-bold uppercase tracking-wider whitespace-nowrap">
+                                {ann.fieldName || fType}
+                              </span>
+                            )}
+                            {isSingleSel &&
+                              !lockExistingElements &&
+                              !ann.locked &&
+                              (['nw', 'ne', 'sw', 'se'] as const).map((corner) => {
+                                const posClass =
+                                  corner === 'nw'
+                                    ? '-top-2 -left-2 cursor-nwse-resize'
+                                    : corner === 'ne'
+                                    ? '-top-2 -right-2 cursor-nesw-resize'
+                                    : corner === 'sw'
+                                    ? '-bottom-2 -left-2 cursor-nesw-resize'
+                                    : '-bottom-2 -right-2 cursor-nwse-resize';
+                                return (
+                                  <div
+                                    key={corner}
+                                    style={{ touchAction: 'none' }}
+                                    onPointerDown={(e) => {
+                                      e.stopPropagation();
+                                      pointerMovedRef.current = false;
+                                      beginTransaction('Resize form field');
+                                      tryCapturePointer(overlayRef.current, e.pointerId);
+                                      setResizingAnnotation({
+                                        id: ann.id,
+                                        handle: corner,
+                                        startClientX: e.clientX,
+                                        startClientY: e.clientY,
+                                        origX: ann.x,
+                                        origY: ann.y,
+                                        origW: fw,
+                                        origH: fh,
+                                      });
+                                    }}
+                                    title="Drag corner to resize form field"
+                                    className={`absolute ${posClass} w-4 h-4 rounded-full bg-white border-2 border-[#2563EB] shadow-md z-30`}
+                                  />
+                                );
+                              })}
                             {removeBtn}
                           </div>
                         );
@@ -5440,6 +6189,19 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                     />
                   )}
 
+                  {liveBox && activeTool === 'formField' && (
+                    <rect
+                      x={liveBox.x}
+                      y={liveBox.y}
+                      width={Math.max(16, Math.abs(liveBox.w))}
+                      height={Math.max(16, Math.abs(liveBox.h))}
+                      fill="rgba(79,70,229,0.15)"
+                      stroke="#4F46E5"
+                      strokeWidth={1.5}
+                      strokeDasharray="4 2"
+                    />
+                  )}
+
                   {marqueeBox && (
                     <rect
                       x={marqueeBox.x}
@@ -5540,7 +6302,8 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                         !u.item.locked &&
                         u.item.kind !== 'sticky' &&
                         u.item.kind !== 'stamp' &&
-                        u.item.kind !== 'signature'
+                        u.item.kind !== 'signature' &&
+                        u.item.kind !== 'formField'
                     )
                     .map((entry) => {
                       const ann = entry.item;
@@ -5943,11 +6706,20 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                 </button>
                 <button
                   type="button"
+                  onClick={handleCopySelected}
+                  title={language === 'bn' ? 'কপি (যেকোনো পাতায় Paste করুন)' : 'Copy to clipboard (Ctrl+C)'}
+                  className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 flex items-center gap-1 whitespace-nowrap shrink-0"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>{language === 'bn' ? 'কপি' : 'Copy'}</span>
+                </button>
+                <button
+                  type="button"
                   onClick={duplicateSelectedElement}
                   title={t.editor.duplicate}
                   className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shrink-0"
                 >
-                  <Copy className="w-3.5 h-3.5" />
+                  +1
                 </button>
                 <button
                   type="button"
@@ -6258,8 +7030,38 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={duplicateSelectedElement}
-                  title={t.editor.duplicate}
+                  onClick={() => {
+                    setCopiedTextFormat({
+                      fontSize: selectedTextBox.fontSize,
+                      fontFamily: selectedTextBox.fontFamily,
+                      color: selectedTextBox.color,
+                      bold: selectedTextBox.bold,
+                      italic: selectedTextBox.italic,
+                      underline: selectedTextBox.underline,
+                      align: selectedTextBox.align,
+                    });
+                    setFormatPainterActive(true);
+                    flashStatus(
+                      language === 'bn'
+                        ? 'স্টাইল কপি হয়েছে — অন্য টেক্সটে ট্যাপ করুন'
+                        : 'Style copied — tap any text box or PDF text line to apply',
+                      2200
+                    );
+                  }}
+                  title={language === 'bn' ? 'ফরম্যাট পেইন্টার' : 'Copy Format Style'}
+                  className={`px-2 py-1 rounded-lg border flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                    formatPainterActive
+                      ? 'bg-amber-500 text-white border-amber-500'
+                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  <Paintbrush className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">{language === 'bn' ? 'স্টাইল' : 'Painter'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopySelected}
+                  title={language === 'bn' ? 'কপি (Ctrl+C)' : 'Copy (Ctrl+C)'}
                   className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shrink-0"
                 >
                   <Copy className="w-3.5 h-3.5" />
@@ -6456,6 +7258,48 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                     <RotateCw className="w-3 h-3" /> 90°
                   </button>
                 )}
+                {selectedAnn.kind === 'formField' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => openEditFormField(selectedAnn)}
+                      className="px-2.5 py-1 rounded-lg bg-[#2563EB] text-white font-semibold flex items-center gap-1 whitespace-nowrap shrink-0"
+                    >
+                      <Pencil className="w-3 h-3" /> {language === 'bn' ? 'ফিল্ড এডিট' : 'Edit Field'}
+                    </button>
+                    {(['text', 'checkbox', 'dropdown'] as const).map((ft) => (
+                      <button
+                        key={ft}
+                        type="button"
+                        onClick={() =>
+                          commitState((prev) => ({
+                            ...prev,
+                            annotations: prev.annotations.map((an) =>
+                              an.id === selectedAnn.id
+                                ? {
+                                    ...an,
+                                    fieldType: ft,
+                                    fieldDefault: ft === 'checkbox' ? 'false' : an.fieldDefault || '',
+                                    fieldOptions:
+                                      ft === 'dropdown' && (!an.fieldOptions || an.fieldOptions.length === 0)
+                                        ? ['Option 1', 'Option 2']
+                                        : an.fieldOptions,
+                                  }
+                                : an
+                            ),
+                          }))
+                        }
+                        className={`px-2 py-1 rounded-lg border capitalize text-[11px] font-semibold whitespace-nowrap shrink-0 ${
+                          (selectedAnn.fieldType || 'text') === ft
+                            ? 'bg-indigo-600 text-white border-indigo-600'
+                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        {ft === 'checkbox' ? 'Check' : ft === 'dropdown' ? 'List' : 'Text'}
+                      </button>
+                    ))}
+                  </>
+                )}
                 {selectedAnn.kind === 'whiteout' && (
                   <>
                     {(['#FFFFFF', '#F8FAFC', '#FEFCE8'] as const).map((wc) => (
@@ -6603,11 +7447,19 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                 )}
                 <button
                   type="button"
+                  onClick={handleCopySelected}
+                  title={language === 'bn' ? 'কপি (Ctrl+C)' : 'Copy (Ctrl+C)'}
+                  className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shrink-0"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
                   onClick={duplicateSelectedElement}
                   title={t.editor.duplicate}
                   className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shrink-0"
                 >
-                  <Copy className="w-3.5 h-3.5" />
+                  +1
                 </button>
                 {renderLayerControls(selectedAnn.layerPlacement === 'behind')}
                 <button
@@ -6681,6 +7533,16 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                   >
                     <TypeIcon className="w-3.5 h-3.5" /> + {t.editor.tools.addText}
                   </button>
+                  {copiedElements.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handlePasteCopied}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-semibold flex items-center gap-1 whitespace-nowrap"
+                    >
+                      <ClipboardPaste className="w-3.5 h-3.5" />
+                      {language === 'bn' ? `পেস্ট (${copiedElements.length})` : `Paste (${copiedElements.length})`}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -7250,16 +8112,63 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                   >
                     {t.editor.keepToolActive}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTool('select')}
-                    className="px-2.5 py-1 rounded-lg bg-[#142B4A] text-white font-semibold whitespace-nowrap"
-                  >
-                    {t.editor.doneSelect}
-                  </button>
-                </div>
-              </div>
-            ) : null}
+              <button
+                type="button"
+                onClick={() => setActiveTool('select')}
+                className="px-2.5 py-1 rounded-lg bg-[#142B4A] text-white font-semibold whitespace-nowrap"
+              >
+                {t.editor.doneSelect}
+              </button>
+            </div>
+          </div>
+        ) : activeTool === 'formField' ? (
+          <div className="flex items-center justify-between gap-2 w-full">
+            <div className="flex items-center gap-1.5">
+              <span className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-300 whitespace-nowrap flex items-center gap-1">
+                <FormInput className="w-3.5 h-3.5" />
+                {language === 'bn' ? 'ফর্ম ফিল্ড:' : 'AcroForm:'}
+              </span>
+              {([
+                { id: 'text', label: language === 'bn' ? 'টেক্সট ইনপুট' : 'Text Box' },
+                { id: 'checkbox', label: language === 'bn' ? 'চেকবক্স' : 'Checkbox' },
+                { id: 'dropdown', label: language === 'bn' ? 'ড্রপডাউন' : 'Dropdown' },
+              ] as const).map((ft) => (
+                <button
+                  key={ft.id}
+                  type="button"
+                  onClick={() => setFormFieldType(ft.id)}
+                  className={`px-2 py-1 rounded-lg font-semibold text-[11px] border whitespace-nowrap ${
+                    formFieldType === ft.id
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  {ft.label}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setKeepToolActive((v) => !v)}
+                className={`px-2 py-1 rounded-lg font-semibold text-[11px] border whitespace-nowrap ${
+                  keepToolActive
+                    ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                }`}
+              >
+                {t.editor.keepToolActive}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTool('select')}
+                className="px-2.5 py-1 rounded-lg bg-[#142B4A] text-white font-semibold whitespace-nowrap"
+              >
+                {t.editor.doneSelect}
+              </button>
+            </div>
+          </div>
+        ) : null}
           </div>
         )}
 
@@ -7469,7 +8378,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
             )}
 
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 <button
                   type="button"
                   onClick={() => {
@@ -7490,6 +8399,46 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                 >
                   {t.editor.clearText}
                 </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCopiedTextFormat({
+                      fontSize: runDraft.fontSize,
+                      fontFamily: runDraft.fontFamily,
+                      color: runDraft.color,
+                      bold: runDraft.bold,
+                      italic: runDraft.italic,
+                      underline: runDraft.underline,
+                      align: runDraft.align,
+                    });
+                    setFormatPainterActive(true);
+                    flashStatus(language === 'bn' ? 'স্টাইল কপি হয়েছে' : 'Format style copied', 1800);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 text-[11px] font-semibold flex items-center gap-1"
+                >
+                  <Paintbrush className="w-3 h-3" />
+                  {language === 'bn' ? 'স্টাইল কপি' : 'Copy Style'}
+                </button>
+                {copiedTextFormat && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setRunDraft((d) => ({
+                        ...d,
+                        fontSize: copiedTextFormat.fontSize,
+                        fontFamily: copiedTextFormat.fontFamily,
+                        color: copiedTextFormat.color,
+                        bold: copiedTextFormat.bold,
+                        italic: copiedTextFormat.italic,
+                        underline: copiedTextFormat.underline,
+                        align: copiedTextFormat.align,
+                      }))
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/50 text-[#2563EB] dark:text-cyan-300 text-[11px] font-semibold"
+                  >
+                    {language === 'bn' ? 'স্টাইল দিন' : 'Paste Style'}
+                  </button>
+                )}
               </div>
               {replacedRunIds.has(editingRun.id) && (
                 <button
@@ -7766,7 +8715,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 flex-wrap">
               <button
                 type="button"
                 onClick={() => {
@@ -7787,6 +8736,46 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
               >
                 {t.editor.clearText}
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCopiedTextFormat({
+                    fontSize: newBoxDraft.fontSize,
+                    fontFamily: newBoxDraft.fontFamily,
+                    color: newBoxDraft.color,
+                    bold: newBoxDraft.bold,
+                    italic: newBoxDraft.italic,
+                    underline: newBoxDraft.underline,
+                    align: newBoxDraft.align,
+                  });
+                  setFormatPainterActive(true);
+                  flashStatus(language === 'bn' ? 'স্টাইল কপি হয়েছে' : 'Format style copied', 1800);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 text-[11px] font-semibold flex items-center gap-1"
+              >
+                <Paintbrush className="w-3 h-3" />
+                {language === 'bn' ? 'স্টাইল কপি' : 'Copy Style'}
+              </button>
+              {copiedTextFormat && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setNewBoxDraft((d) => ({
+                      ...d,
+                      fontSize: copiedTextFormat.fontSize,
+                      fontFamily: copiedTextFormat.fontFamily,
+                      color: copiedTextFormat.color,
+                      bold: copiedTextFormat.bold,
+                      italic: copiedTextFormat.italic,
+                      underline: copiedTextFormat.underline,
+                      align: copiedTextFormat.align,
+                    }))
+                  }
+                  className="px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/50 text-[#2563EB] dark:text-cyan-300 text-[11px] font-semibold"
+                >
+                  {language === 'bn' ? 'স্টাইল দিন' : 'Paste Style'}
+                </button>
+              )}
             </div>
             <textarea
               ref={boxTextareaRef}
@@ -8504,6 +9493,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
             <button
               onClick={() => {
                 const img = new Image();
+                img.onerror = () => flashStatus('Unable to load image for cropping.', 2800);
                 img.onload = () => {
                   const sx = Math.round((cropInsets.left / 100) * img.naturalWidth);
                   const sy = Math.round((cropInsets.top / 100) * img.naturalHeight);
@@ -8518,8 +9508,19 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                   const c = document.createElement('canvas');
                   c.width = sw;
                   c.height = sh;
-                  c.getContext('2d')!.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
-                  const croppedUrl = c.toDataURL('image/png');
+                  let croppedUrl = '';
+                  try {
+                    const ctx = c.getContext('2d');
+                    if (!ctx) {
+                      flashStatus('Unable to crop image on this device.', 2800);
+                      return;
+                    }
+                    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+                    croppedUrl = c.toDataURL('image/png');
+                  } finally {
+                    c.width = 0;
+                    c.height = 0;
+                  }
                   const newH = Math.round((cropModalImg.width / sw) * sh);
                   commitState((prev) => ({
                     ...prev,
@@ -8934,26 +9935,37 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                   type="button"
                   onClick={() => {
                     const img = new Image();
+                    img.onerror = () => flashStatus('Unable to process selected image.', 2800);
                     img.onload = () => {
                       const c = document.createElement('canvas');
                       c.width = img.naturalWidth || 200;
                       c.height = img.naturalHeight || 200;
-                      const ctx = c.getContext('2d')!;
-                      ctx.drawImage(img, 0, 0);
-                      const imgData = ctx.getImageData(0, 0, c.width, c.height);
-                      const d = imgData.data;
-                      for (let i = 0; i < d.length; i += 4) {
-                        const r = d[i];
-                        const g = d[i + 1];
-                        const b = d[i + 2];
-                        if (r > 228 && g > 228 && b > 228) {
-                          d[i + 3] = 0;
-                        } else if (r > 205 && g > 205 && b > 205) {
-                          d[i + 3] = Math.round(d[i + 3] * 0.35);
+                      let cleanUrl = '';
+                      try {
+                        const ctx = c.getContext('2d');
+                        if (!ctx) {
+                          flashStatus('Unable to remove white background.', 2800);
+                          return;
                         }
+                        ctx.drawImage(img, 0, 0);
+                        const imgData = ctx.getImageData(0, 0, c.width, c.height);
+                        const d = imgData.data;
+                        for (let i = 0; i < d.length; i += 4) {
+                          const r = d[i];
+                          const g = d[i + 1];
+                          const b = d[i + 2];
+                          if (r > 228 && g > 228 && b > 228) {
+                            d[i + 3] = 0;
+                          } else if (r > 205 && g > 205 && b > 205) {
+                            d[i + 3] = Math.round(d[i + 3] * 0.35);
+                          }
+                        }
+                        ctx.putImageData(imgData, 0, 0);
+                        cleanUrl = c.toDataURL('image/png');
+                      } finally {
+                        c.width = 0;
+                        c.height = 0;
                       }
-                      ctx.putImageData(imgData, 0, 0);
-                      const cleanUrl = c.toDataURL('image/png');
                       commitState((prev) => ({
                         ...prev,
                         addedImages: prev.addedImages.map((im) =>
@@ -9101,6 +10113,329 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         onDuplicateSelected={duplicateSelectedElement}
         onDeleteSelected={batchDeleteSelected}
       />
+
+      {/* AcroForm Field Configuration Modal */}
+      {editingFormFieldId && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-t-3xl sm:rounded-3xl bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-3.5 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-base font-bold text-[#142B4A] dark:text-white flex items-center gap-2">
+                <FormInput className="w-4 h-4 text-indigo-600" />
+                {language === 'bn' ? 'ফর্ম ফিল্ড সেটিংস (AcroForm)' : 'Interactive Form Field'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingFormFieldId(null)}
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-full"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-1.5 text-xs">
+              {(['text', 'checkbox', 'dropdown'] as const).map((ft) => (
+                <button
+                  key={ft}
+                  type="button"
+                  onClick={() => setFormFieldDraft((d) => ({ ...d, fieldType: ft }))}
+                  className={`py-2 rounded-xl font-semibold border ${
+                    formFieldDraft.fieldType === ft
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  {ft === 'text' ? 'Text Input' : ft === 'checkbox' ? 'Checkbox' : 'Dropdown'}
+                </button>
+              ))}
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <label className="block space-y-1">
+                <span className="font-semibold text-slate-600 dark:text-slate-300">
+                  {language === 'bn' ? 'ফিল্ডের নাম (অভ্যন্তরীণ ID)' : 'Field Name'}
+                </span>
+                <input
+                  type="text"
+                  value={formFieldDraft.fieldName}
+                  onChange={(e) => setFormFieldDraft((d) => ({ ...d, fieldName: e.target.value }))}
+                  placeholder="full_name"
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                />
+              </label>
+
+              {formFieldDraft.fieldType === 'checkbox' ? (
+                <label className="flex items-center gap-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={formFieldDraft.fieldDefault === 'true'}
+                    onChange={(e) =>
+                      setFormFieldDraft((d) => ({ ...d, fieldDefault: e.target.checked ? 'true' : 'false' }))
+                    }
+                    className="w-4 h-4 accent-indigo-600"
+                  />
+                  <span className="font-medium">
+                    {language === 'bn' ? 'ডিফল্ট হিসেবে টিক দেওয়া থাকবে' : 'Checked by default'}
+                  </span>
+                </label>
+              ) : (
+                <label className="block space-y-1">
+                  <span className="font-semibold text-slate-600 dark:text-slate-300">
+                    {language === 'bn' ? 'ডিফল্ট মান / প্লেসহোল্ডার' : 'Default Value'}
+                  </span>
+                  <input
+                    type="text"
+                    value={formFieldDraft.fieldDefault}
+                    onChange={(e) => setFormFieldDraft((d) => ({ ...d, fieldDefault: e.target.value }))}
+                    placeholder={language === 'bn' ? 'ঐচ্ছিক পূর্বনির্ধারিত মান' : 'Optional pre-filled text'}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                  />
+                </label>
+              )}
+
+              {formFieldDraft.fieldType === 'dropdown' && (
+                <label className="block space-y-1">
+                  <span className="font-semibold text-slate-600 dark:text-slate-300">
+                    {language === 'bn' ? 'ড্রপডাউন অপশন (প্রতি লাইনে একটি)' : 'Dropdown Options (one per line)'}
+                  </span>
+                  <textarea
+                    rows={3}
+                    value={formFieldDraft.fieldOptionsText}
+                    onChange={(e) => setFormFieldDraft((d) => ({ ...d, fieldOptionsText: e.target.value }))}
+                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                  />
+                </label>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  commitState((prev) => ({
+                    ...prev,
+                    annotations: prev.annotations.filter((a) => a.id !== editingFormFieldId),
+                  }), 'Delete form field');
+                  setEditingFormFieldId(null);
+                  setSelectedElements([]);
+                }}
+                className="min-h-[44px] rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-300 text-xs font-semibold"
+              >
+                {t.editor.deleteText}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const opts = formFieldDraft.fieldOptionsText
+                    .split(/\r?\n/)
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                  commitState((prev) => ({
+                    ...prev,
+                    annotations: prev.annotations.map((an) =>
+                      an.id === editingFormFieldId
+                        ? {
+                            ...an,
+                            fieldType: formFieldDraft.fieldType,
+                            fieldName: formFieldDraft.fieldName.trim() || `field_${an.id.slice(-4)}`,
+                            fieldDefault: formFieldDraft.fieldDefault,
+                            fieldOptions: formFieldDraft.fieldType === 'dropdown' ? opts : undefined,
+                            fontSize: formFieldDraft.fontSize,
+                          }
+                        : an
+                    ),
+                  }), 'Update form field');
+                  setEditingFormFieldId(null);
+                }}
+                className="min-h-[44px] rounded-xl bg-indigo-600 text-white text-xs font-semibold"
+              >
+                {t.editor.applyChanges}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Document-Wide Find, Replace & Pattern Redact Modal (Ctrl+H) */}
+      {showFindModal && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/45 backdrop-blur-xs p-2 sm:p-4">
+          <div className="w-full max-w-md rounded-t-3xl sm:rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 shadow-2xl space-y-3 max-h-[88vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-sm sm:text-base font-bold text-[#142B4A] dark:text-white flex items-center gap-2">
+                <Search className="w-4 h-4 text-[#2563EB]" />
+                {language === 'bn' ? 'খুঁজুন, বদলান ও প্যাটার্ন গোপন করুন' : 'Find, Replace & Pattern Redact'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowFindModal(false)}
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={findQuery}
+                  onChange={(e) => setFindQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleRunDocumentSearch();
+                  }}
+                  placeholder={language === 'bn' ? 'সব পাতায় খুঁজুন...' : 'Find across all pages...'}
+                  autoFocus
+                  className="flex-1 h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                />
+                <button
+                  type="button"
+                  disabled={findScanning}
+                  onClick={() => void handleRunDocumentSearch()}
+                  className="h-10 px-3.5 rounded-xl bg-[#2563EB] text-white font-semibold flex items-center gap-1 disabled:opacity-60"
+                >
+                  {findScanning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
+                  {language === 'bn' ? 'খুঁজুন' : 'Search'}
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setFindCaseSensitive((v) => !v)}
+                    className={`px-2 py-1 rounded-lg border font-mono-nums text-[11px] font-bold ${
+                      findCaseSensitive
+                        ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                        : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    Aa
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFindRegexMode((v) => !v)}
+                    className={`px-2 py-1 rounded-lg border font-mono-nums text-[11px] font-bold ${
+                      findRegexMode
+                        ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                        : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    .*
+                  </button>
+                </div>
+                {findMatches.length > 0 && (
+                  <div className="flex items-center gap-1">
+                    <span className="font-mono-nums text-[11px] text-slate-600 dark:text-slate-300">
+                      {activeMatchIdx + 1}/{findMatches.length} (p.{findMatches[activeMatchIdx]?.pageNumber})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = (activeMatchIdx - 1 + findMatches.length) % findMatches.length;
+                        setActiveMatchIdx(next);
+                        setPageNumber(findMatches[next].pageNumber);
+                      }}
+                      className="h-7 w-7 rounded-lg border border-slate-200 dark:border-slate-700 flex items-center justify-center"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = (activeMatchIdx + 1) % findMatches.length;
+                        setActiveMatchIdx(next);
+                        setPageNumber(findMatches[next].pageNumber);
+                      }}
+                      className="h-7 w-7 rounded-lg border border-slate-200 dark:border-slate-700 flex items-center justify-center"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <input
+                type="text"
+                value={replaceQuery}
+                onChange={(e) => setReplaceQuery(e.target.value)}
+                placeholder={language === 'bn' ? 'নতুন টেক্সট দিয়ে বদলান...' : 'Replace with...'}
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+              />
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={findMatches.length === 0}
+                  onClick={() => handleReplaceMatches(false)}
+                  className="h-9 rounded-xl bg-slate-100 dark:bg-slate-800 font-semibold disabled:opacity-40"
+                >
+                  {language === 'bn' ? 'এটি বদলান' : 'Replace One'}
+                </button>
+                <button
+                  type="button"
+                  disabled={findMatches.length === 0}
+                  onClick={() => handleReplaceMatches(true)}
+                  className="h-9 rounded-xl bg-[#2563EB] text-white font-semibold disabled:opacity-40"
+                >
+                  {language === 'bn'
+                    ? `সব বদলান (${findMatches.length})`
+                    : `Replace All (${findMatches.length})`}
+                </button>
+              </div>
+
+              {/* Search & Redact Sensitive Patterns */}
+              <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                    <ShieldAlert className="w-3.5 h-3.5" />
+                    {language === 'bn' ? 'সংবেদনশীল তথ্য স্থায়ী গোপন (Redact)' : 'Pattern Search & Redact'}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    {
+                      label: 'Email',
+                      rx: '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}',
+                    },
+                    {
+                      label: 'Phone',
+                      rx: '(?:\\+?\\d[\\d\\s().-]{6,}\\d)',
+                    },
+                    {
+                      label: 'Card / ID',
+                      rx: '\\b(?:\\d[ -]*?){12,19}\\b',
+                    },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => {
+                        setFindRegexMode(true);
+                        setFindQuery(preset.rx);
+                        void handleRunDocumentSearch(preset.rx, true);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-900 font-semibold text-[11px]"
+                    >
+                      Scan {preset.label}
+                    </button>
+                  ))}
+                </div>
+                {findMatches.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleRedactAllMatches}
+                    className="w-full h-10 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold flex items-center justify-center gap-1.5"
+                  >
+                    <EyeOff className="w-3.5 h-3.5" />
+                    {language === 'bn'
+                      ? `সব ম্যাচ স্থায়ী গোপন করুন (${findMatches.length})`
+                      : `Permanently Redact All Matches (${findMatches.length})`}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Unsaved Changes Exit Guard Modal */}
       {showExitConfirm && (

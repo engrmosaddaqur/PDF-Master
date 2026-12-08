@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import JSZip from 'jszip';
 import {
   ArrowLeft,
   ArrowUp,
@@ -8,23 +9,29 @@ import {
   CopyPlus,
   FilePlus2,
   FolderPlus,
+  Hash,
   Loader2,
   RotateCw,
   Save,
   Scissors,
+  SlidersHorizontal,
   Trash2,
   Undo2,
+  Upload,
 } from 'lucide-react';
 import type { AppLanguage, DocumentRecord } from '../types';
 import { getT } from '../i18n/translations';
 import {
+  applyBatesNumberingToPdf,
   cloneBuffer,
   getPdfDocumentInfo,
   insertPdfIntoDocument,
   organizePdfPages,
   renderPageThumbnail,
+  splitPdfByMaxSize,
+  type PageNumberPosition,
 } from '../services/pdfEngine';
-import { emitAppToast } from '../services/deviceFileActions';
+import { emitAppToast, saveBufferToDeviceStorage } from '../services/deviceFileActions';
 import { PdfSourcePicker } from './PdfSourcePicker';
 
 interface PageOrganizerViewProps {
@@ -66,6 +73,20 @@ export const PageOrganizerView: React.FC<PageOrganizerViewProps> = ({
   const [moveTargetInput, setMoveTargetInput] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [undoStack, setUndoStack] = useState<PageTile[][]>([]);
+  const [lastClickedIdx, setLastClickedIdx] = useState<number | null>(null);
+  const [externalDragOver, setExternalDragOver] = useState(false);
+
+  // Bates Numbering modal state
+  const [showBatesModal, setShowBatesModal] = useState(false);
+  const [batesPrefix, setBatesPrefix] = useState('DOC-');
+  const [batesSuffix, setBatesSuffix] = useState('');
+  const [batesStart, setBatesStart] = useState(1);
+  const [batesDigits, setBatesDigits] = useState(6);
+  const [batesPosition, setBatesPosition] = useState<PageNumberPosition>('bottom-right');
+
+  // Split by Max Size (MB) modal state
+  const [showSplitSizeModal, setShowSplitSizeModal] = useState(false);
+  const [splitMaxMb, setSplitMaxMb] = useState('5');
 
   const pushUndoSnapshot = (snapshot: PageTile[]) => {
     setUndoStack((prev) => [...prev.slice(-24), snapshot.map((t) => ({ ...t }))]);
@@ -138,10 +159,20 @@ export const PageOrganizerView: React.FC<PageOrganizerViewProps> = ({
 
   const allPagesSelected = tiles.length > 0 && selectedIndices.length === tiles.length;
 
-  const toggleSelect = (idx: number) => {
+  const toggleSelect = (idx: number, shiftKey = false) => {
+    if (shiftKey && lastClickedIdx !== null && lastClickedIdx >= 0 && lastClickedIdx < tiles.length) {
+      const start = Math.min(lastClickedIdx, idx);
+      const end = Math.max(lastClickedIdx, idx);
+      setTiles((prev) =>
+        prev.map((t, i) => (i >= start && i <= end ? { ...t, selected: true } : t))
+      );
+      setLastClickedIdx(idx);
+      return;
+    }
     setTiles((prev) =>
       prev.map((t, i) => (i === idx ? { ...t, selected: !t.selected } : t))
     );
+    setLastClickedIdx(idx);
   };
 
   const toggleSelectAll = () => {
@@ -248,6 +279,167 @@ export const PageOrganizerView: React.FC<PageOrganizerViewProps> = ({
       await loadThumbnails(merged, info.pageCount);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to insert pages from selected PDF.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleExternalPdfDrop = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const pdfFiles = Array.from(files).filter(
+      (f) => f.type === 'application/pdf' || /\.pdf$/i.test(f.name)
+    );
+    if (pdfFiles.length === 0) return;
+    setSaving(true);
+    setErrorMsg(null);
+    try {
+      const currentPlan = tiles.map((t) => ({
+        sourcePageIndex: t.sourcePageIndex,
+        rotationDelta: t.rotationDelta,
+        insertBlank: t.sourcePageIndex === null,
+      }));
+      let currentBytes =
+        currentPlan.length > 0 ? await organizePdfPages(workingBytes, currentPlan) : workingBytes;
+      let currentInfo = await getPdfDocumentInfo(currentBytes);
+      for (const f of pdfFiles) {
+        const ab = await f.arrayBuffer();
+        currentBytes = await insertPdfIntoDocument(currentBytes, ab, currentInfo.pageCount);
+        currentInfo = await getPdfDocumentInfo(currentBytes);
+      }
+      setWorkingBytes(currentBytes);
+      await loadThumbnails(currentBytes, currentInfo.pageCount);
+      emitAppToast({
+        message:
+          language === 'bn'
+            ? `${pdfFiles.length}টি পিডিএফ পৃষ্ঠা যোগ করা হয়েছে`
+            : `Inserted pages from ${pdfFiles.length} PDF file(s)`,
+        variant: 'success',
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to import dropped PDF.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleApplyBatesNumbering = async () => {
+    if (tiles.length === 0 || saving) return;
+    setShowBatesModal(false);
+    setSaving(true);
+    setErrorMsg(null);
+    try {
+      const currentPlan = tiles.map((t) => ({
+        sourcePageIndex: t.sourcePageIndex,
+        rotationDelta: t.rotationDelta,
+        insertBlank: t.sourcePageIndex === null,
+      }));
+      const prepared = await organizePdfPages(workingBytes, currentPlan);
+      const stamped = await applyBatesNumberingToPdf(prepared, {
+        prefix: batesPrefix,
+        suffix: batesSuffix,
+        startNumber: Math.max(0, batesStart),
+        digits: Math.max(1, Math.min(10, batesDigits)),
+        position: batesPosition,
+      });
+      const info = await getPdfDocumentInfo(stamped);
+      setWorkingBytes(stamped);
+      await loadThumbnails(stamped, info.pageCount);
+      emitAppToast({
+        message:
+          language === 'bn'
+            ? `${info.pageCount} পৃষ্ঠায় বেটস নম্বর যোগ হয়েছে`
+            : `Applied Bates numbering across ${info.pageCount} pages`,
+        variant: 'success',
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to apply Bates numbering.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSplitByMaxSize = async () => {
+    const mb = Math.max(0.25, parseFloat(splitMaxMb) || 5);
+    if (tiles.length === 0 || saving) return;
+    setShowSplitSizeModal(false);
+    setSaving(true);
+    setErrorMsg(null);
+    try {
+      const currentPlan = tiles.map((t) => ({
+        sourcePageIndex: t.sourcePageIndex,
+        rotationDelta: t.rotationDelta,
+        insertBlank: t.sourcePageIndex === null,
+      }));
+      const prepared = await organizePdfPages(workingBytes, currentPlan);
+      const parts = await splitPdfByMaxSize(prepared, Math.round(mb * 1024 * 1024));
+      const base = doc.name.replace(/\.pdf$/i, '');
+
+      if (parts.length <= 1) {
+        const singleBytes = parts[0] || prepared;
+        await saveBufferToDeviceStorage(singleBytes, `${base}_part1.pdf`, 'application/pdf');
+        emitAppToast({
+          message:
+            language === 'bn'
+              ? `ফাইলটি ইতিমধ্যেই ${mb} MB-এর নিচে রয়েছে`
+              : `Document already fits in 1 file under ${mb} MB`,
+          variant: 'info',
+        });
+        return;
+      }
+
+      const zip = new JSZip();
+      for (let i = 0; i < parts.length; i++) {
+        const partBytes = parts[i];
+        const partName = `${base}_part${i + 1}.pdf`;
+        zip.file(partName, new Uint8Array(partBytes));
+        if (i < 8) {
+          const info = await getPdfDocumentInfo(partBytes).catch(() => ({ pageCount: 1 }));
+          const thumb = await renderPageThumbnail(partBytes, 1, 180).catch(() => undefined);
+          const now = Date.now() + i;
+          await onCreateExtractedDoc({
+            ...doc,
+            id: `doc_split_${now}`,
+            name: partName,
+            origin: 'edited',
+            createdAt: now,
+            updatedAt: now,
+            lastOpenedAt: now,
+            sizeBytes: partBytes.byteLength,
+            pageCount: info.pageCount,
+            isStarred: false,
+            isShared: false,
+            bookmarks: [],
+            lastReadPage: 1,
+            basePdfBytes: undefined,
+            editorState: undefined,
+            editableHtml: undefined,
+            wordSettings: undefined,
+            sha256Seal: undefined,
+            thumbnailDataUrl: thumb,
+            pdfBytes: cloneBuffer(partBytes),
+            versions: [
+              {
+                id: `ver_${now}`,
+                timestamp: now,
+                note: `Split part ${i + 1}/${parts.length} (<= ${mb} MB)`,
+                sizeBytes: partBytes.byteLength,
+                pdfBytes: cloneBuffer(partBytes),
+              },
+            ],
+          });
+        }
+      }
+      const zipBuf = await zip.generateAsync({ type: 'arraybuffer' });
+      await saveBufferToDeviceStorage(zipBuf, `${base}_split_${mb}MB.zip`, 'application/zip');
+      emitAppToast({
+        message:
+          language === 'bn'
+            ? `${parts.length}টি অংশে ভাগ করে ZIP ও ভল্টে সেভ হয়েছে`
+            : `Split into ${parts.length} parts (<= ${mb} MB) and exported ZIP`,
+        variant: 'success',
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to split PDF by max size.');
     } finally {
       setSaving(false);
     }
@@ -437,14 +629,42 @@ export const PageOrganizerView: React.FC<PageOrganizerViewProps> = ({
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto p-4">
+      <div
+        onDragOver={(e) => {
+          if (e.dataTransfer?.types?.includes('Files')) {
+            e.preventDefault();
+            setExternalDragOver(true);
+          }
+        }}
+        onDragLeave={() => setExternalDragOver(false)}
+        onDrop={(e) => {
+          if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+            e.preventDefault();
+            setExternalDragOver(false);
+            void handleExternalPdfDrop(e.dataTransfer.files);
+          }
+        }}
+        className={`flex-1 overflow-y-auto p-4 relative transition-colors ${
+          externalDragOver ? 'bg-[#2563EB]/10 ring-2 ring-inset ring-[#2563EB]' : ''
+        }`}
+      >
+        {externalDragOver && (
+          <div className="max-w-6xl mx-auto mb-3 p-3 rounded-xl bg-[#2563EB] text-white text-xs font-semibold flex items-center justify-center gap-2 shadow">
+            <Upload className="w-4 h-4" />
+            <span>
+              {language === 'bn'
+                ? 'পিডিএফ পৃষ্ঠা যুক্ত করতে এখানে ছাড়ুন'
+                : 'Drop PDF files here to append pages'}
+            </span>
+          </div>
+        )}
         {!loading && tiles.length > 0 && (
           <div className="max-w-6xl mx-auto mb-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
             <span>
               {selectedIndices.length === 0
                 ? language === 'bn'
-                  ? 'রোটেট, ডুপ্লিকেট বা ডিলিট করতে পৃষ্ঠায় ট্যাপ করে নির্বাচন করুন · ড্র্যাগ বা তীর দিয়ে ক্রম বদলান'
-                  : 'Tap pages to select for Rotate, Duplicate, Extract, or Delete · Drag or use arrows to reorder'
+                  ? 'ট্যাপ বা Shift+ট্যাপ করে একাধিক পৃষ্ঠা নির্বাচন করুন · ড্র্যাগ বা অন্য পিডিএফ ড্রপ করুন'
+                  : 'Click or Shift+Click to select ranges · Drag tiles to reorder · Drop PDF files to append'
                 : language === 'bn'
                 ? `${selectedIndices.length}টি পৃষ্ঠা নির্বাচিত`
                 : `${selectedIndices.length} page(s) selected`}
@@ -492,12 +712,13 @@ export const PageOrganizerView: React.FC<PageOrganizerViewProps> = ({
                 draggable
                 onDragStart={() => setDragIndex(idx)}
                 onDragOver={(e) => e.preventDefault()}
-                onDrop={() => {
+                onDrop={(e) => {
+                  if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) return;
                   if (dragIndex !== null) moveTile(dragIndex, idx);
                   setDragIndex(null);
                 }}
-                onClick={() => toggleSelect(idx)}
-                className={`relative rounded-2xl p-2.5 bg-white dark:bg-slate-900 border-2 transition-all cursor-pointer ${
+                onClick={(e) => toggleSelect(idx, e.shiftKey)}
+                className={`relative rounded-2xl p-2.5 bg-white dark:bg-slate-900 border-2 transition-all cursor-pointer select-none ${
                   tile.selected
                     ? 'border-[#2563EB] shadow-md'
                     : 'border-slate-200 dark:border-slate-800'
@@ -600,6 +821,22 @@ export const PageOrganizerView: React.FC<PageOrganizerViewProps> = ({
           <Scissors className="w-4 h-4" />
           {t.organizer.extract}
         </button>
+        <button
+          onClick={() => setShowBatesModal(true)}
+          disabled={tiles.length === 0}
+          className="min-h-[44px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 disabled:opacity-40 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+        >
+          <Hash className="w-4 h-4 text-[#2563EB]" />
+          {language === 'bn' ? 'বেটস নম্বর' : 'Bates Stamp'}
+        </button>
+        <button
+          onClick={() => setShowSplitSizeModal(true)}
+          disabled={tiles.length === 0}
+          className="min-h-[44px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 disabled:opacity-40 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+        >
+          <SlidersHorizontal className="w-4 h-4 text-[#06B6D4]" />
+          {language === 'bn' ? 'সাইজ স্প্লিট' : 'Split by MB'}
+        </button>
         {selectedIndices.length === 1 && (
           <button
             onClick={handleMoveToNumber}
@@ -679,6 +916,147 @@ export const PageOrganizerView: React.FC<PageOrganizerViewProps> = ({
                 className="min-h-[44px] rounded-xl bg-[#2563EB] text-white text-xs font-semibold"
               >
                 {t.organizer.moveAction}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bates Numbering Modal */}
+      {showBatesModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-sm p-4">
+          <div className="w-full max-w-sm rounded-3xl bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-3 text-xs">
+            <h3 className="font-display text-base font-bold text-[#142B4A] dark:text-white">
+              {language === 'bn' ? 'বেটস নম্বর স্ট্যাম্প (Bates Numbering)' : 'Bates Numbering Stamp'}
+            </h3>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block font-semibold mb-1">{language === 'bn' ? 'প্রিফিক্স' : 'Prefix'}</label>
+                <input
+                  type="text"
+                  value={batesPrefix}
+                  onChange={(e) => setBatesPrefix(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">{language === 'bn' ? 'সাফিক্স' : 'Suffix'}</label>
+                <input
+                  type="text"
+                  value={batesSuffix}
+                  onChange={(e) => setBatesSuffix(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block font-semibold mb-1">{language === 'bn' ? 'শুরুর সংখ্যা' : 'Start #'} </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={batesStart}
+                  onChange={(e) => setBatesStart(Math.max(0, Number(e.target.value) || 0))}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono-nums"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">{language === 'bn' ? 'ডিজিট সংখ্যা' : 'Digits'}</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={batesDigits}
+                  onChange={(e) => setBatesDigits(Math.max(1, Math.min(10, Number(e.target.value) || 6)))}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono-nums"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block font-semibold mb-1">{language === 'bn' ? 'অবস্থান' : 'Placement'}</label>
+              <select
+                value={batesPosition}
+                onChange={(e) => setBatesPosition(e.target.value as PageNumberPosition)}
+                className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+              >
+                <option value="bottom-right">Bottom Right</option>
+                <option value="bottom-center">Bottom Center</option>
+                <option value="bottom-left">Bottom Left</option>
+                <option value="top-right">Top Right</option>
+                <option value="top-center">Top Center</option>
+                <option value="top-left">Top Left</option>
+              </select>
+            </div>
+            <div className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-center font-mono font-bold text-[#2563EB]">
+              {language === 'bn' ? 'নমুনা: ' : 'Preview: '}
+              {`${batesPrefix}${String(batesStart).padStart(batesDigits, '0')}${batesSuffix}`}
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                onClick={() => setShowBatesModal(false)}
+                className="min-h-[42px] rounded-xl bg-slate-100 dark:bg-slate-800 font-semibold"
+              >
+                {t.organizer.cancel}
+              </button>
+              <button
+                onClick={() => void handleApplyBatesNumbering()}
+                className="min-h-[42px] rounded-xl bg-[#2563EB] text-white font-semibold"
+              >
+                {language === 'bn' ? 'প্রয়োগ করুন' : 'Apply Stamp'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Split by Max File Size (MB) Modal */}
+      {showSplitSizeModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-sm p-4">
+          <div className="w-full max-w-xs rounded-3xl bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-3 text-xs">
+            <h3 className="font-display text-base font-bold text-[#142B4A] dark:text-white">
+              {language === 'bn' ? 'সর্বোচ্চ ফাইল সাইজ অনুযায়ী ভাগ করুন' : 'Split PDF by Max File Size'}
+            </h3>
+            <p className="text-slate-500">
+              {language === 'bn'
+                ? 'প্রতিটি অংশের সর্বোচ্চ আকার (MB) নির্ধারণ করুন।'
+                : 'Target maximum size per output PDF chunk (MB).'}
+            </p>
+            <div className="grid grid-cols-4 gap-1.5">
+              {['2', '5', '10', '20'].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setSplitMaxMb(preset)}
+                  className={`py-2 rounded-xl font-mono-nums font-semibold border ${
+                    splitMaxMb === preset
+                      ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                      : 'border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  {preset} MB
+                </button>
+              ))}
+            </div>
+            <input
+              type="number"
+              min={0.5}
+              step={0.5}
+              value={splitMaxMb}
+              onChange={(e) => setSplitMaxMb(e.target.value)}
+              className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono-nums"
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                onClick={() => setShowSplitSizeModal(false)}
+                className="min-h-[42px] rounded-xl bg-slate-100 dark:bg-slate-800 font-semibold"
+              >
+                {t.organizer.cancel}
+              </button>
+              <button
+                onClick={() => void handleSplitByMaxSize()}
+                className="min-h-[42px] rounded-xl bg-[#2563EB] text-white font-semibold"
+              >
+                {language === 'bn' ? 'ভাগ ও এক্সপোর্ট' : 'Split & Export'}
               </button>
             </div>
           </div>

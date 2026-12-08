@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('desktopPdfBridge', {
   appVersion,
   consumePendingPdf: () => ipcRenderer.invoke('pm:consume-pending-pdf'),
   saveFile: (name, uint8Array) => ipcRenderer.invoke('pm:save-file', name, uint8Array),
+  printHtmlToPdf: (html, options) => ipcRenderer.invoke('pm:print-html-to-pdf', html, options),
   setLanguage: (lang) => ipcRenderer.invoke('pm:set-language', lang),
   setThemeBackground: (isDark) => ipcRenderer.invoke('pm:set-theme-background', Boolean(isDark)),
   windowMinimize: () => ipcRenderer.invoke('pm:window-minimize'),
