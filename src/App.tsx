@@ -1489,6 +1489,7 @@ export default function App() {
             <PdfViewerView
               key={activeDocForWorkspace.id}
               doc={activeDocForWorkspace}
+              allDocs={docs}
               language={settings.language}
               defaultViewMode={settings.defaultViewMode}
               isExternalSession={isExternalViewerActive}
@@ -1505,6 +1506,9 @@ export default function App() {
                 } else {
                   await upsertDoc(updated);
                 }
+              }}
+              onCreateExtractedDoc={async (newDoc) => {
+                await upsertDoc(newDoc);
               }}
               onSaveExternalToVault={async (doc) => {
                 const persisted = await promoteExternalDocToVault(doc);

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import JSZip from 'jszip';
 import {
   ArrowLeft,
   Bookmark,
@@ -49,8 +50,10 @@ import type {
 } from '../types';
 import { getT } from '../i18n/translations';
 import {
+  applyBatesNumberingToPdf,
   applyPdfEditsToBytes,
   applyPdfFormFieldValues,
+  type BlankPageSizeSpec,
   cancelCanvasRender,
   cloneBuffer,
   cropPdfPages,
@@ -59,15 +62,25 @@ import {
   extractPdfFormFields,
   extractPdfOutline,
   extractSinglePageText,
+  getPdfDocumentInfo,
   getPdfPageDimension,
+  insertBlankPagesIntoPdf,
+  insertPdfIntoDocument,
   isPdfPasswordError,
+  organizePdfPages,
+  type PageNumberPosition,
+  parsePageSelectionSpec,
   type PdfOutlineEntry,
+  remapBookmarksAfterPlan,
   renderPageThumbnail,
   renderPageToCanvas,
   renderPageToDataUrl,
   rotateAllPages,
+  splitPdfByMaxSize,
+  splitPdfByRanges,
   unlockPasswordProtectedPdf,
 } from '../services/pdfEngine';
+import { imagesToPdf } from '../services/conversionService';
 import {
   emitAppToast,
   saveBufferToDeviceStorage,
@@ -78,14 +91,26 @@ import {
   emitWorkspaceTelemetry,
   type WorkspaceCommandType,
 } from '../services/desktopBridge';
+import { ViewerThumbnailPanel } from './ViewerThumbnailPanel';
+import {
+  BatesStampModal,
+  DeletePagesConfirmModal,
+  ExtractPagesModal,
+  type InsertModalInitialConfig,
+  InsertPageModal,
+  MovePagesModal,
+  SplitByMbModal,
+} from './ViewerPageModals';
 
 interface PdfViewerViewProps {
   doc: DocumentRecord;
+  allDocs?: DocumentRecord[];
   language: AppLanguage;
   defaultViewMode: 'continuous' | 'single';
   isExternalSession?: boolean;
   onClose: () => void;
   onUpdateDoc: (updated: DocumentRecord) => Promise<void>;
+  onCreateExtractedDoc?: (newDoc: DocumentRecord) => Promise<void>;
   onSaveExternalToVault?: (doc: DocumentRecord) => Promise<void>;
   onOpenFullApp?: () => void;
   onOpenEditor: () => void;
@@ -93,70 +118,6 @@ interface PdfViewerViewProps {
 }
 
 type ReadingMode = 'normal' | 'sepia' | 'night';
-
-const ThumbGridTile: React.FC<{
-  pdfBytes: ArrayBuffer;
-  pageNumber: number;
-  isActive: boolean;
-  isBookmarked: boolean;
-  onSelect: (p: number) => void;
-}> = React.memo(({ pdfBytes, pageNumber, isActive, isBookmarked, onSelect }) => {
-  const hostRef = useRef<HTMLButtonElement | null>(null);
-  const [thumbUrl, setThumbUrl] = useState<string | null>(null);
-
-  useEffect(() => {
-    const el = hostRef.current;
-    if (!el) return;
-    let active = true;
-    const obs = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          obs.disconnect();
-          renderPageThumbnail(pdfBytes, pageNumber, 130)
-            .then((url) => {
-              if (active) setThumbUrl(url);
-            })
-            .catch(() => {});
-        }
-      },
-      { rootMargin: '200px' }
-    );
-    obs.observe(el);
-    return () => {
-      active = false;
-      obs.disconnect();
-    };
-  }, [pdfBytes, pageNumber]);
-
-  return (
-    <button
-      ref={hostRef}
-      type="button"
-      onClick={() => onSelect(pageNumber)}
-      className={`rounded-xl p-1.5 border-2 text-left transition-all ${
-        isActive
-          ? 'border-[#2563EB] bg-[#2563EB]/10 shadow-md'
-          : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70'
-      }`}
-    >
-      <div className="aspect-[3/4] rounded-lg bg-white overflow-hidden relative flex items-center justify-center">
-        {thumbUrl ? (
-          <img src={thumbUrl} alt={`P${pageNumber}`} className="w-full h-full object-contain" />
-        ) : (
-          <span className="text-[11px] font-mono-nums text-slate-400">{pageNumber}</span>
-        )}
-        {isBookmarked && (
-          <span className="absolute top-1 right-1 p-0.5 rounded bg-[#2563EB] text-white">
-            <Bookmark className="w-2.5 h-2.5 fill-current" />
-          </span>
-        )}
-      </div>
-      <p className="mt-1 text-center text-[11px] font-mono-nums font-bold text-slate-700 dark:text-slate-200">
-        {pageNumber}
-      </p>
-    </button>
-  );
-});
 
 const LazyPageCanvas: React.FC<{
   pdfBytes: ArrayBuffer;
@@ -494,11 +455,13 @@ const LazyPageCanvas: React.FC<{
 
 export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
   doc,
+  allDocs = [],
   language,
   defaultViewMode,
   isExternalSession = false,
   onClose,
   onUpdateDoc,
+  onCreateExtractedDoc,
   onSaveExternalToVault,
   onOpenFullApp,
   onOpenEditor,
@@ -551,6 +514,25 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
   const [leftRailTab, setLeftRailTab] = useState<'thumbs' | 'outline' | 'bookmarks'>('thumbs');
   const [viewerContextMenu, setViewerContextMenu] = useState<{ x: number; y: number } | null>(null);
 
+  // Left Thumbnail Panel Customization State
+  const [selectedThumbPages, setSelectedThumbPages] = useState<number[]>([]);
+  const [lastSelectedThumbPage, setLastSelectedThumbPage] = useState<number | null>(null);
+  const [thumbSelectionMode, setThumbSelectionMode] = useState(false);
+  const [thumbColumns, setThumbColumns] = useState<1 | 2>(2);
+  const [thumbBusy, setThumbBusy] = useState(false);
+  const [insertModalState, setInsertModalState] = useState<{
+    open: boolean;
+    config: InsertModalInitialConfig;
+  }>({
+    open: false,
+    config: { mode: 'blank', anchorPage: initialPage, position: 'after' },
+  });
+  const [extractModalPages, setExtractModalPages] = useState<number[] | null>(null);
+  const [moveModalPages, setMoveModalPages] = useState<number[] | null>(null);
+  const [deleteConfirmPages, setDeleteConfirmPages] = useState<number[] | null>(null);
+  const [showThumbBatesModal, setShowThumbBatesModal] = useState(false);
+  const [showThumbSplitMbModal, setShowThumbSplitMbModal] = useState(false);
+
   // Password-protected PDF session unlock
   const [unlockedSession, setUnlockedSession] = useState<{
     docId: string;
@@ -567,12 +549,21 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
       ? unlockedSession.bytes
       : doc.pdfBytes;
 
+  const thumbRevisionKey = `${doc.id}_${doc.updatedAt}_${doc.pageCount}_${effectivePdfBytes.byteLength}`;
+
   useEffect(() => {
     setNeedsPasswordUnlock(false);
     setUnlockPwdInput('');
     setUnlockPwdError(null);
     setUnlockedSession((prev) => (prev && prev.docId === doc.id ? prev : null));
+    setSelectedThumbPages([]);
+    setLastSelectedThumbPage(null);
+    setThumbSelectionMode(false);
   }, [doc.id]);
+
+  useEffect(() => {
+    setSelectedThumbPages((prev) => prev.filter((p) => p >= 1 && p <= doc.pageCount));
+  }, [doc.pageCount]);
 
   // Interactive PDF Page Crop modal
   const [showCropModal, setShowCropModal] = useState(false);
@@ -951,6 +942,38 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (!thumbBusy) {
+          if (insertModalState.open) {
+            e.preventDefault();
+            setInsertModalState((s) => ({ ...s, open: false }));
+            return;
+          }
+          if (extractModalPages !== null) {
+            e.preventDefault();
+            setExtractModalPages(null);
+            return;
+          }
+          if (moveModalPages !== null) {
+            e.preventDefault();
+            setMoveModalPages(null);
+            return;
+          }
+          if (deleteConfirmPages !== null) {
+            e.preventDefault();
+            setDeleteConfirmPages(null);
+            return;
+          }
+          if (showThumbBatesModal) {
+            e.preventDefault();
+            setShowThumbBatesModal(false);
+            return;
+          }
+          if (showThumbSplitMbModal) {
+            e.preventDefault();
+            setShowThumbSplitMbModal(false);
+            return;
+          }
+        }
         if (showCropModal && !applyingCrop) {
           e.preventDefault();
           setShowCropModal(false);
@@ -982,7 +1005,19 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
           return;
         }
       }
-      if (showTextModal || showNavDrawer || showFormListModal || showCropModal) return;
+      if (
+        showTextModal ||
+        showNavDrawer ||
+        showFormListModal ||
+        showCropModal ||
+        insertModalState.open ||
+        extractModalPages !== null ||
+        moveModalPages !== null ||
+        deleteConfirmPages !== null ||
+        showThumbBatesModal ||
+        showThumbSplitMbModal
+      )
+        return;
       const mod = e.ctrlKey || e.metaKey;
       if (mod) {
         const k = e.key.toLowerCase();
@@ -1085,6 +1120,13 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     showNavDrawer,
     showFormListModal,
     showCropModal,
+    insertModalState.open,
+    extractModalPages,
+    moveModalPages,
+    deleteConfirmPages,
+    showThumbBatesModal,
+    showThumbSplitMbModal,
+    thumbBusy,
     isFullscreen,
     viewMode,
     currentPage,
@@ -1162,6 +1204,763 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
         message: err instanceof Error ? err.message : 'Failed to rotate PDF.',
         variant: 'error',
       });
+    }
+  };
+
+  const commitStructuralPdfUpdate = async ({
+    nextBytes,
+    nextPageCount,
+    nextCurrentPage,
+    nextBookmarks,
+    note,
+    nextSelected = [],
+    toastMessage,
+  }: {
+    nextBytes: ArrayBuffer;
+    nextPageCount: number;
+    nextCurrentPage: number;
+    nextBookmarks: number[];
+    note: string;
+    nextSelected?: number[];
+    toastMessage: string;
+  }) => {
+    const safePage = Math.max(1, Math.min(nextPageCount, nextCurrentPage));
+    if (unlockedSession && unlockedSession.docId === doc.id) {
+      setUnlockedSession({ docId: doc.id, bytes: cloneBuffer(nextBytes) });
+    }
+    const thumb = await renderPageThumbnail(nextBytes, 1, 200).catch(
+      () => doc.thumbnailDataUrl
+    );
+    const now = Date.now();
+    setPageTexts([]);
+    setOutlineLoaded(false);
+    setOutlineEntries([]);
+    setExtraRotation(0);
+    setSelectedThumbPages(nextSelected.filter((p) => p >= 1 && p <= nextPageCount));
+    setCurrentPage(safePage);
+    setVisiblePages(new Set([1, safePage, Math.min(nextPageCount, safePage + 1)]));
+
+    await onUpdateDoc({
+      ...doc,
+      origin: 'edited',
+      pageCount: nextPageCount,
+      lastReadPage: safePage,
+      bookmarks: nextBookmarks,
+      sizeBytes: nextBytes.byteLength,
+      updatedAt: now,
+      thumbnailDataUrl: thumb,
+      pdfBytes: cloneBuffer(nextBytes),
+      basePdfBytes: undefined,
+      editorState: undefined,
+      versions: [
+        {
+          id: `ver_${now}`,
+          timestamp: now,
+          note,
+          sizeBytes: nextBytes.byteLength,
+          pdfBytes: cloneBuffer(nextBytes),
+        },
+        ...doc.versions,
+      ],
+    });
+
+    if (viewMode === 'continuous') {
+      requestAnimationFrame(() => {
+        pageRefs.current.get(safePage)?.scrollIntoView({ behavior: 'auto', block: 'start' });
+      });
+    }
+    emitAppToast({ message: toastMessage, variant: 'success' });
+  };
+
+  const handleThumbToggleSelect = useCallback(
+    (pageNumber: number, shiftKey: boolean) => {
+      if (
+        shiftKey &&
+        lastSelectedThumbPage !== null &&
+        lastSelectedThumbPage >= 1 &&
+        lastSelectedThumbPage <= doc.pageCount
+      ) {
+        const lo = Math.min(lastSelectedThumbPage, pageNumber);
+        const hi = Math.max(lastSelectedThumbPage, pageNumber);
+        setSelectedThumbPages((prev) => {
+          const set = new Set(prev);
+          for (let p = lo; p <= hi; p++) set.add(p);
+          return Array.from(set).sort((a, b) => a - b);
+        });
+        setLastSelectedThumbPage(pageNumber);
+        return;
+      }
+      setSelectedThumbPages((prev) => {
+        const exists = prev.includes(pageNumber);
+        return exists
+          ? prev.filter((p) => p !== pageNumber)
+          : [...prev, pageNumber].sort((a, b) => a - b);
+      });
+      setLastSelectedThumbPage(pageNumber);
+    },
+    [lastSelectedThumbPage, doc.pageCount]
+  );
+
+  const handleThumbSelectPreset = useCallback(
+    (preset: 'all' | 'none' | 'current' | 'odd' | 'even') => {
+      if (preset === 'none') {
+        setSelectedThumbPages([]);
+        return;
+      }
+      if (preset === 'all') {
+        setSelectedThumbPages(Array.from({ length: doc.pageCount }, (_, i) => i + 1));
+        return;
+      }
+      if (preset === 'current') {
+        setSelectedThumbPages([currentPage]);
+        return;
+      }
+      if (preset === 'odd') {
+        setSelectedThumbPages(
+          Array.from({ length: doc.pageCount }, (_, i) => i + 1).filter((p) => p % 2 === 1)
+        );
+        return;
+      }
+      setSelectedThumbPages(
+        Array.from({ length: doc.pageCount }, (_, i) => i + 1).filter((p) => p % 2 === 0)
+      );
+    },
+    [doc.pageCount, currentPage]
+  );
+
+  const handleThumbRotatePages = async (pages: number[], angleDelta: 90 | -90 | 180) => {
+    const valid = Array.from(new Set(pages))
+      .filter((p) => p >= 1 && p <= doc.pageCount)
+      .sort((a, b) => a - b);
+    if (valid.length === 0 || thumbBusy) return;
+    setThumbBusy(true);
+    try {
+      const nextBytes = await rotateAllPages(effectivePdfBytes, angleDelta, valid);
+      await commitStructuralPdfUpdate({
+        nextBytes,
+        nextPageCount: doc.pageCount,
+        nextCurrentPage: currentPage,
+        nextBookmarks: doc.bookmarks || [],
+        nextSelected: selectedThumbPages,
+        note: `Rotated page(s) ${valid.join(', ')} by ${angleDelta}°`,
+        toastMessage:
+          language === 'bn'
+            ? `${valid.length}টি পৃষ্ঠা ঘোরানো হয়েছে।`
+            : `Rotated ${valid.length} page(s).`,
+      });
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to rotate page(s).',
+        variant: 'error',
+      });
+    } finally {
+      setThumbBusy(false);
+    }
+  };
+
+  const handleThumbInsertBlank = async ({
+    atIndex,
+    count,
+    size,
+  }: {
+    atIndex: number;
+    count: number;
+    size: BlankPageSizeSpec;
+  }) => {
+    if (thumbBusy) return;
+    setThumbBusy(true);
+    try {
+      const nextBytes = await insertBlankPagesIntoPdf(effectivePdfBytes, atIndex, count, size);
+      const info = await getPdfDocumentInfo(nextBytes);
+      const planIndices: Array<number | null> = [];
+      for (let i = 0; i < doc.pageCount; i++) {
+        if (i === atIndex) {
+          for (let k = 0; k < count; k++) planIndices.push(null);
+        }
+        planIndices.push(i);
+      }
+      if (atIndex >= doc.pageCount) {
+        for (let k = 0; k < count; k++) planIndices.push(null);
+      }
+      const nextBookmarks = remapBookmarksAfterPlan(doc.bookmarks || [], planIndices);
+      setInsertModalState((s) => ({ ...s, open: false }));
+      await commitStructuralPdfUpdate({
+        nextBytes,
+        nextPageCount: info.pageCount,
+        nextCurrentPage: Math.min(info.pageCount, atIndex + 1),
+        nextBookmarks,
+        note: `Inserted ${count} blank page(s) at position ${atIndex + 1}`,
+        toastMessage:
+          language === 'bn'
+            ? `${count}টি খালি পৃষ্ঠা যুক্ত হয়েছে।`
+            : `Inserted ${count} blank page(s).`,
+      });
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to insert blank page(s).',
+        variant: 'error',
+      });
+    } finally {
+      setThumbBusy(false);
+    }
+  };
+
+  const handleThumbInsertPdf = async ({
+    atIndex,
+    sourceDoc,
+    pageRangeSpec,
+  }: {
+    atIndex: number;
+    sourceDoc: DocumentRecord;
+    pageRangeSpec: string;
+  }) => {
+    if (thumbBusy) return;
+    setThumbBusy(true);
+    try {
+      const chosenPages = pageRangeSpec.trim()
+        ? parsePageSelectionSpec(pageRangeSpec, sourceDoc.pageCount)
+        : undefined;
+      if (pageRangeSpec.trim() && (!chosenPages || chosenPages.length === 0)) {
+        throw new Error(
+          language === 'bn'
+            ? 'নির্বাচিত পিডিএফ-এর পৃষ্ঠা নম্বর সঠিক নয়।'
+            : 'Invalid page range for selected PDF.'
+        );
+      }
+      const nextBytes = await insertPdfIntoDocument(
+        effectivePdfBytes,
+        sourceDoc.pdfBytes,
+        atIndex,
+        chosenPages
+      );
+      const info = await getPdfDocumentInfo(nextBytes);
+      const insertedCount = Math.max(0, info.pageCount - doc.pageCount);
+      const planIndices: Array<number | null> = [];
+      for (let i = 0; i < doc.pageCount; i++) {
+        if (i === atIndex) {
+          for (let k = 0; k < insertedCount; k++) planIndices.push(null);
+        }
+        planIndices.push(i);
+      }
+      if (atIndex >= doc.pageCount) {
+        for (let k = 0; k < insertedCount; k++) planIndices.push(null);
+      }
+      const nextBookmarks = remapBookmarksAfterPlan(doc.bookmarks || [], planIndices);
+      setInsertModalState((s) => ({ ...s, open: false }));
+      await commitStructuralPdfUpdate({
+        nextBytes,
+        nextPageCount: info.pageCount,
+        nextCurrentPage: Math.min(info.pageCount, atIndex + 1),
+        nextBookmarks,
+        note: `Inserted ${insertedCount} page(s) from ${sourceDoc.name}`,
+        toastMessage:
+          language === 'bn'
+            ? `${insertedCount}টি পৃষ্ঠা যুক্ত হয়েছে।`
+            : `Inserted ${insertedCount} page(s) from "${sourceDoc.name}".`,
+      });
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to insert PDF pages.',
+        variant: 'error',
+      });
+    } finally {
+      setThumbBusy(false);
+    }
+  };
+
+  const handleThumbInsertImages = async ({
+    atIndex,
+    files,
+    fitMode,
+  }: {
+    atIndex: number;
+    files: File[];
+    fitMode: 'a4-fit' | 'auto';
+  }) => {
+    if (thumbBusy || files.length === 0) return;
+    setThumbBusy(true);
+    try {
+      const imgPdfBytes = await imagesToPdf(files, {
+        fitMode,
+        marginPt: fitMode === 'auto' ? 0 : 18,
+      });
+      const nextBytes = await insertPdfIntoDocument(effectivePdfBytes, imgPdfBytes, atIndex);
+      const info = await getPdfDocumentInfo(nextBytes);
+      const insertedCount = Math.max(0, info.pageCount - doc.pageCount);
+      const planIndices: Array<number | null> = [];
+      for (let i = 0; i < doc.pageCount; i++) {
+        if (i === atIndex) {
+          for (let k = 0; k < insertedCount; k++) planIndices.push(null);
+        }
+        planIndices.push(i);
+      }
+      if (atIndex >= doc.pageCount) {
+        for (let k = 0; k < insertedCount; k++) planIndices.push(null);
+      }
+      const nextBookmarks = remapBookmarksAfterPlan(doc.bookmarks || [], planIndices);
+      setInsertModalState((s) => ({ ...s, open: false }));
+      await commitStructuralPdfUpdate({
+        nextBytes,
+        nextPageCount: info.pageCount,
+        nextCurrentPage: Math.min(info.pageCount, atIndex + 1),
+        nextBookmarks,
+        note: `Inserted ${insertedCount} image page(s)`,
+        toastMessage:
+          language === 'bn'
+            ? `${insertedCount}টি ছবি পৃষ্ঠা যুক্ত হয়েছে।`
+            : `Inserted ${insertedCount} image page(s).`,
+      });
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to insert image pages.',
+        variant: 'error',
+      });
+    } finally {
+      setThumbBusy(false);
+    }
+  };
+
+  const applyPageOrderPlan = async (
+    planSourceIndices0Based: number[],
+    nextCurrentPage: number,
+    note: string,
+    toastMessage: string,
+    nextSelected: number[] = []
+  ) => {
+    const plan = planSourceIndices0Based.map((idx) => ({
+      sourcePageIndex: idx,
+      rotationDelta: 0,
+    }));
+    const nextBytes = await organizePdfPages(effectivePdfBytes, plan);
+    const nextBookmarks = remapBookmarksAfterPlan(doc.bookmarks || [], planSourceIndices0Based);
+    await commitStructuralPdfUpdate({
+      nextBytes,
+      nextPageCount: plan.length,
+      nextCurrentPage,
+      nextBookmarks,
+      nextSelected,
+      note,
+      toastMessage,
+    });
+  };
+
+  const handleThumbRequestDeletePages = (pages: number[]) => {
+    const valid = Array.from(new Set(pages))
+      .filter((p) => p >= 1 && p <= doc.pageCount)
+      .sort((a, b) => a - b);
+    if (valid.length === 0) return;
+    if (valid.length >= doc.pageCount) {
+      emitAppToast({
+        message:
+          language === 'bn'
+            ? 'ডকুমেন্টের সব পৃষ্ঠা একসাথে মুছে ফেলা যাবে না (অন্তত ১টি পৃষ্ঠা থাকতে হবে)।'
+            : 'Cannot delete all pages. At least one page must remain.',
+        variant: 'error',
+      });
+      return;
+    }
+    setDeleteConfirmPages(valid);
+  };
+
+  const handleThumbDeleteConfirm = async () => {
+    if (!deleteConfirmPages || thumbBusy) return;
+    const delSet = new Set(deleteConfirmPages);
+    const remaining: number[] = [];
+    for (let i = 0; i < doc.pageCount; i++) {
+      if (!delSet.has(i + 1)) remaining.push(i);
+    }
+    if (remaining.length === 0) return;
+    setThumbBusy(true);
+    try {
+      const removedBeforeCurrent = deleteConfirmPages.filter((p) => p < currentPage).length;
+      const nextPage = Math.max(1, Math.min(remaining.length, currentPage - removedBeforeCurrent));
+      const countDeleted = deleteConfirmPages.length;
+      setDeleteConfirmPages(null);
+      await applyPageOrderPlan(
+        remaining,
+        nextPage,
+        `Deleted ${countDeleted} page(s)`,
+        language === 'bn'
+          ? `${countDeleted}টি পৃষ্ঠা মুছে ফেলা হয়েছে।`
+          : `Deleted ${countDeleted} page(s).`
+      );
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to delete page(s).',
+        variant: 'error',
+      });
+    } finally {
+      setThumbBusy(false);
+    }
+  };
+
+  const handleThumbDuplicatePages = async (pages: number[]) => {
+    const dupSet = new Set(pages.filter((p) => p >= 1 && p <= doc.pageCount));
+    if (dupSet.size === 0 || thumbBusy) return;
+    setThumbBusy(true);
+    try {
+      const plan: number[] = [];
+      let firstDupOutputPage = 1;
+      let capturedFirst = false;
+      for (let i = 0; i < doc.pageCount; i++) {
+        plan.push(i);
+        if (dupSet.has(i + 1)) {
+          plan.push(i);
+          if (!capturedFirst) {
+            firstDupOutputPage = plan.length;
+            capturedFirst = true;
+          }
+        }
+      }
+      await applyPageOrderPlan(
+        plan,
+        firstDupOutputPage,
+        `Duplicated ${dupSet.size} page(s)`,
+        language === 'bn'
+          ? `${dupSet.size}টি পৃষ্ঠা ডুপ্লিকেট হয়েছে।`
+          : `Duplicated ${dupSet.size} page(s).`
+      );
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to duplicate page(s).',
+        variant: 'error',
+      });
+    } finally {
+      setThumbBusy(false);
+    }
+  };
+
+  const handleThumbReorderDragDrop = async (
+    fromPage: number,
+    toPage: number,
+    insertAfter: boolean
+  ) => {
+    if (thumbBusy || fromPage === toPage || doc.pageCount < 2) return;
+    setThumbBusy(true);
+    try {
+      const indices = Array.from({ length: doc.pageCount }, (_, i) => i);
+      const fromIdx = fromPage - 1;
+      const toIdx = toPage - 1;
+      const [moved] = indices.splice(fromIdx, 1);
+      const adjustedTarget = indices.indexOf(toIdx);
+      const insertPos = insertAfter ? adjustedTarget + 1 : adjustedTarget;
+      indices.splice(Math.max(0, insertPos), 0, moved);
+      const newMovedPage = indices.indexOf(fromIdx) + 1;
+      await applyPageOrderPlan(
+        indices,
+        newMovedPage,
+        `Moved page ${fromPage} to position ${newMovedPage}`,
+        language === 'bn'
+          ? `পৃষ্ঠা ${fromPage} কে ${newMovedPage}-এ সরানো হয়েছে।`
+          : `Moved page ${fromPage} to position ${newMovedPage}.`
+      );
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to reorder page.',
+        variant: 'error',
+      });
+    } finally {
+      setThumbBusy(false);
+    }
+  };
+
+  const handleThumbMoveSingle = async (fromPage: number, direction: 'up' | 'down') => {
+    const targetPage = direction === 'up' ? fromPage - 1 : fromPage + 1;
+    if (targetPage < 1 || targetPage > doc.pageCount || thumbBusy) return;
+    await handleThumbReorderDragDrop(fromPage, targetPage, direction === 'down');
+  };
+
+  const handleThumbMoveTo = async (targetPage: number, position: 'before' | 'after') => {
+    if (!moveModalPages || moveModalPages.length === 0 || thumbBusy) return;
+    const movingSet = new Set(moveModalPages.map((p) => p - 1));
+    const movingIndices = Array.from(movingSet).sort((a, b) => a - b);
+    const remaining = Array.from({ length: doc.pageCount }, (_, i) => i).filter(
+      (idx) => !movingSet.has(idx)
+    );
+    if (remaining.length === 0) {
+      setMoveModalPages(null);
+      return;
+    }
+    setThumbBusy(true);
+    try {
+      const anchorZero = targetPage - 1;
+      let insertAt = remaining.indexOf(anchorZero);
+      if (insertAt === -1) {
+        insertAt = position === 'before' ? 0 : remaining.length;
+      } else if (position === 'after') {
+        insertAt += 1;
+      }
+      remaining.splice(insertAt, 0, ...movingIndices);
+      const firstMovedPos = remaining.indexOf(movingIndices[0]) + 1;
+      setMoveModalPages(null);
+      await applyPageOrderPlan(
+        remaining,
+        firstMovedPos,
+        `Moved ${movingIndices.length} page(s)`,
+        language === 'bn'
+          ? `${movingIndices.length}টি পৃষ্ঠা সরানো হয়েছে।`
+          : `Moved ${movingIndices.length} page(s).`
+      );
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to move page(s).',
+        variant: 'error',
+      });
+    } finally {
+      setThumbBusy(false);
+    }
+  };
+
+  const handleThumbReversePages = async () => {
+    if (doc.pageCount < 2 || thumbBusy) return;
+    setThumbBusy(true);
+    try {
+      const reversed = Array.from({ length: doc.pageCount }, (_, i) => doc.pageCount - 1 - i);
+      const nextCurrent = doc.pageCount - currentPage + 1;
+      await applyPageOrderPlan(
+        reversed,
+        nextCurrent,
+        'Reversed all pages',
+        language === 'bn' ? 'সব পৃষ্ঠা উল্টে সাজানো হয়েছে।' : 'Reversed page order.'
+      );
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to reverse pages.',
+        variant: 'error',
+      });
+    } finally {
+      setThumbBusy(false);
+    }
+  };
+
+  const handleThumbExtractConfirm = async ({
+    pages,
+    fileName,
+    saveToVault,
+    downloadCopy,
+    deleteFromSource,
+  }: {
+    pages: number[];
+    fileName: string;
+    saveToVault: boolean;
+    downloadCopy: boolean;
+    deleteFromSource: boolean;
+  }) => {
+    if (pages.length === 0 || thumbBusy) return;
+    setThumbBusy(true);
+    try {
+      const extractedBytes = await splitPdfByRanges(effectivePdfBytes, pages);
+      const safeName = fileName.toLowerCase().endsWith('.pdf') ? fileName : `${fileName}.pdf`;
+
+      if (saveToVault && onCreateExtractedDoc) {
+        const now = Date.now();
+        const thumb = await renderPageThumbnail(extractedBytes, 1, 200).catch(() => undefined);
+        const extractedDoc: DocumentRecord = {
+          id: `doc_ext_${now}_${Math.random().toString(36).slice(2, 6)}`,
+          name: safeName,
+          origin: 'edited',
+          createdAt: now,
+          updatedAt: now,
+          lastOpenedAt: now,
+          sizeBytes: extractedBytes.byteLength,
+          pageCount: pages.length,
+          isStarred: false,
+          isShared: false,
+          isTrashed: false,
+          folderId: doc.folderId ?? null,
+          thumbnailDataUrl: thumb,
+          pdfBytes: cloneBuffer(extractedBytes),
+          versions: [
+            {
+              id: `ver_${now}`,
+              timestamp: now,
+              note: `Extracted ${pages.length} page(s) from ${doc.name}`,
+              sizeBytes: extractedBytes.byteLength,
+              pdfBytes: cloneBuffer(extractedBytes),
+            },
+          ],
+        };
+        await onCreateExtractedDoc(extractedDoc);
+      }
+
+      if (downloadCopy) {
+        await saveBufferToDeviceStorage(extractedBytes, safeName, 'application/pdf');
+      }
+
+      if (deleteFromSource && pages.length < doc.pageCount) {
+        const delSet = new Set(pages);
+        const remaining: number[] = [];
+        for (let i = 0; i < doc.pageCount; i++) {
+          if (!delSet.has(i + 1)) remaining.push(i);
+        }
+        const removedBeforeCurrent = pages.filter((p) => p < currentPage).length;
+        const nextPage = Math.max(1, Math.min(remaining.length, currentPage - removedBeforeCurrent));
+        await applyPageOrderPlan(
+          remaining,
+          nextPage,
+          `Extracted and removed ${pages.length} page(s)`,
+          language === 'bn'
+            ? `${pages.length}টি পৃষ্ঠা এক্সট্র্যাক্ট ও মূল ডকুমেন্ট থেকে সরানো হয়েছে।`
+            : `Extracted ${pages.length} page(s) and removed from source.`
+        );
+      } else {
+        emitAppToast({
+          message:
+            language === 'bn'
+              ? `${pages.length}টি পৃষ্ঠা "${safeName}" হিসেবে এক্সট্র্যাক্ট হয়েছে।`
+              : `Extracted ${pages.length} page(s) to "${safeName}".`,
+          variant: 'success',
+        });
+      }
+      setExtractModalPages(null);
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to extract pages.',
+        variant: 'error',
+      });
+    } finally {
+      setThumbBusy(false);
+    }
+  };
+
+  const handleThumbCropPage = (targetPage: number) => {
+    setCropPageNum(Math.max(1, Math.min(doc.pageCount, targetPage)));
+    setCropBox({ left: 0.04, top: 0.04, right: 0.96, bottom: 0.96 });
+    setCropScope('current');
+    setShowCropModal(true);
+  };
+
+  const handleThumbToggleBookmark = async (targetPage: number) => {
+    const existing = doc.bookmarks || [];
+    const next = existing.includes(targetPage)
+      ? existing.filter((p) => p !== targetPage)
+      : [...existing, targetPage].sort((a, b) => a - b);
+    await onUpdateDoc({ ...doc, bookmarks: next, updatedAt: Date.now() });
+  };
+
+  const handleThumbApplyBates = async (opts: {
+    prefix: string;
+    suffix: string;
+    startNumber: number;
+    digits: number;
+    position: PageNumberPosition;
+  }) => {
+    if (thumbBusy) return;
+    setThumbBusy(true);
+    try {
+      const stamped = await applyBatesNumberingToPdf(effectivePdfBytes, {
+        prefix: opts.prefix,
+        suffix: opts.suffix,
+        startNumber: Math.max(0, opts.startNumber),
+        digits: Math.max(1, Math.min(10, opts.digits)),
+        position: opts.position,
+      });
+      const info = await getPdfDocumentInfo(stamped);
+      setShowThumbBatesModal(false);
+      await commitStructuralPdfUpdate({
+        nextBytes: stamped,
+        nextPageCount: info.pageCount,
+        nextCurrentPage: currentPage,
+        nextBookmarks: doc.bookmarks || [],
+        nextSelected: selectedThumbPages,
+        note: `Applied Bates stamp (${opts.prefix}${String(opts.startNumber).padStart(opts.digits, '0')}${opts.suffix})`,
+        toastMessage:
+          language === 'bn'
+            ? `${info.pageCount}টি পৃষ্ঠায় বেটস স্ট্যাম্প যোগ হয়েছে।`
+            : `Applied Bates numbering across ${info.pageCount} page(s).`,
+      });
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to apply Bates numbering.',
+        variant: 'error',
+      });
+    } finally {
+      setThumbBusy(false);
+    }
+  };
+
+  const handleThumbSplitByMb = async ({
+    maxMb,
+    savePartsToVault,
+  }: {
+    maxMb: number;
+    savePartsToVault: boolean;
+  }) => {
+    if (thumbBusy) return;
+    setThumbBusy(true);
+    try {
+      const parts = await splitPdfByMaxSize(
+        effectivePdfBytes,
+        Math.round(Math.max(0.25, maxMb) * 1024 * 1024)
+      );
+      const base = doc.name.replace(/\.pdf$/i, '') || 'document';
+      if (parts.length <= 1) {
+        const single = parts[0] || cloneBuffer(effectivePdfBytes);
+        await saveBufferToDeviceStorage(single, `${base}_part1.pdf`, 'application/pdf');
+        setShowThumbSplitMbModal(false);
+        emitAppToast({
+          message:
+            language === 'bn'
+              ? `ফাইলটি ইতিমধ্যেই ${maxMb} MB-এর নিচে রয়েছে।`
+              : `Document already fits in 1 file under ${maxMb} MB.`,
+          variant: 'info',
+        });
+        return;
+      }
+
+      const zip = new JSZip();
+      for (let i = 0; i < parts.length; i++) {
+        const partBytes = parts[i];
+        const partName = `${base}_part${i + 1}.pdf`;
+        zip.file(partName, new Uint8Array(partBytes));
+        if (savePartsToVault && onCreateExtractedDoc && i < 8) {
+          const info = await getPdfDocumentInfo(partBytes).catch(() => ({ pageCount: 1 }));
+          const thumb = await renderPageThumbnail(partBytes, 1, 180).catch(() => undefined);
+          const now = Date.now() + i;
+          await onCreateExtractedDoc({
+            id: `doc_split_${now}`,
+            name: partName,
+            origin: 'edited',
+            createdAt: now,
+            updatedAt: now,
+            lastOpenedAt: now,
+            sizeBytes: partBytes.byteLength,
+            pageCount: info.pageCount,
+            isStarred: false,
+            isShared: false,
+            isTrashed: false,
+            folderId: doc.folderId ?? null,
+            thumbnailDataUrl: thumb,
+            pdfBytes: cloneBuffer(partBytes),
+            versions: [
+              {
+                id: `ver_${now}`,
+                timestamp: now,
+                note: `Split part ${i + 1}/${parts.length} (<= ${maxMb} MB)`,
+                sizeBytes: partBytes.byteLength,
+                pdfBytes: cloneBuffer(partBytes),
+              },
+            ],
+          });
+        }
+      }
+      const zipBuf = await zip.generateAsync({ type: 'arraybuffer' });
+      await saveBufferToDeviceStorage(zipBuf, `${base}_split_${maxMb}MB.zip`, 'application/zip');
+      setShowThumbSplitMbModal(false);
+      emitAppToast({
+        message:
+          language === 'bn'
+            ? `${parts.length}টি অংশে ভাগ করে ZIP এক্সপোর্ট হয়েছে।`
+            : `Split into ${parts.length} parts (<= ${maxMb} MB) and exported ZIP.`,
+        variant: 'success',
+      });
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'Failed to split PDF by max size.',
+        variant: 'error',
+      });
+    } finally {
+      setThumbBusy(false);
     }
   };
 
@@ -2454,7 +3253,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
       <div className="flex-1 flex overflow-hidden relative">
         {/* Docked Collapsible Left Navigation Rail (Thumbnails / Outline / Bookmarks) on lg+ */}
         {!isFullscreen && showLeftRail && (
-          <aside className="hidden lg:flex w-[220px] shrink-0 flex-col bg-[#F5F7FA] dark:bg-[#141821] border-r border-slate-300/80 dark:border-[#252D3B] select-none">
+          <aside className="hidden lg:flex w-[254px] shrink-0 flex-col bg-[#F5F7FA] dark:bg-[#141821] border-r border-slate-300/80 dark:border-[#252D3B] select-none">
             <div className="p-1.5 border-b border-slate-200 dark:border-[#252D3B] grid grid-cols-3 gap-1">
               <button
                 type="button"
@@ -2491,76 +3290,101 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-2.5 space-y-2.5">
-              {leftRailTab === 'thumbs' ? (
-                <div className="grid grid-cols-2 gap-2">
-                  {Array.from({ length: doc.pageCount }, (_, i) => i + 1).map((pNum) => (
-                    <ThumbGridTile
-                      key={pNum}
-                      pdfBytes={effectivePdfBytes}
-                      pageNumber={pNum}
-                      isActive={currentPage === pNum}
-                      isBookmarked={bookmarks.includes(pNum)}
-                      onSelect={(p) => jumpToPage(p)}
-                    />
-                  ))}
-                </div>
-              ) : leftRailTab === 'outline' ? (
-                outlineEntries.length === 0 ? (
+            {leftRailTab === 'thumbs' ? (
+              <ViewerThumbnailPanel
+                pdfBytes={effectivePdfBytes}
+                revisionKey={thumbRevisionKey}
+                pageCount={doc.pageCount}
+                currentPage={currentPage}
+                bookmarks={bookmarks}
+                selectedPages={selectedThumbPages}
+                selectionMode={thumbSelectionMode}
+                thumbColumns={thumbColumns}
+                busy={thumbBusy}
+                language={language}
+                onJumpToPage={(p) => jumpToPage(p)}
+                onToggleSelectionMode={() => setThumbSelectionMode((v) => !v)}
+                onTogglePageSelected={handleThumbToggleSelect}
+                onSelectPreset={handleThumbSelectPreset}
+                onChangeColumns={(cols) => setThumbColumns(cols)}
+                onOpenInsertModal={(mode, anchorPage, position) =>
+                  setInsertModalState({ open: true, config: { mode, anchorPage, position } })
+                }
+                onRotatePages={(pages, angleDelta) => void handleThumbRotatePages(pages, angleDelta)}
+                onRequestDeletePages={handleThumbRequestDeletePages}
+                onOpenExtractModal={(pages) => setExtractModalPages(pages)}
+                onDuplicatePages={(pages) => void handleThumbDuplicatePages(pages)}
+                onReorderDragDrop={(fromPage, toPage, insertAfter) =>
+                  void handleThumbReorderDragDrop(fromPage, toPage, insertAfter)
+                }
+                onMoveSinglePage={(fromPage, dir) => void handleThumbMoveSingle(fromPage, dir)}
+                onOpenMoveToModal={(pages) => setMoveModalPages(pages)}
+                onReversePages={() => void handleThumbReversePages()}
+                onCropPage={handleThumbCropPage}
+                onToggleBookmarkPage={(p) => void handleThumbToggleBookmark(p)}
+                onOpenBatesModal={() => setShowThumbBatesModal(true)}
+                onOpenSplitByMbModal={() => setShowThumbSplitMbModal(true)}
+                onOpenFullOrganizer={onOpenOrganizer}
+              />
+            ) : (
+              <div className="flex-1 overflow-y-auto p-2.5 space-y-2.5">
+                {leftRailTab === 'outline' ? (
+                  outlineEntries.length === 0 ? (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 text-center py-8">
+                      {t.viewer.noOutline}
+                    </p>
+                  ) : (
+                    <div className="space-y-0.5">
+                      {outlineEntries.map((item, idx) => (
+                        <button
+                          key={`rail_${item.title}_${idx}`}
+                          type="button"
+                          onClick={() => jumpToPage(item.pageNumber)}
+                          style={{ paddingLeft: `${8 + item.level * 12}px` }}
+                          className="w-full py-1.5 pr-2 rounded-[4px] hover:bg-slate-200/70 dark:hover:bg-white/8 text-left flex items-center justify-between gap-2 text-[11.5px]"
+                        >
+                          <span className="truncate font-medium text-slate-700 dark:text-slate-200">
+                            {item.title}
+                          </span>
+                          <span className="font-mono-nums text-[10px] text-slate-400 shrink-0">
+                            P{item.pageNumber}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )
+                ) : bookmarks.length === 0 ? (
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 text-center py-8">
-                    {t.viewer.noOutline}
+                    {language === 'bn'
+                      ? 'কোনো বুকমার্ক করা পৃষ্ঠা নেই।'
+                      : 'No bookmarked pages yet.'}
                   </p>
                 ) : (
-                  <div className="space-y-0.5">
-                    {outlineEntries.map((item, idx) => (
+                  <div className="space-y-1">
+                    {bookmarks.map((bp) => (
                       <button
-                        key={`rail_${item.title}_${idx}`}
+                        key={`rail_bm_${bp}`}
                         type="button"
-                        onClick={() => jumpToPage(item.pageNumber)}
-                        style={{ paddingLeft: `${8 + item.level * 12}px` }}
-                        className="w-full py-1.5 pr-2 rounded-[4px] hover:bg-slate-200/70 dark:hover:bg-white/8 text-left flex items-center justify-between gap-2 text-[11.5px]"
+                        onClick={() => jumpToPage(bp)}
+                        className={`w-full px-2.5 py-2 rounded-[5px] flex items-center justify-between text-xs font-medium transition-colors ${
+                          currentPage === bp
+                            ? 'bg-[#2563EB] text-white'
+                            : 'bg-white dark:bg-[#1C222E] text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-[#252D3C]'
+                        }`}
                       >
-                        <span className="truncate font-medium text-slate-700 dark:text-slate-200">
-                          {item.title}
+                        <span className="flex items-center gap-1.5">
+                          <Bookmark className="w-3.5 h-3.5 fill-current" />
+                          <span>
+                            {language === 'bn' ? `পৃষ্ঠা ${bp}` : `Page ${bp}`}
+                          </span>
                         </span>
-                        <span className="font-mono-nums text-[10px] text-slate-400 shrink-0">
-                          P{item.pageNumber}
-                        </span>
+                        <span className="font-mono-nums text-[10.5px] opacity-80">P{bp}</span>
                       </button>
                     ))}
                   </div>
-                )
-              ) : bookmarks.length === 0 ? (
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 text-center py-8">
-                  {language === 'bn'
-                    ? 'কোনো বুকমার্ক করা পৃষ্ঠা নেই।'
-                    : 'No bookmarked pages yet.'}
-                </p>
-              ) : (
-                <div className="space-y-1">
-                  {bookmarks.map((bp) => (
-                    <button
-                      key={`rail_bm_${bp}`}
-                      type="button"
-                      onClick={() => jumpToPage(bp)}
-                      className={`w-full px-2.5 py-2 rounded-[5px] flex items-center justify-between text-xs font-medium transition-colors ${
-                        currentPage === bp
-                          ? 'bg-[#2563EB] text-white'
-                          : 'bg-white dark:bg-[#1C222E] text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-[#252D3C]'
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5">
-                        <Bookmark className="w-3.5 h-3.5 fill-current" />
-                        <span>
-                          {language === 'bn' ? `পৃষ্ঠা ${bp}` : `Page ${bp}`}
-                        </span>
-                      </span>
-                      <span className="font-mono-nums text-[10.5px] opacity-80">P{bp}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+                )}
+              </div>
+            )}
           </aside>
         )}
 
@@ -2987,49 +3811,94 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-3.5">
-              {navDrawerTab === 'thumbs' ? (
-                <div className="grid grid-cols-3 gap-2.5">
-                  {Array.from({ length: doc.pageCount }, (_, i) => i + 1).map((pNum) => (
-                    <ThumbGridTile
-                      key={pNum}
-                      pdfBytes={effectivePdfBytes}
-                      pageNumber={pNum}
-                      isActive={currentPage === pNum}
-                      isBookmarked={bookmarks.includes(pNum)}
-                      onSelect={(p) => {
-                        setShowNavDrawer(false);
-                        jumpToPage(p);
-                      }}
-                    />
-                  ))}
-                </div>
-              ) : outlineEntries.length === 0 ? (
-                <p className="text-xs text-slate-500 text-center py-10">{t.viewer.noOutline}</p>
-              ) : (
-                <div className="space-y-1">
-                  {outlineEntries.map((item, idx) => (
-                    <button
-                      key={`${item.title}_${idx}`}
-                      type="button"
-                      onClick={() => {
-                        setShowNavDrawer(false);
-                        jumpToPage(item.pageNumber);
-                      }}
-                      style={{ paddingLeft: `${10 + item.level * 14}px` }}
-                      className="w-full py-2 pr-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-left flex items-center justify-between gap-2 text-xs"
-                    >
-                      <span className="truncate font-medium text-slate-800 dark:text-slate-200">
-                        {item.title}
-                      </span>
-                      <span className="font-mono-nums text-[11px] text-slate-400 shrink-0">
-                        P{item.pageNumber}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+            {navDrawerTab === 'thumbs' ? (
+              <ViewerThumbnailPanel
+                pdfBytes={effectivePdfBytes}
+                revisionKey={thumbRevisionKey}
+                pageCount={doc.pageCount}
+                currentPage={currentPage}
+                bookmarks={bookmarks}
+                selectedPages={selectedThumbPages}
+                selectionMode={thumbSelectionMode}
+                thumbColumns={3}
+                compact
+                busy={thumbBusy}
+                language={language}
+                onJumpToPage={(p) => {
+                  setShowNavDrawer(false);
+                  jumpToPage(p);
+                }}
+                onToggleSelectionMode={() => setThumbSelectionMode((v) => !v)}
+                onTogglePageSelected={handleThumbToggleSelect}
+                onSelectPreset={handleThumbSelectPreset}
+                onChangeColumns={(cols) => setThumbColumns(cols)}
+                onOpenInsertModal={(mode, anchorPage, position) => {
+                  setShowNavDrawer(false);
+                  setInsertModalState({ open: true, config: { mode, anchorPage, position } });
+                }}
+                onRotatePages={(pages, angleDelta) => void handleThumbRotatePages(pages, angleDelta)}
+                onRequestDeletePages={handleThumbRequestDeletePages}
+                onOpenExtractModal={(pages) => {
+                  setShowNavDrawer(false);
+                  setExtractModalPages(pages);
+                }}
+                onDuplicatePages={(pages) => void handleThumbDuplicatePages(pages)}
+                onReorderDragDrop={(fromPage, toPage, insertAfter) =>
+                  void handleThumbReorderDragDrop(fromPage, toPage, insertAfter)
+                }
+                onMoveSinglePage={(fromPage, dir) => void handleThumbMoveSingle(fromPage, dir)}
+                onOpenMoveToModal={(pages) => {
+                  setShowNavDrawer(false);
+                  setMoveModalPages(pages);
+                }}
+                onReversePages={() => void handleThumbReversePages()}
+                onCropPage={(p) => {
+                  setShowNavDrawer(false);
+                  handleThumbCropPage(p);
+                }}
+                onToggleBookmarkPage={(p) => void handleThumbToggleBookmark(p)}
+                onOpenBatesModal={() => {
+                  setShowNavDrawer(false);
+                  setShowThumbBatesModal(true);
+                }}
+                onOpenSplitByMbModal={() => {
+                  setShowNavDrawer(false);
+                  setShowThumbSplitMbModal(true);
+                }}
+                onOpenFullOrganizer={() => {
+                  setShowNavDrawer(false);
+                  onOpenOrganizer();
+                }}
+              />
+            ) : (
+              <div className="flex-1 overflow-y-auto p-3.5">
+                {outlineEntries.length === 0 ? (
+                  <p className="text-xs text-slate-500 text-center py-10">{t.viewer.noOutline}</p>
+                ) : (
+                  <div className="space-y-1">
+                    {outlineEntries.map((item, idx) => (
+                      <button
+                        key={`${item.title}_${idx}`}
+                        type="button"
+                        onClick={() => {
+                          setShowNavDrawer(false);
+                          jumpToPage(item.pageNumber);
+                        }}
+                        style={{ paddingLeft: `${10 + item.level * 14}px` }}
+                        className="w-full py-2 pr-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-left flex items-center justify-between gap-2 text-xs"
+                      >
+                        <span className="truncate font-medium text-slate-800 dark:text-slate-200">
+                          {item.title}
+                        </span>
+                        <span className="font-mono-nums text-[11px] text-slate-400 shrink-0">
+                          P{item.pageNumber}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -3580,6 +4449,71 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Thumbnail Page Customization Modals */}
+      <InsertPageModal
+        open={insertModalState.open}
+        config={insertModalState.config}
+        pageCount={doc.pageCount}
+        currentDocId={doc.id}
+        allDocs={allDocs}
+        busy={thumbBusy}
+        language={language}
+        onClose={() => setInsertModalState((s) => ({ ...s, open: false }))}
+        onInsertBlank={handleThumbInsertBlank}
+        onInsertPdf={handleThumbInsertPdf}
+        onInsertImages={handleThumbInsertImages}
+      />
+
+      <ExtractPagesModal
+        open={extractModalPages !== null}
+        initialPages={extractModalPages || [currentPage]}
+        pageCount={doc.pageCount}
+        docName={doc.name}
+        canSaveToVault={Boolean(onCreateExtractedDoc)}
+        busy={thumbBusy}
+        language={language}
+        onClose={() => setExtractModalPages(null)}
+        onExtract={handleThumbExtractConfirm}
+      />
+
+      <MovePagesModal
+        open={moveModalPages !== null}
+        pagesToMove={moveModalPages || [currentPage]}
+        pageCount={doc.pageCount}
+        busy={thumbBusy}
+        language={language}
+        onClose={() => setMoveModalPages(null)}
+        onMove={handleThumbMoveTo}
+      />
+
+      <DeletePagesConfirmModal
+        open={deleteConfirmPages !== null}
+        pagesToDelete={deleteConfirmPages || []}
+        pageCount={doc.pageCount}
+        busy={thumbBusy}
+        language={language}
+        onClose={() => setDeleteConfirmPages(null)}
+        onConfirm={handleThumbDeleteConfirm}
+      />
+
+      <BatesStampModal
+        open={showThumbBatesModal}
+        pageCount={doc.pageCount}
+        busy={thumbBusy}
+        language={language}
+        onClose={() => setShowThumbBatesModal(false)}
+        onApply={handleThumbApplyBates}
+      />
+
+      <SplitByMbModal
+        open={showThumbSplitMbModal}
+        canSaveToVault={Boolean(onCreateExtractedDoc)}
+        busy={thumbBusy}
+        language={language}
+        onClose={() => setShowThumbSplitMbModal(false)}
+        onSplit={handleThumbSplitByMb}
+      />
     </div>
   );
 };

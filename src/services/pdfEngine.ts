@@ -2662,7 +2662,13 @@ export async function splitPdfByMaxSize(
 
 export async function organizePdfPages(
   buf: ArrayBuffer,
-  plan: Array<{ sourcePageIndex: number | null; rotationDelta: number; insertBlank?: boolean }>
+  plan: Array<{
+    sourcePageIndex: number | null;
+    rotationDelta: number;
+    insertBlank?: boolean;
+    blankWidthPt?: number;
+    blankHeightPt?: number;
+  }>
 ): Promise<ArrayBuffer> {
   const src = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
   assertPdfNotEncrypted(src);
@@ -2671,7 +2677,10 @@ export async function organizePdfPages(
 
   for (const step of plan) {
     if (step.insertBlank || step.sourcePageIndex === null) {
-      outDoc.addPage([defaultSize.width, defaultSize.height]);
+      outDoc.addPage([
+        step.blankWidthPt && step.blankWidthPt > 10 ? step.blankWidthPt : defaultSize.width,
+        step.blankHeightPt && step.blankHeightPt > 10 ? step.blankHeightPt : defaultSize.height,
+      ]);
     } else if (step.sourcePageIndex >= 0 && step.sourcePageIndex < src.getPageCount()) {
       const [copied] = await outDoc.copyPages(src, [step.sourcePageIndex]);
       if (step.rotationDelta !== 0) {
@@ -2688,13 +2697,21 @@ export async function organizePdfPages(
 export async function insertPdfIntoDocument(
   baseBuf: ArrayBuffer,
   insertBuf: ArrayBuffer,
-  atIndex: number
+  atIndex: number,
+  pageNumbers1Based?: number[]
 ): Promise<ArrayBuffer> {
   const base = await PDFDocument.load(cloneBuffer(baseBuf), { ignoreEncryption: true });
   assertPdfNotEncrypted(base);
   const extra = await PDFDocument.load(cloneBuffer(insertBuf), { ignoreEncryption: true });
   assertPdfNotEncrypted(extra);
-  const copied = await base.copyPages(extra, extra.getPageIndices());
+  const extraTotal = extra.getPageCount();
+  const indices =
+    pageNumbers1Based && pageNumbers1Based.length > 0
+      ? pageNumbers1Based
+          .map((p) => p - 1)
+          .filter((idx) => idx >= 0 && idx < extraTotal)
+      : extra.getPageIndices();
+  const copied = indices.length > 0 ? await base.copyPages(extra, indices) : [];
   let pos = Math.max(0, Math.min(atIndex, base.getPageCount()));
   for (const page of copied) {
     base.insertPage(pos, page);
@@ -2702,6 +2719,87 @@ export async function insertPdfIntoDocument(
   }
   const out = await base.save();
   return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+}
+
+export type BlankPageSizeSpec =
+  | 'match-target'
+  | 'a4'
+  | 'letter'
+  | { widthPt: number; heightPt: number };
+
+export async function insertBlankPagesIntoPdf(
+  buf: ArrayBuffer,
+  atIndex: number,
+  count = 1,
+  size: BlankPageSizeSpec = 'match-target'
+): Promise<ArrayBuffer> {
+  const doc = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
+  assertPdfNotEncrypted(doc);
+  const total = doc.getPageCount();
+  const pos = Math.max(0, Math.min(atIndex, total));
+  const safeCount = Math.max(1, Math.min(50, Math.floor(count)));
+
+  let widthPt = 595.28;
+  let heightPt = 841.89;
+  if (typeof size === 'object') {
+    widthPt = Math.max(36, size.widthPt);
+    heightPt = Math.max(36, size.heightPt);
+  } else if (size === 'letter') {
+    widthPt = 612;
+    heightPt = 792;
+  } else if (size === 'match-target' && total > 0) {
+    const refIdx = pos > 0 ? Math.min(total - 1, pos - 1) : 0;
+    const refSize = doc.getPage(refIdx).getSize();
+    widthPt = refSize.width;
+    heightPt = refSize.height;
+  }
+
+  for (let i = 0; i < safeCount; i++) {
+    doc.insertPage(pos + i, [widthPt, heightPt]);
+  }
+  const out = await doc.save();
+  return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+}
+
+export function parsePageSelectionSpec(spec: string, totalPages: number): number[] {
+  const result = new Set<number>();
+  const parts = spec
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const part of parts) {
+    const rangeMatch = part.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (rangeMatch) {
+      const a = Math.max(1, Number(rangeMatch[1]));
+      const b = Math.min(totalPages, Number(rangeMatch[2]));
+      const lo = Math.min(a, b);
+      const hi = Math.max(a, b);
+      for (let p = lo; p <= hi; p++) {
+        if (p >= 1 && p <= totalPages) result.add(p);
+      }
+      continue;
+    }
+    const single = Number(part);
+    if (Number.isInteger(single) && single >= 1 && single <= totalPages) {
+      result.add(single);
+    }
+  }
+  return Array.from(result).sort((a, b) => a - b);
+}
+
+export function remapBookmarksAfterPlan(
+  bookmarks: number[],
+  planSourceIndices0Based: Array<number | null>
+): number[] {
+  if (!bookmarks.length) return [];
+  const bookmarkedSourceZeroBased = new Set(bookmarks.map((p) => p - 1));
+  const next = new Set<number>();
+  planSourceIndices0Based.forEach((srcIdx, outIdx) => {
+    if (srcIdx !== null && bookmarkedSourceZeroBased.has(srcIdx)) {
+      next.add(outIdx + 1);
+    }
+  });
+  return Array.from(next).sort((a, b) => a - b);
 }
 
 // ==========================================

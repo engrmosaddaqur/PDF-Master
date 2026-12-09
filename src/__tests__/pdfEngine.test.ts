@@ -11,8 +11,12 @@ import {
   encryptVaultBytes,
   getPdfDocumentInfo,
   hexToRgb,
+  insertBlankPagesIntoPdf,
+  insertPdfIntoDocument,
   mergePdfs,
   organizePdfPages,
+  parsePageSelectionSpec,
+  remapBookmarksAfterPlan,
   repairPdfBytes,
   resizePdfPages,
   rotateAllPages,
@@ -153,5 +157,32 @@ describe('pdfEngine core operations', () => {
     const info = await getPdfDocumentInfo(pdf);
     expect(info.pageCount).toBe(2);
     expect(info.title).toBeUndefined();
+  });
+
+  it('inserts blank pages matching target page size or explicit preset and supports selective PDF insertion', async () => {
+    const base = await createBlankPdf({ paperSize: 'Letter', orientation: 'portrait', pageCount: 2 });
+    const extra = await createBlankPdf({ paperSize: 'A4', orientation: 'portrait', pageCount: 4 });
+
+    const withBlank = await insertBlankPagesIntoPdf(base, 1, 2, 'match-target');
+    const blankDoc = await PDFDocument.load(withBlank);
+    expect(blankDoc.getPageCount()).toBe(4);
+    expect(blankDoc.getPage(1).getWidth()).toBeCloseTo(612, 0);
+    expect(blankDoc.getPage(1).getHeight()).toBeCloseTo(792, 0);
+
+    const withSelectiveExtra = await insertPdfIntoDocument(withBlank, extra, 2, [2, 4]);
+    const combinedDoc = await PDFDocument.load(withSelectiveExtra);
+    expect(combinedDoc.getPageCount()).toBe(6);
+    expect(combinedDoc.getPage(2).getWidth()).toBeCloseTo(595.28, 0);
+  });
+
+  it('parses page selection specs and remaps bookmarks across deletions, insertions, and reorders', () => {
+    expect(parsePageSelectionSpec('1, 3-5, 2, 99, 4', 6)).toEqual([1, 2, 3, 4, 5]);
+    expect(parsePageSelectionSpec('5-3', 5)).toEqual([3, 4, 5]);
+
+    // Original bookmarks on 1-based pages [1, 3, 4] (0-based [0, 2, 3])
+    // Suppose blank page inserted before pos 1, page 2 removed, page 4 moved before page 1
+    expect(remapBookmarksAfterPlan([1, 3, 4], [3, null, 0, 2])).toEqual([1, 3, 4]);
+    expect(remapBookmarksAfterPlan([1, 3], [null, 2, 0])).toEqual([2, 3]);
+    expect(remapBookmarksAfterPlan([2, 4], [0, 2])).toEqual([]);
   });
 });
