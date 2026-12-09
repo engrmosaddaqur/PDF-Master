@@ -62,6 +62,7 @@ import {
   saveBufferToDeviceStorage,
   shareBufferNativeOrWeb,
 } from '../services/deviceFileActions';
+import { useUiMode } from '../hooks/useUiMode';
 
 interface FilesTabProps {
   language: AppLanguage;
@@ -101,6 +102,7 @@ export const FilesTab: React.FC<FilesTabProps> = ({
   onDeleteFolder,
 }) => {
   const t = getT(language);
+  const { isDesktopMode, isMobileMode } = useUiMode();
   const [category, setCategory] = useState<DocumentCategory>(initialCategory);
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
   const [query, setQuery] = useState('');
@@ -552,10 +554,10 @@ export const FilesTab: React.FC<FilesTabProps> = ({
 
   return (
     <div className="space-y-4 pb-8">
-      {/* Header matching Files Screenshot */}
+      {/* Header */}
       <div className="flex items-center justify-between gap-3">
         <div>
-          <h1 className="font-display text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white">
+          <h1 className="font-display text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white">
             {t.nav.files}
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 font-mono-nums mt-0.5">
@@ -565,16 +567,16 @@ export const FilesTab: React.FC<FilesTabProps> = ({
 
         <button
           onClick={onImportPdf}
-          className="min-h-[44px] px-4 rounded-2xl bg-gradient-to-r from-[#3B82F6] to-[#06B6D4] text-white text-xs sm:text-sm font-bold flex items-center gap-2 shadow-lg shadow-blue-500/25 active:scale-[0.98] transition-transform shrink-0"
+          className="min-h-[42px] px-4 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs sm:text-sm font-bold flex items-center gap-2 shadow-xs active:scale-[0.98] transition-colors shrink-0 whitespace-nowrap"
         >
-          <FileUp className="w-4 h-4" />
+          <FileUp className="w-4 h-4 shrink-0" />
           <span>{t.home.importPdf}</span>
         </button>
       </div>
 
-      {/* Pill Search Bar */}
+      {/* Search & New Folder Bar */}
       <div className="flex items-center gap-2">
-        <div className="flex-1 flex items-center gap-2.5 min-h-[46px] px-4 rounded-full bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B]">
+        <div className="flex-1 flex items-center gap-2.5 min-h-[44px] px-3.5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-[#1E293B] focus-within:border-[#2563EB] transition-colors">
           <Search className="w-4 h-4 text-slate-400 shrink-0" />
           <input
             type="text"
@@ -583,14 +585,14 @@ export const FilesTab: React.FC<FilesTabProps> = ({
             placeholder={
               language === 'bn' ? 'আপনার ডকুমেন্ট খুঁজুন' : 'Search your documents'
             }
-            className="flex-1 bg-transparent text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none"
+            className="flex-1 min-w-0 bg-transparent text-xs sm:text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none"
           />
           {query && (
             <button
               type="button"
               onClick={() => setQuery('')}
               aria-label={language === 'bn' ? 'সার্চ মুছুন' : 'Clear search'}
-              className="min-h-[30px] min-w-[30px] flex items-center justify-center rounded-full text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-[#1A243B]"
+              className="min-h-[30px] min-w-[30px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-[#1A243B]"
             >
               <X className="w-4 h-4" />
             </button>
@@ -602,15 +604,17 @@ export const FilesTab: React.FC<FilesTabProps> = ({
             setNewFolderColor('#2563EB');
             setShowNewFolderModal(true);
           }}
+          title={t.files.newFolder}
           aria-label={t.files.newFolder}
-          className="min-h-[46px] min-w-[46px] flex items-center justify-center rounded-full bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] text-[#3B82F6] hover:border-[#3B82F6]/40 shrink-0"
+          className="min-h-[44px] px-3.5 flex items-center justify-center gap-1.5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-[#1E293B] text-[#2563EB] dark:text-[#60A5FA] hover:border-[#2563EB]/45 text-xs font-semibold shrink-0 whitespace-nowrap"
         >
-          <FolderPlus className="w-5 h-5" />
+          <FolderPlus className="w-4 h-4 shrink-0" />
+          {!isMobileMode && <span>{t.files.newFolder}</span>}
         </button>
       </div>
 
-      {/* Horizontal Filter Pills */}
-      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+      {/* Category Filter Tabs */}
+      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
         {categories.map((cat) => {
           const isActive = category === cat.id && !activeFolderId;
           return (
@@ -620,10 +624,10 @@ export const FilesTab: React.FC<FilesTabProps> = ({
                 setCategory(cat.id);
                 setActiveFolderId(null);
               }}
-              className={`min-h-[40px] px-4 rounded-full text-xs font-bold whitespace-nowrap shrink-0 transition-colors ${
+              className={`min-h-[38px] px-3.5 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 border transition-colors ${
                 isActive
-                  ? 'bg-[#3B82F6] text-white shadow-md shadow-blue-500/20'
-                  : 'bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] text-slate-600 dark:text-slate-300'
+                  ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                  : 'bg-white dark:bg-[#111827] border-slate-200 dark:border-[#1E293B] text-slate-600 dark:text-slate-300 hover:border-[#2563EB]/40'
               }`}
             >
               {cat.label}
@@ -634,23 +638,23 @@ export const FilesTab: React.FC<FilesTabProps> = ({
 
       {/* Folders Row */}
       {folders.length > 0 && category !== 'trash' && (
-        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
           {folders.map((f) => {
             const isActive = activeFolderId === f.id;
-            const folderColor = f.color || '#3B82F6';
+            const folderColor = f.color || '#2563EB';
             return (
               <div
                 key={f.id}
-                className={`min-h-[40px] rounded-full border flex items-center shrink-0 transition-colors ${
+                className={`min-h-[38px] rounded-lg border flex items-center shrink-0 transition-colors ${
                   isActive
-                    ? 'border-[#3B82F6] bg-[#3B82F6]/15 text-[#2563EB] dark:text-[#60A5FA]'
-                    : 'border-slate-200 dark:border-[#1E293B] bg-white dark:bg-[#121929] text-slate-700 dark:text-slate-200'
+                    ? 'border-[#2563EB] bg-[#2563EB]/10 text-[#2563EB] dark:text-[#60A5FA]'
+                    : 'border-slate-200 dark:border-[#1E293B] bg-white dark:bg-[#111827] text-slate-700 dark:text-slate-200'
                 }`}
               >
                 <button
                   type="button"
                   onClick={() => setActiveFolderId(isActive ? null : f.id)}
-                  className="min-h-[38px] pl-3.5 pr-2 flex items-center gap-2 text-xs font-semibold whitespace-nowrap"
+                  className="min-h-[36px] pl-3 pr-1.5 flex items-center gap-2 text-xs font-semibold whitespace-nowrap"
                 >
                   <Folder className="w-3.5 h-3.5 shrink-0" style={{ color: folderColor }} />
                   <span>{f.name}</span>
@@ -676,19 +680,19 @@ export const FilesTab: React.FC<FilesTabProps> = ({
       )}
 
       {/* Sort & Multi-Select Control Row */}
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-xs text-slate-500 dark:text-slate-400">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-mono-nums text-slate-500 dark:text-slate-400">
           {filteredDocs.length} {language === 'bn' ? 'টি ডকুমেন্ট' : 'shown'}
         </span>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           {filteredDocs.length > 0 && selectionMode && (
             <button
               type="button"
               onClick={toggleSelectAllDocs}
-              className={`min-h-[36px] px-3 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition-colors ${
+              className={`min-h-[36px] px-3 rounded-lg text-xs font-bold flex items-center gap-1.5 border whitespace-nowrap transition-colors ${
                 allFilteredSelected
                   ? 'bg-emerald-600 text-white border-emerald-600'
-                  : 'bg-white dark:bg-[#121929] border-slate-200 dark:border-[#1E293B] text-[#2563EB] dark:text-[#60A5FA]'
+                  : 'bg-white dark:bg-[#111827] border-slate-200 dark:border-[#1E293B] text-[#2563EB] dark:text-[#60A5FA]'
               }`}
             >
               <CheckSquare className="w-3.5 h-3.5" />
@@ -705,10 +709,10 @@ export const FilesTab: React.FC<FilesTabProps> = ({
                   setSelectionMode(true);
                 }
               }}
-              className={`min-h-[36px] px-3 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition-colors ${
+              className={`min-h-[36px] px-3 rounded-lg text-xs font-bold flex items-center gap-1.5 border whitespace-nowrap transition-colors ${
                 selectionMode
                   ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                  : 'bg-white dark:bg-[#121929] border-slate-200 dark:border-[#1E293B] text-slate-600 dark:text-slate-300'
+                  : 'bg-white dark:bg-[#111827] border-slate-200 dark:border-[#1E293B] text-slate-600 dark:text-slate-300'
               }`}
             >
               <CheckSquare className="w-3.5 h-3.5" />
@@ -719,7 +723,7 @@ export const FilesTab: React.FC<FilesTabProps> = ({
             <button
               type="button"
               onClick={() => setConfirmTrashAction('empty')}
-              className="min-h-[36px] px-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 text-xs font-bold flex items-center gap-1.5"
+              className="min-h-[36px] px-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
             >
               <Trash2 className="w-3.5 h-3.5" />
               <span>{t.settings.emptyTrash}</span>
@@ -727,41 +731,43 @@ export const FilesTab: React.FC<FilesTabProps> = ({
           )}
           <button
             onClick={cycleSort}
-            className="min-h-[36px] px-2.5 rounded-xl text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white flex items-center gap-1.5"
+            className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white flex items-center gap-1.5 whitespace-nowrap"
           >
             <ArrowUpDown className="w-3.5 h-3.5" />
             <span>{sortLabel}</span>
           </button>
 
-          {/* Desktop Grid / Explorer Details Table Switcher */}
-          <div className="hidden md:flex items-center p-0.5 rounded-md bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B]">
-            <button
-              type="button"
-              onClick={() => setViewLayout('table')}
-              title={language === 'bn' ? 'টেবিল তালিকা' : 'Explorer Table View'}
-              className={`h-7 px-2 rounded-[4px] flex items-center gap-1 text-[11px] font-semibold transition-colors ${
-                viewLayout === 'table'
-                  ? 'bg-[#2563EB] text-white'
-                  : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white'
-              }`}
-            >
-              <List className="w-3.5 h-3.5" />
-              <span>{language === 'bn' ? 'তালিকা' : 'Details'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewLayout('cards')}
-              title={language === 'bn' ? 'গ্রিড কার্ড' : 'Grid Cards View'}
-              className={`h-7 px-2 rounded-[4px] flex items-center gap-1 text-[11px] font-semibold transition-colors ${
-                viewLayout === 'cards'
-                  ? 'bg-[#2563EB] text-white'
-                  : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white'
-              }`}
-            >
-              <LayoutGrid className="w-3.5 h-3.5" />
-              <span>{language === 'bn' ? 'গ্রিড' : 'Cards'}</span>
-            </button>
-          </div>
+          {/* Details / Cards Switcher (Desktop & Tablet Modes) */}
+          {!isMobileMode && (
+            <div className="flex items-center p-0.5 rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-[#1E293B]">
+              <button
+                type="button"
+                onClick={() => setViewLayout('table')}
+                title={language === 'bn' ? 'টেবিল তালিকা' : 'Explorer Table View'}
+                className={`min-h-[30px] px-2.5 rounded-md flex items-center gap-1 text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                  viewLayout === 'table'
+                    ? 'bg-[#2563EB] text-white'
+                    : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white'
+                }`}
+              >
+                <List className="w-3.5 h-3.5" />
+                <span>{language === 'bn' ? 'তালিকা' : 'Details'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewLayout('cards')}
+                title={language === 'bn' ? 'গ্রিড কার্ড' : 'Grid Cards View'}
+                className={`min-h-[30px] px-2.5 rounded-md flex items-center gap-1 text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                  viewLayout === 'cards'
+                    ? 'bg-[#2563EB] text-white'
+                    : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white'
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+                <span>{language === 'bn' ? 'গ্রিড' : 'Cards'}</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -890,9 +896,9 @@ export const FilesTab: React.FC<FilesTabProps> = ({
         </div>
       ) : (
         <>
-          {/* Desktop Windows Explorer Details Table (md+ when viewLayout === 'table') */}
-          {viewLayout === 'table' && (
-            <div className="hidden md:block rounded-lg bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] overflow-hidden shadow-xs">
+          {/* Explorer Details Table (Desktop & Tablet modes when viewLayout === 'table') */}
+          {!isMobileMode && viewLayout === 'table' && (
+            <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-[#1E293B] overflow-hidden shadow-xs">
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="bg-[#F5F7FA] dark:bg-[#161E2E] border-b border-slate-200 dark:border-[#242F44] text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 select-none">
@@ -1086,33 +1092,34 @@ export const FilesTab: React.FC<FilesTabProps> = ({
             </div>
           )}
 
-          {/* Mobile Card List (always visible on < md, and visible on md+ when viewLayout === 'cards') */}
-          <div
-            className={`grid grid-cols-1 md:grid-cols-2 gap-3 ${
-              viewLayout === 'table' ? 'md:hidden' : ''
-            }`}
-          >
-            {filteredDocs.map((doc) => {
-              const isSelected = selectedIds.has(doc.id);
-              return (
-                <div
-                  key={doc.id}
-                  onContextMenu={(e) => {
-                    if (window.innerWidth >= 768) {
-                      e.preventDefault();
-                      setContextMenu({
-                        doc,
-                        x: Math.min(e.clientX, window.innerWidth - 220),
-                        y: Math.min(e.clientY, window.innerHeight - 290),
-                      });
-                    }
-                  }}
-                  className={`flex items-center gap-3.5 p-3.5 rounded-2xl bg-white dark:bg-[#121929] border transition-colors ${
-                    isSelected
-                      ? 'border-[#2563EB] bg-[#2563EB]/5'
-                      : 'border-slate-200 dark:border-[#1E293B] hover:border-[#3B82F6]/40'
-                  }`}
-                >
+          {/* Cards List (Always active in Mobile mode; shown when viewLayout === 'cards' in Desktop/Tablet) */}
+          {(isMobileMode || viewLayout === 'cards') && (
+            <div
+              className={`grid gap-3 ${
+                isDesktopMode ? 'grid-cols-3' : isMobileMode ? 'grid-cols-1' : 'grid-cols-2'
+              }`}
+            >
+              {filteredDocs.map((doc) => {
+                const isSelected = selectedIds.has(doc.id);
+                return (
+                  <div
+                    key={doc.id}
+                    onContextMenu={(e) => {
+                      if (!isMobileMode) {
+                        e.preventDefault();
+                        setContextMenu({
+                          doc,
+                          x: Math.min(e.clientX, window.innerWidth - 220),
+                          y: Math.min(e.clientY, window.innerHeight - 290),
+                        });
+                      }
+                    }}
+                    className={`flex items-center gap-3.5 p-3.5 rounded-xl bg-white dark:bg-[#111827] border transition-colors ${
+                      isSelected
+                        ? 'border-[#2563EB] bg-[#2563EB]/5'
+                        : 'border-slate-200 dark:border-[#1E293B] hover:border-[#2563EB]/45'
+                    }`}
+                  >
                   {selectionMode && (
                     <button
                       type="button"
@@ -1196,7 +1203,8 @@ export const FilesTab: React.FC<FilesTabProps> = ({
                 </div>
               );
             })}
-          </div>
+            </div>
+          )}
         </>
       )}
 

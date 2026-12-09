@@ -12,6 +12,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import type { ActiveWorkspace, AppLanguage } from '../types';
+import { useUiMode } from '../hooks/useUiMode';
 import {
   dispatchWorkspaceCommand,
   type ActiveWorkspaceTelemetry,
@@ -30,7 +31,7 @@ interface DesktopAcrobatStatusBarProps {
 
 export const DesktopAcrobatStatusBar: React.FC<DesktopAcrobatStatusBarProps> = ({
   language,
-  isDesktopApp,
+  isDesktopApp: _isDesktopApp,
   appVersion,
   workspace,
   telemetry,
@@ -38,6 +39,9 @@ export const DesktopAcrobatStatusBar: React.FC<DesktopAcrobatStatusBarProps> = (
   onOpenProperties,
   onOpenCommandPalette,
 }) => {
+  const { isDesktopMode } = useUiMode();
+  if (!isDesktopMode) return null;
+
   const isBn = language === 'bn';
   const isViewer = workspace.type === 'viewer';
   const isEditor = workspace.type === 'editor';
@@ -53,12 +57,10 @@ export const DesktopAcrobatStatusBar: React.FC<DesktopAcrobatStatusBarProps> = (
 
   return (
     <footer
-      className={`${
-        isDesktopApp ? 'flex' : 'hidden md:flex'
-      } fixed bottom-0 left-0 right-0 z-[65] h-[24px] px-3 bg-[#ECEFF4] dark:bg-[#131720] border-t border-slate-300/80 dark:border-[#242A36] items-center justify-between gap-3 text-[11px] text-slate-600 dark:text-slate-300 select-none`}
+      className="flex fixed bottom-0 left-0 right-0 z-[65] h-[24px] px-3 bg-[#ECEFF4] dark:bg-[#131720] border-t border-slate-300/80 dark:border-[#242A36] items-center justify-between gap-3 overflow-x-auto no-scrollbar text-[11px] text-slate-600 dark:text-slate-300 select-none"
     >
       {/* Left: Page Size, Save State, or Vault Summary */}
-      <div className="flex items-center gap-2.5 min-w-0">
+      <div className="flex items-center gap-2.5 shrink-0">
         {isPdfActive && telemetry ? (
           <>
             <span className="font-mono-nums font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap">
@@ -80,7 +82,7 @@ export const DesktopAcrobatStatusBar: React.FC<DesktopAcrobatStatusBarProps> = (
               <>
                 <span className="h-3 w-px bg-slate-300 dark:bg-[#2C3444]" />
                 <span className="text-amber-600 dark:text-amber-400 font-semibold whitespace-nowrap">
-                  ● {isBn ? 'অসংরক্ষিত' : 'Unsaved edits'}
+                  {isBn ? 'অসংরক্ষিত পরিবর্তন' : 'Unsaved edits'}
                 </span>
               </>
             )}

@@ -7,17 +7,12 @@ import {
   FilePlus2,
   FileText,
   FileUp,
-  Folder,
   FolderOpen,
-  Home,
   Image as ImageIcon,
   Info,
-  LayoutGrid,
   Loader2,
   Plus,
-  PlusCircle,
   Search,
-  Settings as SettingsIcon,
   Share2,
   X,
 } from 'lucide-react';
@@ -30,7 +25,6 @@ import type {
   NavTab,
   PaperSizeKey,
 } from './types';
-import { getT } from './i18n/translations';
 import {
   cloneBuffer,
   createBlankPdf,
@@ -88,6 +82,17 @@ import { ToolsTab } from './components/ToolsTab';
 import { CreateTab } from './components/CreateTab';
 import { SettingsTab } from './components/SettingsTab';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
+import {
+  MobileTopHeader,
+  TabletSideRail,
+  TabletTopHeader,
+  UniversalBottomNavBar,
+} from './components/UniversalShellChrome';
+import {
+  resolveUiMode,
+  UiModeProvider,
+  useViewportWidth,
+} from './hooks/useUiMode';
 
 function lazyWithRetry<T extends React.ComponentType<any>>(
   loader: () => Promise<{ default: T }>
@@ -182,9 +187,11 @@ export default function App() {
 
   const isDesktopApp = isElectronDesktop();
   const desktopBridge = getDesktopBridge();
-  const t = getT(settings.language);
+  const viewportWidth = useViewportWidth();
+  const selectedUiMode = settings.uiMode || 'auto';
+  const resolvedUiMode = resolveUiMode(selectedUiMode, viewportWidth, isDesktopApp);
 
-  // Sync light/dark/auto class on <html> + desktop shell CSS & Electron window color
+  // Sync light/dark/auto class + resolved layout mode class on <html>
   useEffect(() => {
     const applyTheme = () => {
       const prefersDark =
@@ -193,10 +200,14 @@ export default function App() {
       const isDark =
         settings.theme === 'dark' || (settings.theme === 'auto' && prefersDark);
       setIsDarkResolved(isDark);
-      document.documentElement.classList.toggle('dark', isDark);
-      document.documentElement.classList.add('pm-desktop-chrome');
-      document.documentElement.classList.toggle('pm-electron-shell', isDesktopApp);
-      document.documentElement.lang = settings.language;
+      const root = document.documentElement;
+      root.classList.toggle('dark', isDark);
+      root.classList.toggle('pm-electron-shell', isDesktopApp);
+      root.classList.toggle('pm-mode-desktop', resolvedUiMode === 'desktop');
+      root.classList.toggle('pm-mode-tablet', resolvedUiMode === 'tablet');
+      root.classList.toggle('pm-mode-mobile', resolvedUiMode === 'mobile');
+      root.dataset.uiMode = resolvedUiMode;
+      root.lang = settings.language;
       void desktopBridge?.setThemeBackground?.(isDark);
     };
 
@@ -208,7 +219,7 @@ export default function App() {
       mq.addEventListener('change', applyTheme);
       return () => mq.removeEventListener('change', applyTheme);
     }
-  }, [settings.theme, settings.language, isDesktopApp, desktopBridge]);
+  }, [settings.theme, settings.language, resolvedUiMode, isDesktopApp, desktopBridge]);
 
   // Load Vault documents & folders
   useEffect(() => {
@@ -1086,14 +1097,6 @@ export default function App() {
     return () => window.removeEventListener('keydown', listener);
   }, []);
 
-  const navItems: Array<{ id: NavTab; label: string; icon: React.ReactNode }> = [
-    { id: 'home', label: t.nav.home, icon: <Home className="w-5 h-5" /> },
-    { id: 'files', label: t.nav.files, icon: <Folder className="w-5 h-5" /> },
-    { id: 'tools', label: t.nav.tools, icon: <LayoutGrid className="w-5 h-5" /> },
-    { id: 'create', label: t.nav.create, icon: <PlusCircle className="w-5 h-5" /> },
-    { id: 'settings', label: t.nav.settings, icon: <SettingsIcon className="w-5 h-5" /> },
-  ];
-
   const activeDocForWorkspace =
     'docId' in workspace && workspace.docId
       ? externalDocsById[workspace.docId] || docs.find((d) => d.id === workspace.docId)
@@ -1118,8 +1121,13 @@ export default function App() {
     .slice(0, 8);
 
   return (
-    <div
-      onDragEnter={(e) => {
+    <UiModeProvider
+      selectedUiMode={selectedUiMode}
+      isDesktopApp={isDesktopApp}
+      onChangeUiMode={(nextMode) => updateSettings({ uiMode: nextMode })}
+    >
+      <div
+        onDragEnter={(e) => {
         if (e.dataTransfer?.types?.includes('Files')) {
           dragCounterRef.current += 1;
           setIsDragOverDropzone(true);
@@ -1210,12 +1218,10 @@ export default function App() {
         onOpenCommandPalette={() => setShowCommandPalette(true)}
       />
 
-      {/* Top Spacer reserving 64px for fixed Desktop Title + Menu Bar */}
-      <div
-        className={`${isDesktopApp ? 'block' : 'hidden md:block'} h-[64px] shrink-0`}
-      />
+      {/* Top Spacer reserving 64px strictly in Desktop Mode */}
+      {resolvedUiMode === 'desktop' && <div className="h-[64px] shrink-0" />}
 
-      {/* Adobe Acrobat Pro Main Workspace Toolbar (Home / Files / Tools / Create / Settings) */}
+      {/* Desktop Main Workspace Toolbar */}
       <DesktopAcrobatToolbar
         language={settings.language}
         activeTab={activeTab}
@@ -1232,12 +1238,52 @@ export default function App() {
         }}
       />
 
-      {/* Main Scrollable Viewport */}
-      <main
-        className={`flex-1 w-full max-w-6xl mx-auto px-4 ${
-          isDesktopApp ? 'pb-12' : 'pb-24 md:pb-12'
-        } ${activeTab === 'home' ? 'pt-0 md:pt-5' : 'pt-4 md:pt-5'}`}
-      >
+      {/* Tablet Mode Top Studio Header */}
+      <TabletTopHeader
+        language={settings.language}
+        isDarkResolved={isDarkResolved}
+        activeTab={activeTab}
+        onSelectTab={(tab) => setActiveTab(tab)}
+        onImportPdf={() => void handleOpenPdfFromDesktopOrPicker('viewer')}
+        onOpenWorkspace={(ws) => {
+          setCreatorTemplateHtml(undefined);
+          openWorkspaceInTab(ws);
+        }}
+        onToggleLanguage={() =>
+          updateSettings({ language: settings.language === 'bn' ? 'en' : 'bn' })
+        }
+        onSetTheme={(nextTheme) => updateSettings({ theme: nextTheme })}
+      />
+
+      {/* Mobile Mode Compact Top Header */}
+      <MobileTopHeader
+        language={settings.language}
+        isDarkResolved={isDarkResolved}
+        onSelectTab={(tab) => setActiveTab(tab)}
+        onImportPdf={() => void handleOpenPdfFromDesktopOrPicker('viewer')}
+        onToggleLanguage={() =>
+          updateSettings({ language: settings.language === 'bn' ? 'en' : 'bn' })
+        }
+        onSetTheme={(nextTheme) => updateSettings({ theme: nextTheme })}
+      />
+
+      {/* Adaptive Shell Container (Left Touch Rail in Tablet Mode + Main Scrollable Viewport) */}
+      <div className="flex-1 flex min-w-0">
+        <TabletSideRail
+          language={settings.language}
+          activeTab={activeTab}
+          onSelectTab={(tab) => setActiveTab(tab)}
+        />
+
+        <main
+          className={`flex-1 min-w-0 w-full mx-auto ${
+            resolvedUiMode === 'desktop'
+              ? 'max-w-[1360px] px-6 pt-5 pb-12'
+              : resolvedUiMode === 'tablet'
+              ? 'max-w-5xl px-5 pt-5 pb-20 min-[560px]:pb-10'
+              : 'max-w-xl px-4 pt-4 pb-24'
+          }`}
+        >
         {loadingVault ? (
           <div className="py-24 text-center text-sm text-slate-500 dark:text-slate-400">
             Loading Document Vault...
@@ -1338,53 +1384,30 @@ export default function App() {
           </>
         )}
       </main>
+      </div>
 
-      {/* Circular Gradient Floating Action Button */}
+      {/* Quick Create / Import Floating Action Button (Mobile & Tablet thumb zone) */}
       {workspace.type === 'none' &&
+        resolvedUiMode !== 'desktop' &&
         (activeTab === 'home' || activeTab === 'files' || activeTab === 'tools') && (
           <button
+            type="button"
             onClick={() => setShowFabSheet(true)}
             aria-label="Quick create or import"
-            className="fixed bottom-20 md:bottom-6 right-4 z-30 w-14 h-14 rounded-full bg-gradient-to-br from-[#3B82F6] to-[#06B6D4] text-white shadow-xl shadow-cyan-500/30 flex items-center justify-center active:scale-95 transition-transform"
+            className={`fixed right-4 z-30 w-13 h-13 rounded-2xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white shadow-lg shadow-blue-600/25 flex items-center justify-center active:scale-95 transition-transform ${
+              resolvedUiMode === 'mobile' ? 'bottom-20' : 'bottom-20 min-[560px]:bottom-6'
+            }`}
           >
-            <Plus className="w-7 h-7 stroke-[2.5]" />
+            <Plus className="w-6 h-6 stroke-[2.2]" />
           </button>
         )}
 
-      {/* Mobile Bottom Navigation Bar (Hidden in Windows Desktop App) */}
-      <nav
-        className={`${
-          isDesktopApp ? 'hidden' : 'md:hidden'
-        } fixed bottom-0 left-0 right-0 z-30 bg-white/95 dark:bg-[#0D1322]/95 backdrop-blur-md border-t border-slate-200 dark:border-[#1E293B] pb-safe`}
-      >
-        <div className="grid grid-cols-5 items-center h-[64px]">
-          {navItems.map((item) => {
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                onClick={() => setActiveTab(item.id)}
-                className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-                  active
-                    ? 'text-[#2563EB] dark:text-[#3B82F6]'
-                    : 'text-slate-500 dark:text-slate-400'
-                }`}
-              >
-                <span
-                  className={`px-4 py-1 rounded-full transition-colors ${
-                    active ? 'bg-[#2563EB]/12 dark:bg-[#2563EB]/20' : ''
-                  }`}
-                >
-                  {item.icon}
-                </span>
-                <span className="text-[10.5px] font-semibold tracking-tight whitespace-nowrap">
-                  {item.label}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+      {/* Adaptive Bottom Tab Bar (Mobile Mode & narrow Tablet screens) */}
+      <UniversalBottomNavBar
+        language={settings.language}
+        activeTab={activeTab}
+        onSelectTab={(tab) => setActiveTab(tab)}
+      />
 
       {/* Hidden File Picker for PDF Import */}
       <input
@@ -1533,6 +1556,25 @@ export default function App() {
                   : activeDocForWorkspace;
                 openWorkspaceInTab({ type: 'organizer', docId: target.id }, target.name);
               }}
+              onOpenUniversalWorkspace={async (targetWs) => {
+                const target = isExternalViewerActive
+                  ? await promoteExternalDocToVault(activeDocForWorkspace)
+                  : activeDocForWorkspace;
+                if (targetWs.type === 'toolRunner') {
+                  openWorkspaceInTab({
+                    type: 'toolRunner',
+                    toolId: targetWs.toolId,
+                    preselectedDocId: target.id,
+                  });
+                } else if (targetWs.type === 'ocr') {
+                  openWorkspaceInTab({ type: 'ocr', docId: target.id });
+                } else if (targetWs.type === 'compare') {
+                  openWorkspaceInTab({ type: 'compare', docIdA: target.id });
+                } else {
+                  openWorkspaceInTab(targetWs);
+                }
+              }}
+              onOpenAllTools={() => setShowCommandPalette(true)}
             />
           )}
 
@@ -1953,5 +1995,6 @@ export default function App() {
         </div>
       )}
     </div>
+    </UiModeProvider>
   );
 }

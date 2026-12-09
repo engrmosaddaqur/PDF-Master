@@ -1,5 +1,7 @@
 export type AppLanguage = 'en' | 'bn';
 export type ThemeMode = 'light' | 'dark' | 'auto';
+export type UiLayoutMode = 'auto' | 'desktop' | 'tablet' | 'mobile';
+export type ResolvedUiMode = 'desktop' | 'tablet' | 'mobile';
 export type NavTab = 'home' | 'files' | 'tools' | 'create' | 'settings';
 
 export type DocumentCategory =
@@ -115,6 +117,7 @@ export interface SavedSignature {
 export interface AppSettings {
   language: AppLanguage;
   theme: ThemeMode;
+  uiMode?: UiLayoutMode;
   defaultViewMode: 'continuous' | 'single';
   defaultPageSize: PaperSizeKey;
   defaultFont: string;

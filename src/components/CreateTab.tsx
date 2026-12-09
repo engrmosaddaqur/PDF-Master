@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
 import {
-  Camera,
   FilePlus2,
   FileText,
   Image as ImageIcon,
@@ -16,6 +15,7 @@ import type {
 import { getT } from '../i18n/translations';
 import { PAPER_DIMENSIONS } from '../services/pdfEngine';
 import { formatBytes } from '../services/storageService';
+import { useUiMode } from '../hooks/useUiMode';
 
 interface CreateTabProps {
   language: AppLanguage;
@@ -72,6 +72,7 @@ export const CreateTab: React.FC<CreateTabProps> = ({
   onStartFromTemplate,
 }) => {
   const t = getT(language);
+  const { isDesktopMode, isTabletMode } = useUiMode();
   const [paperSize, setPaperSize] = useState<PaperSizeKey>(defaultPageSize || 'A4');
   const [orientation, setOrientation] = useState<'portrait' | 'landscape'>('portrait');
   const [pageCount, setPageCount] = useState<number>(1);
@@ -100,61 +101,51 @@ export const CreateTab: React.FC<CreateTabProps> = ({
     }
   };
 
-  return (
-    <div className="space-y-5 pb-8 max-w-3xl mx-auto">
-      {/* Header matching Create Screenshot */}
-      <div>
-        <h1 className="font-display text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white">
-          {t.nav.create}
-        </h1>
-        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-          {language === 'bn' ? 'নতুন কিছু তৈরি শুরু করুন' : 'Start something new'}
-        </p>
-      </div>
+  const quickCreateCards = (
+    <div className="grid grid-cols-3 gap-2.5">
+      <button
+        onClick={() => onOpenWorkspace({ type: 'toolRunner', toolId: 'imagesToPdf' })}
+        className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-[#1E293B] hover:border-emerald-500/45 p-3 flex flex-col items-center justify-center gap-2 min-h-[104px] text-center active:scale-[0.98] transition-colors"
+      >
+        <div className="w-10 h-10 rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+          <ImageIcon className="w-5 h-5" />
+        </div>
+        <span className="text-xs font-bold text-slate-900 dark:text-white leading-tight">
+          {language === 'bn' ? 'ছবি থেকে পিডিএফ' : 'Images to PDF'}
+        </span>
+      </button>
 
-      {/* Top 3 Quick Action Tiles matching Screenshot */}
-      <div className="grid grid-cols-3 gap-2.5">
-        <button
-          onClick={() => onOpenWorkspace({ type: 'toolRunner', toolId: 'imagesToPdf' })}
-          className="rounded-2xl bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] hover:border-emerald-500/40 p-3.5 flex flex-col items-center justify-center gap-2.5 min-h-[116px] text-center active:scale-[0.98] transition-all"
-        >
-          <div className="w-11 h-11 rounded-full bg-emerald-500/15 text-emerald-500 flex items-center justify-center">
-            <ImageIcon className="w-5 h-5" />
-          </div>
-          <span className="text-xs font-bold text-slate-900 dark:text-white leading-tight">
-            {language === 'bn' ? 'ছবি থেকে পিডিএফ' : 'Images to PDF'}
-          </span>
-        </button>
+      <button
+        onClick={() => onOpenWorkspace({ type: 'scanner' })}
+        className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-[#1E293B] hover:border-sky-500/45 p-3 flex flex-col items-center justify-center gap-2 min-h-[104px] text-center active:scale-[0.98] transition-colors"
+      >
+        <div className="w-10 h-10 rounded-lg bg-sky-500/10 text-sky-600 dark:text-sky-400 flex items-center justify-center">
+          <ScanLine className="w-5 h-5" />
+        </div>
+        <span className="text-xs font-bold text-slate-900 dark:text-white leading-tight">
+          {language === 'bn' ? 'ডকুমেন্ট স্ক্যান' : 'Scan document'}
+        </span>
+      </button>
 
-        <button
-          onClick={() => onOpenWorkspace({ type: 'scanner' })}
-          className="rounded-2xl bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] hover:border-[#06B6D4]/40 p-3.5 flex flex-col items-center justify-center gap-2.5 min-h-[116px] text-center active:scale-[0.98] transition-all"
-        >
-          <div className="w-11 h-11 rounded-full bg-[#06B6D4]/15 text-[#06B6D4] flex items-center justify-center">
-            <ScanLine className="w-5 h-5" />
-          </div>
-          <span className="text-xs font-bold text-slate-900 dark:text-white leading-tight">
-            {language === 'bn' ? 'ডকুমেন্ট স্ক্যান' : 'Scan document'}
-          </span>
-        </button>
+      <button
+        onClick={() => onOpenWorkspace({ type: 'wordCreator' })}
+        className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-[#1E293B] hover:border-[#2563EB]/45 p-3 flex flex-col items-center justify-center gap-2 min-h-[104px] text-center active:scale-[0.98] transition-colors"
+      >
+        <div className="w-10 h-10 rounded-lg bg-[#2563EB]/10 text-[#2563EB] dark:text-[#60A5FA] flex items-center justify-center">
+          <FileText className="w-5 h-5" />
+        </div>
+        <span className="text-xs font-bold text-slate-900 dark:text-white leading-tight">
+          {language === 'bn' ? 'ওয়ার্ড ডকুমেন্ট' : 'Word-style document'}
+        </span>
+      </button>
+    </div>
+  );
 
-        <button
-          onClick={() => onOpenWorkspace({ type: 'wordCreator' })}
-          className="rounded-2xl bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] hover:border-[#3B82F6]/40 p-3.5 flex flex-col items-center justify-center gap-2.5 min-h-[116px] text-center active:scale-[0.98] transition-all"
-        >
-          <div className="w-11 h-11 rounded-full bg-[#2563EB]/15 text-[#3B82F6] flex items-center justify-center">
-            <FileText className="w-5 h-5" />
-          </div>
-          <span className="text-xs font-bold text-slate-900 dark:text-white leading-tight">
-            {language === 'bn' ? 'ওয়ার্ড ডকুমেন্ট' : 'Word-style document'}
-          </span>
-        </button>
-      </div>
-
-      {/* Main Blank PDF Builder Card */}
-      <section className="rounded-3xl bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] p-4 sm:p-5 space-y-5">
+  const blankPdfBuilder = (
+    <div className="space-y-4">
+      <section className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-[#1E293B] p-4 sm:p-5 space-y-4 shadow-xs">
         <div className="flex items-center gap-3">
-          <div className="w-11 h-11 rounded-full bg-[#2563EB]/15 text-[#3B82F6] flex items-center justify-center shrink-0">
+          <div className="w-10 h-10 rounded-lg bg-[#2563EB]/10 text-[#2563EB] dark:text-[#60A5FA] flex items-center justify-center shrink-0">
             <FilePlus2 className="w-5 h-5" />
           </div>
           <div>
@@ -164,27 +155,28 @@ export const CreateTab: React.FC<CreateTabProps> = ({
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {language === 'bn'
                 ? 'যেকোনো কাগজের মাপে খালি পৃষ্ঠা তৈরি করুন'
-                : 'Empty pages in any paper size'}
+                : 'Empty pages in any standard or custom paper size'}
             </p>
           </div>
         </div>
 
-        {/* Page Size Chip Grid */}
+        {/* Paper Size Segmented Grid */}
         <div className="space-y-2">
           <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
             {language === 'bn' ? 'কাগজের মাপ' : 'Page size'}
           </p>
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap gap-1.5">
             {(Object.keys(PAPER_DIMENSIONS) as PaperSizeKey[]).map((key) => {
               const selected = paperSize === key;
               return (
                 <button
                   key={key}
+                  type="button"
                   onClick={() => setPaperSize(key)}
-                  className={`min-h-[40px] px-4 rounded-full text-xs font-bold border transition-all ${
+                  className={`min-h-[38px] px-3.5 rounded-lg text-xs font-bold border whitespace-nowrap transition-colors ${
                     selected
-                      ? 'border-[#3B82F6] bg-[#2563EB]/15 text-[#2563EB] dark:text-[#60A5FA] shadow-xs'
-                      : 'border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0D1322] text-slate-700 dark:text-slate-300'
+                      ? 'border-[#2563EB] bg-[#2563EB] text-white'
+                      : 'border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0B1220] text-slate-700 dark:text-slate-300 hover:border-[#2563EB]/40'
                   }`}
                 >
                   {key}
@@ -206,7 +198,7 @@ export const CreateTab: React.FC<CreateTabProps> = ({
                 max={2000}
                 value={customWidthMm}
                 onChange={(e) => setCustomWidthMm(Number(e.target.value) || 210)}
-                className="w-full min-h-[44px] px-3.5 rounded-2xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0D1322] text-sm font-mono-nums"
+                className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0B1220] text-sm font-mono-nums text-slate-900 dark:text-white focus:outline-none focus:border-[#2563EB]"
               />
             </label>
             <label className="space-y-1">
@@ -219,28 +211,29 @@ export const CreateTab: React.FC<CreateTabProps> = ({
                 max={2000}
                 value={customHeightMm}
                 onChange={(e) => setCustomHeightMm(Number(e.target.value) || 297)}
-                className="w-full min-h-[44px] px-3.5 rounded-2xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0D1322] text-sm font-mono-nums"
+                className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0B1220] text-sm font-mono-nums text-slate-900 dark:text-white focus:outline-none focus:border-[#2563EB]"
               />
             </label>
           </div>
         )}
 
-        {/* Orientation Toggle Pills */}
+        {/* Orientation Segmented Toggle */}
         <div className="space-y-2">
           <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
             {t.creator.orientation}
           </p>
-          <div className="flex flex-wrap gap-2">
+          <div className="grid grid-cols-2 gap-2 p-1 rounded-lg bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#1E293B]">
             {(['portrait', 'landscape'] as const).map((ori) => {
               const selected = orientation === ori;
               return (
                 <button
                   key={ori}
+                  type="button"
                   onClick={() => setOrientation(ori)}
-                  className={`min-h-[40px] px-5 rounded-full text-xs font-bold border transition-all ${
+                  className={`min-h-[38px] px-3 rounded-md text-xs font-bold whitespace-nowrap transition-colors ${
                     selected
-                      ? 'border-[#3B82F6] bg-[#2563EB]/15 text-[#2563EB] dark:text-[#60A5FA]'
-                      : 'border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0D1322] text-slate-700 dark:text-slate-300'
+                      ? 'bg-white dark:bg-[#1E293B] text-[#2563EB] dark:text-[#60A5FA] shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
                   }`}
                 >
                   {ori === 'portrait' ? t.creator.portrait : t.creator.landscape}
@@ -262,7 +255,7 @@ export const CreateTab: React.FC<CreateTabProps> = ({
               max={200}
               value={pageCount}
               onChange={(e) => setPageCount(Math.max(1, Math.min(200, Number(e.target.value) || 1)))}
-              className="w-full min-h-[46px] px-4 rounded-full border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0D1322] text-sm font-mono-nums text-slate-900 dark:text-white focus:outline-none focus:border-[#3B82F6]"
+              className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0B1220] text-sm font-mono-nums text-slate-900 dark:text-white focus:outline-none focus:border-[#2563EB]"
             />
           </label>
           <label className="space-y-1.5">
@@ -278,49 +271,55 @@ export const CreateTab: React.FC<CreateTabProps> = ({
                   if (e.key === 'Enter' && !creating) void handleBlankSubmit();
                 }}
                 placeholder="Untitled"
-                className="w-full min-h-[46px] pl-4 pr-12 rounded-full border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0D1322] text-sm text-slate-900 dark:text-white focus:outline-none focus:border-[#3B82F6]"
+                className="w-full min-h-[44px] pl-3.5 pr-11 rounded-xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0B1220] text-sm text-slate-900 dark:text-white focus:outline-none focus:border-[#2563EB]"
               />
-              <span className="absolute right-4 top-1/2 -translate-y-1/2 text-xs font-mono-nums text-slate-400 pointer-events-none">
+              <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs font-mono-nums text-slate-400 pointer-events-none">
                 .pdf
               </span>
             </div>
           </label>
         </div>
+
+        <button
+          onClick={handleBlankSubmit}
+          disabled={creating}
+          className="w-full min-h-[48px] rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-xs active:scale-[0.99] transition-colors disabled:opacity-60 whitespace-nowrap"
+        >
+          {creating ? (
+            <Loader2 className="w-4 h-4 animate-spin" />
+          ) : (
+            <FilePlus2 className="w-4 h-4" />
+          )}
+          <span>{language === 'bn' ? 'ফাঁকা পিডিএফ তৈরি করুন' : 'Create blank PDF'}</span>
+        </button>
       </section>
+    </div>
+  );
 
-      {/* Primary Gradient CTA */}
-      <button
-        onClick={handleBlankSubmit}
-        disabled={creating}
-        className="w-full min-h-[52px] rounded-full bg-gradient-to-r from-[#3B82F6] to-[#06B6D4] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-xl shadow-blue-500/25 active:scale-[0.99] transition-transform disabled:opacity-60"
-      >
-        {creating ? (
-          <Loader2 className="w-5 h-5 animate-spin" />
-        ) : (
-          <FilePlus2 className="w-5 h-5" />
-        )}
-        <span>{language === 'bn' ? 'ফাঁকা পিডিএফ তৈরি করুন' : 'Create blank PDF'}</span>
-      </button>
-
-      {/* Word-Style Document Templates */}
-      <section className="space-y-3 pt-2">
+  const templatesAndDrafts = (
+    <div className="space-y-5">
+      <section className="space-y-2.5">
         <div className="flex items-center justify-between">
           <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
             {t.creator.templates}
           </h3>
           <button
             onClick={() => onOpenWorkspace({ type: 'wordCreator' })}
-            className="text-xs font-semibold text-[#3B82F6]"
+            className="text-xs font-semibold text-[#2563EB] dark:text-[#60A5FA] hover:underline whitespace-nowrap"
           >
             {language === 'bn' ? 'খালি ওয়ার্ড ডক' : 'Blank Word Doc'}
           </button>
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        <div
+          className={`grid gap-2.5 ${
+            isDesktopMode ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-3'
+          }`}
+        >
           {TEMPLATES.map((tpl) => (
             <button
               key={tpl.id}
               onClick={() => onStartFromTemplate(tpl.html)}
-              className="p-4 rounded-2xl bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] hover:border-[#3B82F6]/50 text-left space-y-1.5 active:scale-[0.99]"
+              className="p-3.5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-[#1E293B] hover:border-[#2563EB]/45 text-left space-y-1 active:scale-[0.99] transition-colors"
             >
               <p className="text-sm font-bold text-slate-900 dark:text-white">
                 {tpl.title[language]}
@@ -331,9 +330,8 @@ export const CreateTab: React.FC<CreateTabProps> = ({
         </div>
       </section>
 
-      {/* Saved Editable Drafts */}
       {createdDrafts.length > 0 && (
-        <section className="space-y-3">
+        <section className="space-y-2.5">
           <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
             {language === 'bn' ? 'সংরক্ষিত ড্রাফট' : 'Editable Drafts'}
           </h3>
@@ -342,25 +340,59 @@ export const CreateTab: React.FC<CreateTabProps> = ({
               <button
                 key={d.id}
                 onClick={() => onOpenWorkspace({ type: 'wordCreator', docId: d.id })}
-                className="w-full flex items-center justify-between p-3.5 rounded-2xl bg-white dark:bg-[#121929] border border-slate-200 dark:border-[#1E293B] text-left"
+                className="w-full flex items-center justify-between p-3.5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-[#1E293B] hover:border-[#2563EB]/45 text-left transition-colors"
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  <Camera className="hidden" />
-                  <FileText className="w-5 h-5 text-[#3B82F6] shrink-0" />
+                  <FileText className="w-4 h-4 text-[#2563EB] dark:text-[#60A5FA] shrink-0" />
                   <div className="min-w-0">
-                    <p className="text-sm font-semibold truncate">{d.name}</p>
+                    <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                      {d.name}
+                    </p>
                     <p className="text-xs text-slate-500 font-mono-nums">
                       {formatBytes(d.sizeBytes)} · {new Date(d.updatedAt).toLocaleDateString()}
                     </p>
                   </div>
                 </div>
-                <span className="text-xs font-semibold text-[#3B82F6] shrink-0 ml-2">
+                <span className="text-xs font-semibold text-[#2563EB] dark:text-[#60A5FA] shrink-0 ml-2 whitespace-nowrap">
                   {language === 'bn' ? 'ড্রাফট এডিট' : 'Edit Draft'}
                 </span>
               </button>
             ))}
           </div>
         </section>
+      )}
+    </div>
+  );
+
+  return (
+    <div
+      className={`space-y-5 pb-8 mx-auto ${
+        isDesktopMode ? 'max-w-5xl' : isTabletMode ? 'max-w-4xl' : 'max-w-xl'
+      }`}
+    >
+      <div>
+        <h1 className="font-display text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white">
+          {t.nav.create}
+        </h1>
+        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+          {language === 'bn' ? 'নতুন কিছু তৈরি শুরু করুন' : 'Start a new PDF, Word document, or scan'}
+        </p>
+      </div>
+
+      {isDesktopMode ? (
+        <div className="grid grid-cols-[1.15fr_0.85fr] gap-6 items-start">
+          {blankPdfBuilder}
+          <div className="space-y-5">
+            {quickCreateCards}
+            {templatesAndDrafts}
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-5">
+          {quickCreateCards}
+          {blankPdfBuilder}
+          {templatesAndDrafts}
+        </div>
       )}
     </div>
   );

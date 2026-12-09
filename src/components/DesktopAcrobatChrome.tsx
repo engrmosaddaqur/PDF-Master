@@ -29,6 +29,8 @@ import {
   LayoutGrid,
   Lock,
   Maximize2,
+  Monitor,
+  MonitorSmartphone,
   Moon,
   PanelLeft,
   PanelRight,
@@ -45,8 +47,10 @@ import {
   Search,
   Settings as SettingsIcon,
   Share2,
+  Smartphone,
   Stamp,
   Sun,
+  Tablet,
   Terminal,
   Trash2,
   Unlock,
@@ -62,6 +66,7 @@ import type {
   NavTab,
   ThemeMode,
 } from '../types';
+import { useUiMode } from '../hooks/useUiMode';
 import {
   dispatchWorkspaceCommand,
   getDesktopBridge,
@@ -147,6 +152,7 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
 }) => {
   const isBn = language === 'bn';
   const bridge = getDesktopBridge();
+  const { selectedUiMode, isDesktopMode, setUiMode } = useUiMode();
   const [openMenu, setOpenMenu] = useState<MenuKey | null>(null);
   const [openSubmenuId, setOpenSubmenuId] = useState<string | null>(null);
   const [focusedItemIdx, setFocusedItemIdx] = useState<number>(-1);
@@ -552,6 +558,35 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
           checked: theme === 'auto',
           onClick: () => onSetTheme('auto'),
         },
+        { id: 'div-v2b', divider: true },
+        {
+          id: 'ui-auto',
+          label: isBn ? 'লেআউট: অটো (রেসপনসিভ)' : 'Layout: Auto (Responsive)',
+          icon: <MonitorSmartphone className="w-3.5 h-3.5" />,
+          checked: selectedUiMode === 'auto',
+          onClick: () => setUiMode('auto'),
+        },
+        {
+          id: 'ui-desktop',
+          label: isBn ? 'লেআউট: ডেস্কটপ মোড' : 'Layout: Desktop Mode',
+          icon: <Monitor className="w-3.5 h-3.5" />,
+          checked: selectedUiMode === 'desktop',
+          onClick: () => setUiMode('desktop'),
+        },
+        {
+          id: 'ui-tablet',
+          label: isBn ? 'লেআউট: ট্যাবলেট মোড' : 'Layout: Tablet Mode',
+          icon: <Tablet className="w-3.5 h-3.5" />,
+          checked: selectedUiMode === 'tablet',
+          onClick: () => setUiMode('tablet'),
+        },
+        {
+          id: 'ui-mobile',
+          label: isBn ? 'লেআউট: মোবাইল মোড' : 'Layout: Mobile Mode',
+          icon: <Smartphone className="w-3.5 h-3.5" />,
+          checked: selectedUiMode === 'mobile',
+          onClick: () => setUiMode('mobile'),
+        },
         { id: 'div-v3', divider: true },
         {
           id: 'fullscreen',
@@ -884,15 +919,15 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
     return null;
   };
 
+  if (!isDesktopMode) return null;
+
   return (
     <div
       ref={menuContainerRef}
-      className={`${
-        isDesktopApp ? 'flex' : 'hidden md:flex'
-      } fixed top-0 left-0 right-0 z-[70] flex-col select-none shadow-xs`}
+      className="flex fixed top-0 left-0 right-0 z-[70] flex-col select-none shadow-xs"
     >
       {/* 1. Custom Adobe Acrobat-Style Window Title & Multi-Document Tab Bar (36px) */}
-      <div className="pm-drag-region h-[36px] flex items-center justify-between bg-[#E5E9F0] dark:bg-[#141820] border-b border-slate-300/80 dark:border-[#242A36] pl-2.5 pr-0">
+      <div className="pm-drag-region h-[36px] flex items-center justify-between gap-2 overflow-hidden bg-[#E5E9F0] dark:bg-[#141820] border-b border-slate-300/80 dark:border-[#242A36] pl-2.5 pr-0">
         {/* Left: Acrobat Brand Mark + Quick Access Toolbar */}
         <div className="pm-no-drag flex items-center gap-1.5 shrink-0">
           <button
@@ -1072,7 +1107,7 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
         </div>
 
         {/* Right: Quick Controls + Native Windows Caption Buttons */}
-        <div className="pm-no-drag flex items-center h-full shrink-0">
+        <div className="pm-no-drag flex items-center h-full shrink-0 bg-[#E5E9F0] dark:bg-[#141820] pl-1">
           <div className="flex items-center gap-0.5 pr-1.5">
             <button
               type="button"
@@ -1187,7 +1222,7 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
                     if (openMenu && openMenu !== key) setOpenMenu(key);
                   }}
                   aria-expanded={isActive}
-                  className={`h-[22px] px-2.5 rounded-[4px] text-[12px] font-medium transition-colors whitespace-nowrap ${
+                  className={`h-[22px] px-1.5 sm:px-2.5 rounded-[4px] text-[12px] font-medium transition-colors whitespace-nowrap ${
                     isActive
                       ? 'bg-[#2563EB]/12 text-[#1D4ED8] dark:bg-[#3B82F6]/20 dark:text-white'
                       : 'text-slate-700 dark:text-slate-200 hover:bg-black/6 dark:hover:bg-white/8'

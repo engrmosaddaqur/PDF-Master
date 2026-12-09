@@ -25,17 +25,17 @@
     scroll-behavior: auto;
   }
 
-  /* Reserve top & bottom space for Adobe-style Desktop Title/Menu Bar + Status Bar */
-  html.pm-electron-shell {
+  /* Reserve top & bottom space for Desktop Title/Menu Bar + Status Bar strictly in Desktop Mode */
+  html.pm-mode-desktop,
+  html.pm-electron-shell.pm-mode-desktop {
     --pm-desktop-top: 64px;
     --pm-desktop-bottom: 24px;
   }
 
-  @media (min-width: 768px) {
-    html.pm-desktop-chrome {
-      --pm-desktop-top: 64px;
-      --pm-desktop-bottom: 24px;
-    }
+  html.pm-mode-tablet,
+  html.pm-mode-mobile {
+    --pm-desktop-top: 0px;
+    --pm-desktop-bottom: 0px;
   }
 
   input[type="range"] {
@@ -44,6 +44,7 @@
 
   h1, h2, h3, .font-display {
     font-family: var(--font-display);
+    text-wrap: balance;
   }
 
   .font-mono-nums {

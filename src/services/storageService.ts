@@ -27,6 +27,7 @@ const SEEDED_FLAG = 'pdf_master_seeded_v1';
 export const DEFAULT_SETTINGS: AppSettings = {
   language: 'en',
   theme: 'dark',
+  uiMode: 'auto',
   defaultViewMode: 'continuous',
   defaultPageSize: 'A4',
   defaultFont: 'DM Sans',

@@ -2,24 +2,19 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
-  ArrowUpDown,
   Bookmark,
   Check,
-  CheckSquare,
-  Columns2,
   CopyPlus,
   Crop,
   FilePlus2,
   GripVertical,
   Hash,
   ImagePlus,
-  Layers,
   Loader2,
   MoreVertical,
   MoveRight,
   RotateCcw,
   RotateCw,
-  Rows3,
   Scissors,
   SlidersHorizontal,
   Square,
@@ -305,15 +300,15 @@ export interface ViewerThumbnailPanelProps {
   bookmarks: number[];
   selectedPages: number[];
   selectionMode: boolean;
-  thumbColumns: 1 | 2 | 3;
+  thumbColumns?: 1 | 2 | 3;
   busy: boolean;
   language: AppLanguage;
   compact?: boolean;
   onJumpToPage: (page: number) => void;
-  onToggleSelectionMode: () => void;
+  onToggleSelectionMode?: () => void;
   onTogglePageSelected: (page: number, shiftKey: boolean) => void;
   onSelectPreset: (preset: 'all' | 'none' | 'current' | 'odd' | 'even') => void;
-  onChangeColumns: (cols: 1 | 2) => void;
+  onChangeColumns?: (cols: 1 | 2) => void;
   onOpenInsertModal: (
     mode: 'blank' | 'pdf' | 'image',
     anchorPage: number,
@@ -326,12 +321,12 @@ export interface ViewerThumbnailPanelProps {
   onReorderDragDrop: (fromPage: number, toPage: number, insertAfter: boolean) => void;
   onMoveSinglePage: (fromPage: number, direction: 'up' | 'down') => void;
   onOpenMoveToModal: (pages: number[]) => void;
-  onReversePages: () => void;
+  onReversePages?: () => void;
   onCropPage: (page: number) => void;
   onToggleBookmarkPage: (page: number) => void;
   onOpenBatesModal: () => void;
   onOpenSplitByMbModal: () => void;
-  onOpenFullOrganizer: () => void;
+  onOpenFullOrganizer?: () => void;
 }
 
 export const ViewerThumbnailPanel: React.FC<ViewerThumbnailPanelProps> = ({
@@ -342,15 +337,11 @@ export const ViewerThumbnailPanel: React.FC<ViewerThumbnailPanelProps> = ({
   bookmarks,
   selectedPages,
   selectionMode,
-  thumbColumns,
   busy,
   language,
-  compact = false,
   onJumpToPage,
-  onToggleSelectionMode,
   onTogglePageSelected,
   onSelectPreset,
-  onChangeColumns,
   onOpenInsertModal,
   onRotatePages,
   onRequestDeletePages,
@@ -359,32 +350,27 @@ export const ViewerThumbnailPanel: React.FC<ViewerThumbnailPanelProps> = ({
   onReorderDragDrop,
   onMoveSinglePage,
   onOpenMoveToModal,
-  onReversePages,
   onCropPage,
   onToggleBookmarkPage,
   onOpenBatesModal,
   onOpenSplitByMbModal,
-  onOpenFullOrganizer,
 }) => {
-  const [openDropdown, setOpenDropdown] = useState<'select' | 'organize' | null>(null);
   const [contextMenu, setContextMenu] = useState<ThumbContextMenuState | null>(null);
   const [dragFromPage, setDragFromPage] = useState<number | null>(null);
   const [dropTarget, setDropTarget] = useState<{ page: number; insertAfter: boolean } | null>(null);
 
   const selectedSet = React.useMemo(() => new Set(selectedPages), [selectedPages]);
-  const effectiveTargetPages = selectedPages.length > 0 ? selectedPages : [currentPage];
 
   useEffect(() => {
-    if (!contextMenu && !openDropdown) return;
+    if (!contextMenu) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setContextMenu(null);
-        setOpenDropdown(null);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [contextMenu, openDropdown]);
+  }, [contextMenu]);
 
   const handleTileClick = React.useCallback(
     (pageNumber: number, e: React.MouseEvent<HTMLDivElement>) => {
@@ -398,7 +384,6 @@ export const ViewerThumbnailPanel: React.FC<ViewerThumbnailPanelProps> = ({
   );
 
   const handleOpenMenu = React.useCallback((pageNumber: number, clientX: number, clientY: number) => {
-    setOpenDropdown(null);
     const menuW = 232;
     const menuH = 490;
     const x = Math.max(8, Math.min(clientX, window.innerWidth - menuW - 8));
@@ -439,347 +424,37 @@ export const ViewerThumbnailPanel: React.FC<ViewerThumbnailPanelProps> = ({
       ? selectedPages
       : [ctxPage];
 
-  const gridClass =
-    thumbColumns === 3
-      ? 'grid-cols-3 gap-2'
-      : thumbColumns === 1
-      ? 'grid-cols-1 gap-2.5'
-      : 'grid-cols-2 gap-2';
-
   return (
     <div className="flex flex-col flex-1 min-h-0 relative">
-      {/* Page Customization Toolbar */}
-      <div className="px-2 py-2 border-b border-slate-200 dark:border-[#252D3B] bg-white/80 dark:bg-[#171C26] space-y-1.5 shrink-0">
-        {/* Top Row: Selection Controls + Layout Switch */}
-        <div className="flex items-center justify-between gap-1">
-          <div className="flex items-center gap-1 min-w-0">
-            <button
-              type="button"
-              onClick={onToggleSelectionMode}
-              title={language === 'bn' ? 'একাধিক পৃষ্ঠা নির্বাচন' : 'Toggle multi-select mode'}
-              className={`h-7 px-2 rounded-md text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors ${
-                selectionMode
-                  ? 'bg-[#2563EB] text-white'
-                  : 'bg-slate-100 dark:bg-[#222938] text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-[#2A3346]'
-              }`}
-            >
-              <CheckSquare className="w-3.5 h-3.5" />
-              <span>{language === 'bn' ? 'সিলেক্ট' : 'Select'}</span>
-            </button>
-
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => setOpenDropdown((v) => (v === 'select' ? null : 'select'))}
-                className="h-7 px-1.5 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-[#222938] text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-[#2A3346] whitespace-nowrap shrink-0"
-              >
-                {language === 'bn' ? 'বাছাই ▾' : 'Pick ▾'}
-              </button>
-              {openDropdown === 'select' && (
-                <>
-                  <div
-                    className="fixed inset-0 z-30"
-                    onClick={() => setOpenDropdown(null)}
-                  />
-                  <div className="absolute left-0 top-8 z-40 w-40 rounded-lg bg-white dark:bg-[#1E2430] border border-slate-200 dark:border-[#323B4D] shadow-xl py-1 text-[11.5px]">
-                    {(
-                      [
-                        { id: 'all', label: language === 'bn' ? `সব পৃষ্ঠা (${pageCount})` : `All Pages (${pageCount})` },
-                        { id: 'current', label: language === 'bn' ? `বর্তমান পৃষ্ঠা (${currentPage})` : `Current Page (${currentPage})` },
-                        { id: 'odd', label: language === 'bn' ? 'বিজোড় পৃষ্ঠা (১, ৩...)' : 'Odd Pages (1, 3...)' },
-                        { id: 'even', label: language === 'bn' ? 'জোড় পৃষ্ঠা (২, ৪...)' : 'Even Pages (2, 4...)' },
-                        { id: 'none', label: language === 'bn' ? 'সিলেকশন বাতিল' : 'Clear Selection' },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => {
-                          onSelectPreset(opt.id);
-                          setOpenDropdown(null);
-                        }}
-                        className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200"
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </>
-              )}
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1 shrink-0">
-            <div className="relative">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => setOpenDropdown((v) => (v === 'organize' ? null : 'organize'))}
-                title={language === 'bn' ? 'আরও অর্গানাইজ টুলস' : 'More Organize Tools'}
-                aria-label="More organize tools"
-                className="h-7 px-1.5 rounded-md bg-slate-100 dark:bg-[#222938] hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-1 text-[11px] font-medium transition-colors disabled:opacity-40"
-              >
-                <Layers className="w-3 h-3" />
-                <span>{language === 'bn' ? 'আরও ▾' : 'More ▾'}</span>
-              </button>
-              {openDropdown === 'organize' && (
-                <>
-                  <div className="fixed inset-0 z-30" onClick={() => setOpenDropdown(null)} />
-                  <div className="absolute right-0 top-8 z-40 w-48 rounded-lg bg-white dark:bg-[#1E2430] border border-slate-200 dark:border-[#323B4D] shadow-xl py-1 text-[11.5px]">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpenDropdown(null);
-                        onOpenInsertModal('image', effectiveTargetPages[effectiveTargetPages.length - 1], 'after');
-                      }}
-                      className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2"
-                    >
-                      <ImagePlus className="w-3.5 h-3.5" />
-                      <span>{language === 'bn' ? 'ছবি থেকে পৃষ্ঠা যোগ...' : 'Insert Image(s)...'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={pageCount <= 1}
-                      onClick={() => {
-                        setOpenDropdown(null);
-                        onOpenMoveToModal(effectiveTargetPages);
-                      }}
-                      className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2 disabled:opacity-40"
-                    >
-                      <MoveRight className="w-3.5 h-3.5" />
-                      <span>{language === 'bn' ? 'নির্দিষ্ট নম্বরে সরান...' : 'Move to Page #...'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpenDropdown(null);
-                        onRotatePages(effectiveTargetPages, -90);
-                      }}
-                      className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      <span>{language === 'bn' ? 'বামে ৯০° ঘোরান' : 'Rotate 90° CCW'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpenDropdown(null);
-                        onCropPage(effectiveTargetPages[0]);
-                      }}
-                      className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2"
-                    >
-                      <Crop className="w-3.5 h-3.5" />
-                      <span>{language === 'bn' ? 'পৃষ্ঠা ক্রপ করুন...' : 'Crop Page...'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={pageCount <= 1}
-                      onClick={() => {
-                        setOpenDropdown(null);
-                        onReversePages();
-                      }}
-                      className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center gap-2 disabled:opacity-40"
-                    >
-                      <ArrowUpDown className="w-3.5 h-3.5" />
-                      <span>{language === 'bn' ? 'সব পৃষ্ঠা উল্টে সাজান' : 'Reverse Page Order'}</span>
-                    </button>
-                    <div className="my-1 border-t border-slate-200 dark:border-[#2C3546]" />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpenDropdown(null);
-                        onOpenFullOrganizer();
-                      }}
-                      className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white text-[#2563EB] dark:text-cyan-400 font-semibold flex items-center gap-2"
-                    >
-                      <Layers className="w-3.5 h-3.5" />
-                      <span>{language === 'bn' ? 'ফুল পেজ অর্গানাইজার' : 'Full Page Organizer'}</span>
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
-
-            {!compact && (
-              <div className="flex items-center gap-0.5 p-0.5 rounded-md bg-slate-100 dark:bg-[#222938] shrink-0">
-                <button
-                  type="button"
-                  onClick={() => onChangeColumns(1)}
-                  title={language === 'bn' ? 'বড় থাম্বনেইল' : 'Large 1-column thumbnails'}
-                  aria-label="1 column thumbnails"
-                  className={`w-6 h-6 rounded flex items-center justify-center ${
-                    thumbColumns === 1
-                      ? 'bg-white dark:bg-[#313B4F] text-[#2563EB] dark:text-cyan-400 shadow-xs'
-                      : 'text-slate-500 dark:text-slate-400'
-                  }`}
-                >
-                  <Rows3 className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onChangeColumns(2)}
-                  title={language === 'bn' ? '২-কলাম গ্রিড' : 'Compact 2-column thumbnails'}
-                  aria-label="2 column thumbnails"
-                  className={`w-6 h-6 rounded flex items-center justify-center ${
-                    thumbColumns === 2
-                      ? 'bg-white dark:bg-[#313B4F] text-[#2563EB] dark:text-cyan-400 shadow-xs'
-                      : 'text-slate-500 dark:text-slate-400'
-                  }`}
-                >
-                  <Columns2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* All 8 Organizer Control Tools: Blank Page | Insert PDF | Rotate | Duplicate | Extract | Bates Stamp | Split by MB | Delete */}
-        <div className="grid grid-cols-4 gap-1">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() =>
-              onOpenInsertModal('blank', effectiveTargetPages[effectiveTargetPages.length - 1], 'after')
-            }
-            title={language === 'bn' ? 'খালি পৃষ্ঠা যোগ করুন' : 'Blank Page'}
-            className="h-7 px-1 rounded-md bg-slate-100 dark:bg-[#222938] hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1 text-[10px] font-semibold transition-colors disabled:opacity-40 whitespace-nowrap"
-          >
-            <FilePlus2 className="w-3 h-3 shrink-0" />
-            <span className="truncate">{language === 'bn' ? 'খালি' : 'Blank'}</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() =>
-              onOpenInsertModal('pdf', effectiveTargetPages[effectiveTargetPages.length - 1], 'after')
-            }
-            title={language === 'bn' ? 'অন্য পিডিএফ থেকে পেজ' : 'Insert PDF'}
-            className="h-7 px-1 rounded-md bg-slate-100 dark:bg-[#222938] hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1 text-[10px] font-semibold transition-colors disabled:opacity-40 whitespace-nowrap"
-          >
-            <ImagePlus className="w-3 h-3 shrink-0" />
-            <span className="truncate">{language === 'bn' ? 'পিডিএফ' : 'Insert'}</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => onRotatePages(effectiveTargetPages, 90)}
-            title={
-              selectedPages.length > 0
-                ? language === 'bn'
-                  ? `নির্বাচিত ${selectedPages.length}টি পৃষ্ঠা ঘোরান`
-                  : `Rotate ${selectedPages.length} selected page(s) 90° CW`
-                : language === 'bn'
-                ? `পৃষ্ঠা ${currentPage} ঘোরান (৯০°)`
-                : `Rotate page ${currentPage} 90° CW`
-            }
-            className="h-7 px-1 rounded-md bg-slate-100 dark:bg-[#222938] hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1 text-[10px] font-semibold transition-colors disabled:opacity-40 whitespace-nowrap"
-          >
-            <RotateCw className="w-3 h-3 shrink-0" />
-            <span className="truncate">{language === 'bn' ? 'ঘোরান' : 'Rotate'}</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => onDuplicatePages(effectiveTargetPages)}
-            title={language === 'bn' ? 'পৃষ্ঠা ডুপ্লিকেট করুন' : 'Duplicate'}
-            className="h-7 px-1 rounded-md bg-slate-100 dark:bg-[#222938] hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1 text-[10px] font-semibold transition-colors disabled:opacity-40 whitespace-nowrap"
-          >
-            <CopyPlus className="w-3 h-3 shrink-0" />
-            <span className="truncate">{language === 'bn' ? 'কপি' : 'Dup'}</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => onOpenExtractModal(effectiveTargetPages)}
-            title={language === 'bn' ? 'পৃষ্ঠা এক্সট্র্যাক্ট করুন' : 'Extract'}
-            className="h-7 px-1 rounded-md bg-slate-100 dark:bg-[#222938] hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1 text-[10px] font-semibold transition-colors disabled:opacity-40 whitespace-nowrap"
-          >
-            <Scissors className="w-3 h-3 shrink-0" />
-            <span className="truncate">{language === 'bn' ? 'আলাদা' : 'Extract'}</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={busy}
-            onClick={onOpenBatesModal}
-            title={language === 'bn' ? 'বেটস নম্বর স্ট্যাম্প' : 'Bates Stamp'}
-            className="h-7 px-1 rounded-md bg-slate-100 dark:bg-[#222938] hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1 text-[10px] font-semibold transition-colors disabled:opacity-40 whitespace-nowrap"
-          >
-            <Hash className="w-3 h-3 shrink-0" />
-            <span className="truncate">{language === 'bn' ? 'বেটস' : 'Bates'}</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={busy}
-            onClick={onOpenSplitByMbModal}
-            title={language === 'bn' ? 'সাইজ অনুযায়ী ভাগ করুন' : 'Split by MB'}
-            className="h-7 px-1 rounded-md bg-slate-100 dark:bg-[#222938] hover:bg-[#2563EB] hover:text-white text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1 text-[10px] font-semibold transition-colors disabled:opacity-40 whitespace-nowrap"
-          >
-            <SlidersHorizontal className="w-3 h-3 shrink-0" />
-            <span className="truncate">{language === 'bn' ? 'স্প্লিট' : 'Split'}</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={busy || pageCount <= 1}
-            onClick={() => onRequestDeletePages(effectiveTargetPages)}
-            title={
-              pageCount <= 1
-                ? language === 'bn'
-                  ? 'একমাত্র পৃষ্ঠা মোছা যাবে না'
-                  : 'Cannot delete the only page'
-                : language === 'bn'
-                ? 'পৃষ্ঠা মুছুন'
-                : 'Delete'
-            }
-            className="h-7 px-1 rounded-md bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-600 hover:text-white text-rose-600 dark:text-rose-400 flex items-center justify-center gap-1 text-[10px] font-semibold transition-colors disabled:opacity-35 whitespace-nowrap"
-          >
-            <Trash2 className="w-3 h-3 shrink-0" />
-            <span className="truncate">{language === 'bn' ? 'মুছুন' : 'Delete'}</span>
-          </button>
-        </div>
-
-        {/* Selection Summary / Drag Hint */}
-        {selectedPages.length > 0 ? (
-          <div className="flex items-center justify-between gap-1 pt-0.5 text-[11px] text-[#2563EB] dark:text-cyan-400 font-medium">
-            <span className="truncate font-mono tabular-nums">
-              {language === 'bn'
-                ? `${selectedPages.length}টি পৃষ্ঠা নির্বাচিত`
-                : `${selectedPages.length} selected`}
-            </span>
-            <button
-              type="button"
-              onClick={() => onSelectPreset('none')}
-              className="text-[10.5px] text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white underline shrink-0"
-            >
-              {language === 'bn' ? 'বাতিল' : 'Clear'}
-            </button>
-          </div>
-        ) : (
-          <p className="text-[10px] text-slate-400 dark:text-slate-500 truncate">
+      {/* Selection count bar (only shown when pages are multi-selected via Shift/Ctrl) */}
+      {selectedPages.length > 0 && (
+        <div className="px-2.5 py-1.5 border-b border-slate-200 dark:border-[#252D3B] bg-[#2563EB]/8 flex items-center justify-between gap-1 text-[11px] text-[#2563EB] dark:text-cyan-400 font-medium shrink-0">
+          <span className="truncate font-mono tabular-nums">
             {language === 'bn'
-              ? 'ডান-ক্লিক করলে সব কন্ট্রোল টুলস পাবেন · ড্র্যাগ করে সাজান'
-              : 'Right-click thumbnail for Control Tools · Drag to reorder'}
-          </p>
-        )}
-      </div>
+              ? `${selectedPages.length}টি নির্বাচিত`
+              : `${selectedPages.length} selected`}
+          </span>
+          <button
+            type="button"
+            onClick={() => onSelectPreset('none')}
+            className="text-[10.5px] text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white underline shrink-0"
+          >
+            {language === 'bn' ? 'বাতিল' : 'Clear'}
+          </button>
+        </div>
+      )}
 
       {/* Busy Overlay Strip */}
       {busy && (
         <div className="px-2.5 py-1.5 bg-[#2563EB]/10 border-b border-[#2563EB]/20 flex items-center gap-2 text-[11px] font-medium text-[#2563EB] dark:text-cyan-300 shrink-0">
           <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
           <span className="truncate">
-            {language === 'bn' ? 'পৃষ্ঠা আপডেট হচ্ছে...' : 'Updating PDF pages...'}
+            {language === 'bn' ? 'আপডেট হচ্ছে...' : 'Updating...'}
           </span>
         </div>
       )}
 
-      {/* Thumbnail Grid */}
+      {/* Single-Column Thumbnail List */}
       <div
         className="flex-1 overflow-y-auto p-2.5"
         onContextMenu={(e) => {
@@ -787,7 +462,7 @@ export const ViewerThumbnailPanel: React.FC<ViewerThumbnailPanelProps> = ({
           handleOpenMenu(currentPage, e.clientX, e.clientY);
         }}
       >
-        <div className={`grid ${gridClass}`}>
+        <div className="grid grid-cols-1 gap-2.5">
           {Array.from({ length: pageCount }, (_, i) => i + 1).map((pNum) => (
             <ThumbGridTile
               key={pNum}
@@ -799,7 +474,7 @@ export const ViewerThumbnailPanel: React.FC<ViewerThumbnailPanelProps> = ({
               isSelected={selectedSet.has(pNum)}
               selectionMode={selectionMode}
               isBookmarked={bookmarks.includes(pNum)}
-              largePreview={thumbColumns === 1}
+              largePreview
               isDropBefore={
                 Boolean(dropTarget && dropTarget.page === pNum && !dropTarget.insertAfter && dragFromPage !== pNum)
               }
