@@ -275,11 +275,6 @@ export const EditorLayerPanel: React.FC<EditorLayerPanelProps> = ({
     [selectedElements]
   );
 
-  // Combined visual slot keys so users can drag within OR across Front/Behind sections smoothly
-  type VisualSlot =
-    | { type: 'section'; section: 'front' | 'behind' }
-    | { type: 'item'; section: 'front' | 'behind'; entry: UnifiedOverlayItem; key: string };
-
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const sectionRefs = useRef<{ front: HTMLDivElement | null; behind: HTMLDivElement | null }>({
     front: null,

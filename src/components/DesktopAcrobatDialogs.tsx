@@ -1,23 +1,30 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  BookOpen,
   Camera,
+  Check,
   CheckCircle2,
+  Copy,
   CornerDownLeft,
   Crop,
   Edit3,
+  Eraser,
   FileSpreadsheet,
   FileText,
   Gauge,
   GitCompare,
+  Hash,
   Image as ImageIcon,
   Info,
   Keyboard,
   Layers,
   Lock,
+  Presentation,
   RotateCw,
   ScanText,
   Scissors,
   Search,
+  ShieldAlert,
   ShieldCheck,
   Stamp,
   Unlock,
@@ -25,6 +32,7 @@ import {
 } from 'lucide-react';
 import type { ActiveWorkspace, AppLanguage, DocumentRecord } from '../types';
 import { formatBytes } from '../services/storageService';
+import { computeSha256Hex } from '../services/pdfEngine';
 
 interface ShortcutsModalProps {
   open: boolean;
@@ -262,8 +270,57 @@ export const DesktopDocumentPropertiesModal: React.FC<DocumentPropertiesModalPro
   pageHeightPt = 842,
   onClose,
 }) => {
+  const [liveHash, setLiveHash] = useState<string | null>(null);
+  const [hashChecking, setHashChecking] = useState(false);
+  const [copiedHash, setCopiedHash] = useState(false);
+
+  useEffect(() => {
+    if (!open || !doc || doc.isVaultLocked) {
+      setLiveHash(null);
+      setHashChecking(false);
+      return;
+    }
+    let cancelled = false;
+    setHashChecking(true);
+    setCopiedHash(false);
+    computeSha256Hex(doc.pdfBytes)
+      .then((hex) => {
+        if (!cancelled) {
+          setLiveHash(hex);
+          setHashChecking(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLiveHash(null);
+          setHashChecking(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, doc]);
+
   if (!open || !doc) return null;
   const isBn = language === 'bn';
+
+  const sealStatus: 'none' | 'checking' | 'verified' | 'tampered' = !doc.sha256Seal
+    ? 'none'
+    : hashChecking
+    ? 'checking'
+    : liveHash && liveHash === doc.sha256Seal
+    ? 'verified'
+    : 'tampered';
+
+  const displayHash = liveHash || doc.sha256Seal || null;
+
+  const handleCopyHash = () => {
+    if (!displayHash) return;
+    navigator.clipboard?.writeText(displayHash).then(() => {
+      setCopiedHash(true);
+      setTimeout(() => setCopiedHash(false), 1800);
+    }).catch(() => {});
+  };
 
   const mmW = Math.round((pageWidthPt * 25.4) / 72);
   const mmH = Math.round((pageHeightPt * 25.4) / 72);
@@ -350,24 +407,65 @@ export const DesktopDocumentPropertiesModal: React.FC<DocumentPropertiesModalPro
             ))}
           </div>
 
-          <div className="p-3 rounded-lg bg-emerald-500/8 border border-emerald-500/25 flex items-start gap-2.5 text-xs">
-            <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
-            <div className="space-y-0.5 min-w-0">
-              <div className="font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
-                <span>
-                  {doc.isVaultLocked
-                    ? isBn
-                      ? 'ভল্ট পাসওয়ার্ড এনক্রিপ্টেড'
-                      : 'Vault AES-GCM Encrypted'
-                    : isBn
-                    ? 'লোকাল অফলাইন ডকুমেন্ট'
-                    : 'Local Offline PDF Document'}
-                </span>
-                {doc.sha256Seal && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />}
+          <div
+            className={`p-3 rounded-lg border flex items-start gap-2.5 text-xs ${
+              sealStatus === 'tampered'
+                ? 'bg-rose-500/8 border-rose-500/35'
+                : 'bg-emerald-500/8 border-emerald-500/25'
+            }`}
+          >
+            {sealStatus === 'tampered' ? (
+              <ShieldAlert className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+            ) : (
+              <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+            )}
+            <div className="space-y-1.5 min-w-0 flex-1">
+              <div className="font-semibold text-slate-900 dark:text-white flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <span>
+                    {doc.isVaultLocked
+                      ? isBn
+                        ? 'ভল্ট পাসওয়ার্ড এনক্রিপ্টেড'
+                        : 'Vault AES-GCM Encrypted'
+                      : sealStatus === 'verified'
+                      ? isBn
+                        ? 'SHA-256 অখণ্ডতা যাচাইকৃত (অপরিবর্তিত)'
+                        : 'SHA-256 Integrity Verified (Unmodified)'
+                      : sealStatus === 'tampered'
+                      ? isBn
+                        ? 'হ্যাশ অমিল — স্বাক্ষরের পর পরিবর্তিত হয়েছে'
+                        : 'Hash Mismatch — File Modified Since Signature'
+                      : sealStatus === 'checking'
+                      ? isBn
+                        ? 'অখণ্ডতা যাচাই করা হচ্ছে...'
+                        : 'Verifying SHA-256 Integrity...'
+                      : isBn
+                      ? 'লোকাল অফলাইন ডকুমেন্ট'
+                      : 'Local Offline PDF Document'}
+                  </span>
+                  {sealStatus === 'verified' && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />}
+                </div>
+                {displayHash && (
+                  <button
+                    type="button"
+                    onClick={handleCopyHash}
+                    className="h-6 px-2 rounded border border-slate-200 dark:border-[#343E52] bg-white/80 dark:bg-[#1E2430] text-[10px] font-semibold flex items-center gap-1 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white shrink-0"
+                  >
+                    {copiedHash ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                    <span>{copiedHash ? (isBn ? 'কপি হয়েছে' : 'Copied') : 'Copy SHA-256'}</span>
+                  </button>
+                )}
               </div>
-              {doc.sha256Seal && (
-                <p className="text-[11px] font-mono-nums text-slate-500 dark:text-slate-400 break-all">
-                  SHA-256: {doc.sha256Seal}
+              {displayHash && (
+                <p className="text-[11px] font-mono-nums text-slate-600 dark:text-slate-300 break-all">
+                  {doc.sha256Seal ? (isBn ? 'নথিভুক্ত সিল: ' : 'Sealed Hash: ') : 'SHA-256: '}
+                  {displayHash}
+                </p>
+              )}
+              {sealStatus === 'tampered' && doc.sha256Seal && liveHash && (
+                <p className="text-[11px] font-mono-nums text-rose-600 dark:text-rose-400 break-all">
+                  {isBn ? 'বর্তমান হ্যাশ: ' : 'Current Hash: '}
+                  {liveHash}
                 </p>
               )}
             </div>
@@ -448,6 +546,20 @@ export const DesktopCommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         run: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'split' }),
       },
       {
+        id: 'cmd-split-size',
+        title: isBn ? 'ফাইল সাইজ অনুযায়ী বিভক্ত করুন' : 'Split PDF by Max File Size',
+        subtitle: isBn ? 'টুলস' : 'PDF Toolkit',
+        icon: <Scissors className="w-4 h-4 text-amber-500" />,
+        run: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'splitBySize' }),
+      },
+      {
+        id: 'cmd-nup',
+        title: isBn ? 'N-Up ও বুকলেট ইমপোজিশন' : 'N-Up & Booklet Imposition (2-Up / 4-Up)',
+        subtitle: isBn ? 'প্রিন্ট লেআউট' : 'Print Layout',
+        icon: <BookOpen className="w-4 h-4 text-blue-500" />,
+        run: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'nUpPrint' }),
+      },
+      {
         id: 'cmd-compress',
         title: isBn ? 'পিডিএফ সাইজ কমান (Compress)' : 'Compress PDF Size',
         subtitle: isBn ? 'টুলস' : 'PDF Toolkit',
@@ -473,14 +585,28 @@ export const DesktopCommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         title: isBn ? 'পিডিএফ থেকে ওয়ার্ড (.docx)' : 'Convert PDF to Word (.docx)',
         subtitle: isBn ? 'কনভার্টার' : 'Export Tool',
         icon: <FileText className="w-4 h-4 text-blue-600" />,
-        run: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'pdfToWord' }),
+        run: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'pdfToDocx' }),
       },
       {
         id: 'cmd-excel',
         title: isBn ? 'পিডিএফ থেকে এক্সেল (.xlsx)' : 'Convert PDF to Excel (.xlsx)',
         subtitle: isBn ? 'কনভার্টার' : 'Export Tool',
         icon: <FileSpreadsheet className="w-4 h-4 text-emerald-600" />,
-        run: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'pdfToExcel' }),
+        run: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'pdfToXlsx' }),
+      },
+      {
+        id: 'cmd-pptx',
+        title: isBn ? 'পিডিএফ থেকে পাওয়ারপয়েন্ট (.pptx)' : 'Convert PDF to PowerPoint (.pptx)',
+        subtitle: isBn ? 'কনভার্টার' : 'Export Tool',
+        icon: <Presentation className="w-4 h-4 text-orange-500" />,
+        run: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'pdfToPptx' }),
+      },
+      {
+        id: 'cmd-pdf-to-img',
+        title: isBn ? 'পিডিএফ থেকে ছবি (.png/.jpg)' : 'Export PDF Pages as Images',
+        subtitle: isBn ? 'কনভার্টার' : 'Export Tool',
+        icon: <ImageIcon className="w-4 h-4 text-purple-500" />,
+        run: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'extractImages' }),
       },
       {
         id: 'cmd-img',
@@ -511,6 +637,13 @@ export const DesktopCommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         run: () => onOpenWorkspace({ type: 'compare' }),
       },
       {
+        id: 'cmd-bates',
+        title: isBn ? 'বেটস নাম্বারিং (আইনি স্ট্যাম্প)' : 'Bates Numbering (Legal Indexing)',
+        subtitle: isBn ? 'আইনি টুল' : 'Legal Indexing',
+        icon: <Hash className="w-4 h-4 text-violet-500" />,
+        run: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'batesNumbering' }),
+      },
+      {
         id: 'cmd-watermark',
         title: isBn ? 'ওয়াটারমার্ক যোগ' : 'Add Watermark',
         subtitle: isBn ? 'টুলস' : 'PDF Toolkit',
@@ -518,18 +651,32 @@ export const DesktopCommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         run: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'watermark' }),
       },
       {
+        id: 'cmd-flatten',
+        title: isBn ? 'ফ্ল্যাটেন পিডিএফ (ফর্ম ও মন্তব্য)' : 'Flatten PDF Forms & Annotations',
+        subtitle: isBn ? 'ফাইনাল এক্সপোর্ট' : 'Final Export',
+        icon: <Layers className="w-4 h-4 text-amber-600" />,
+        run: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'flattenPdf' }),
+      },
+      {
+        id: 'cmd-sanitize',
+        title: isBn ? 'স্যানিটাইজ ও গোপন মেটাডেটা মুছুন' : 'Sanitize & Strip Hidden Metadata',
+        subtitle: isBn ? 'নিরাপত্তা' : 'Security',
+        icon: <Eraser className="w-4 h-4 text-rose-500" />,
+        run: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'sanitizePdf' }),
+      },
+      {
         id: 'cmd-protect',
         title: isBn ? 'পাসওয়ার্ড সুরক্ষা' : 'Protect PDF with Password',
         subtitle: isBn ? 'নিরাপত্তা' : 'Security',
         icon: <Lock className="w-4 h-4 text-slate-500" />,
-        run: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'protect' }),
+        run: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'protectVault' }),
       },
       {
         id: 'cmd-unlock',
         title: isBn ? 'পাসওয়ার্ড আনলক' : 'Unlock PDF Password',
         subtitle: isBn ? 'নিরাপত্তা' : 'Security',
         icon: <Unlock className="w-4 h-4 text-slate-500" />,
-        run: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'unlock' }),
+        run: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'unlockPdf' }),
       },
     ];
 

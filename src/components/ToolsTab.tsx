@@ -1,9 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import {
+  BookOpen,
   Camera,
   Combine,
   Crop,
   Edit3,
+  FileCheck2,
   FileSpreadsheet,
   FileText,
   GitCompare,
@@ -11,6 +13,7 @@ import {
   Image as ImageIcon,
   Info,
   LayoutGrid,
+  ListOrdered,
   Lock,
   Minimize2,
   PenTool,
@@ -20,6 +23,7 @@ import {
   ScanText,
   Scissors,
   Search,
+  ShieldAlert,
   Stamp,
   Type,
   Unlock,
@@ -113,6 +117,30 @@ export const ToolsTab: React.FC<ToolsTabProps> = ({
       onClick: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'pageSetup' }),
     },
     {
+      id: 'splitBySize',
+      name: language === 'bn' ? 'সাইজ অনুযায়ী ভাগ' : 'Split by File Size',
+      desc:
+        language === 'bn'
+          ? 'ইমেইল বা পোর্টাল সীমা (MB) অনুযায়ী ভাগ করুন'
+          : 'Auto-split PDF into ZIP parts under a MB limit',
+      group: 'organize',
+      icon: <Scissors className="w-5 h-5 text-orange-500" />,
+      iconBg: 'bg-orange-500/15',
+      onClick: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'splitBySize' }),
+    },
+    {
+      id: 'nUpPrint',
+      name: language === 'bn' ? 'এন-আপ ও বুকলেট প্রিন্ট' : 'N-Up & Booklet Print',
+      desc:
+        language === 'bn'
+          ? 'এক শিটে ২/৪ পৃষ্ঠা বা ভাঁজযোগ্য বুকলেট সাজান'
+          : '2-up, 4-up grids or saddle-stitch booklet sheets',
+      group: 'organize',
+      icon: <BookOpen className="w-5 h-5 text-indigo-400" />,
+      iconBg: 'bg-indigo-500/15',
+      onClick: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'nUpPrint' }),
+    },
+    {
       id: 'compare',
       name: language === 'bn' ? 'পিডিএফ তুলনা' : 'Compare PDFs',
       desc: language === 'bn' ? 'দুটি ফাইলের পার্থক্য দেখুন' : 'Spot differences between two files',
@@ -161,15 +189,39 @@ export const ToolsTab: React.FC<ToolsTabProps> = ({
     },
     {
       id: 'wordToPdf',
-      name: language === 'bn' ? 'ওয়ার্ড / এক্সেল / PPT → পিডিএফ' : 'Word / Excel / PPT to PDF',
+      name: language === 'bn' ? 'ওয়ার্ড (.DOCX) → পিডিএফ' : 'Word (.DOCX) to PDF',
       desc:
         language === 'bn'
-          ? 'অফিস ডকুমেন্ট (.docx, .xlsx, .pptx) পিডিএফ করুন'
-          : 'Convert Office files into paginated PDF',
+          ? 'ওয়ার্ড ও অফিস ডকুমেন্ট পিডিএফ করুন'
+          : 'Convert Word documents into paginated PDF',
+      group: 'convert',
+      icon: <FileText className="w-5 h-5 text-blue-500" />,
+      iconBg: 'bg-blue-500/15',
+      onClick: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'wordToPdf' }),
+    },
+    {
+      id: 'excelToPdf',
+      name: language === 'bn' ? 'এক্সেল (.XLSX) → পিডিএফ' : 'Excel (.XLSX) to PDF',
+      desc:
+        language === 'bn'
+          ? 'এক্সেল শিট ও CSV টেবিল পিডিএফ করুন'
+          : 'Turn spreadsheets & CSV tables into PDF',
+      group: 'convert',
+      icon: <FileSpreadsheet className="w-5 h-5 text-emerald-500" />,
+      iconBg: 'bg-emerald-500/15',
+      onClick: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'excelToPdf' }),
+    },
+    {
+      id: 'pptToPdf',
+      name: language === 'bn' ? 'পাওয়ারপয়েন্ট (.PPTX) → পিডিএফ' : 'PowerPoint (.PPTX) to PDF',
+      desc:
+        language === 'bn'
+          ? 'স্লাইড ডেক পিডিএফ ফাইলে রূপান্তর করুন'
+          : 'Convert .PPTX presentation decks to PDF',
       group: 'convert',
       icon: <Presentation className="w-5 h-5 text-rose-500" />,
       iconBg: 'bg-rose-500/15',
-      onClick: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'wordToPdf' }),
+      onClick: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'pptToPdf' }),
     },
     {
       id: 'compress',
@@ -260,6 +312,30 @@ export const ToolsTab: React.FC<ToolsTabProps> = ({
       iconBg: 'bg-[#2563EB]/15',
       onClick: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'headerFooter' }),
     },
+    {
+      id: 'batesNumbering',
+      name: language === 'bn' ? 'বেটস নম্বর (লিগ্যাল)' : 'Bates Numbering',
+      desc:
+        language === 'bn'
+          ? 'আইনি ও আর্কাইভ দলিলে ধারাবাহিক কোড বসান'
+          : 'Stamp sequential legal prefixes on pages',
+      group: 'edit',
+      icon: <ListOrdered className="w-5 h-5 text-indigo-500" />,
+      iconBg: 'bg-indigo-500/15',
+      onClick: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'batesNumbering' }),
+    },
+    {
+      id: 'flattenPdf',
+      name: language === 'bn' ? 'ফ্ল্যাটেন পিডিএফ' : 'Flatten PDF',
+      desc:
+        language === 'bn'
+          ? 'ফর্ম ফিল্ড, স্বাক্ষর ও টীকা স্থায়ী করুন'
+          : 'Lock interactive forms & markups permanently',
+      group: 'edit',
+      icon: <FileCheck2 className="w-5 h-5 text-emerald-500" />,
+      iconBg: 'bg-emerald-500/15',
+      onClick: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'flattenPdf' }),
+    },
 
     // SECURITY
     {
@@ -282,6 +358,18 @@ export const ToolsTab: React.FC<ToolsTabProps> = ({
       icon: <Unlock className="w-5 h-5 text-emerald-500" />,
       iconBg: 'bg-emerald-500/15',
       onClick: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'unlockPdf' }),
+    },
+    {
+      id: 'sanitizePdf',
+      name: language === 'bn' ? 'স্যানিটাইজ ও গোপন তথ্য মুছুন' : 'Sanitize & Strip Info',
+      desc:
+        language === 'bn'
+          ? 'শেয়ারের আগে লেখক, মেটাডাটা, স্ক্রিপ্ট ও ফর্ম মুছুন'
+          : 'Purge hidden metadata, scripts & form data',
+      group: 'security',
+      icon: <ShieldAlert className="w-5 h-5 text-rose-500" />,
+      iconBg: 'bg-rose-500/15',
+      onClick: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'sanitizePdf' }),
     },
     {
       id: 'repairPdf',

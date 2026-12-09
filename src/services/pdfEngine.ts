@@ -39,6 +39,7 @@ import type {
   ExtractedTextRun,
   PaperDimension,
   PaperSizeKey,
+  PdfEditorState,
   PdfFontFamily,
   PdfFormFieldDescriptor,
   TextReplacementEdit,
@@ -2797,6 +2798,13 @@ export async function cropPdfPages(
   return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
 }
 
+function hasPageDrawableContents(page: ReturnType<PDFDocument['getPages']>[number]): boolean {
+  const contents = page.node.Contents();
+  if (!contents) return false;
+  if (contents instanceof PDFArray) return contents.size() > 0;
+  return true;
+}
+
 export async function resizePdfPages(
   buf: ArrayBuffer,
   paperSize: PaperSizeKey,
@@ -2830,7 +2838,7 @@ export async function resizePdfPages(
     const newPage = outDoc.addPage([targetW, targetH]);
     newPage.drawRectangle({ x: 0, y: 0, width: targetW, height: targetH, color: rgb(1, 1, 1) });
 
-    if (!srcPage.node.Contents()) {
+    if (!hasPageDrawableContents(srcPage)) {
       continue;
     }
 
@@ -3698,6 +3706,320 @@ export async function updatePdfMetadata(
   }
   doc.setProducer('PDF MASTER Desktop & Mobile Suite');
   const out = await doc.save();
+  return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+}
+
+export async function flattenPdfBytes(
+  buf: ArrayBuffer,
+  options?: { editorState?: PdfEditorState; stripLinks?: boolean }
+): Promise<ArrayBuffer> {
+  let working = cloneBuffer(buf);
+  if (
+    options?.editorState &&
+    (options.editorState.replacements.length > 0 ||
+      options.editorState.addedTexts.length > 0 ||
+      options.editorState.addedImages.length > 0 ||
+      options.editorState.annotations.length > 0)
+  ) {
+    working = await applyPdfEditsToBytes(working, options.editorState);
+  }
+
+  const doc = await PDFDocument.load(working, { ignoreEncryption: true });
+  assertPdfNotEncrypted(doc);
+
+  try {
+    const form = doc.getForm();
+    if (form.getFields().length > 0) {
+      try {
+        const helv = await doc.embedFont(StandardFonts.Helvetica);
+        form.updateFieldAppearances(helv);
+      } catch {
+        // Fallback to existing appearances if Helvetica update fails
+      }
+      form.flatten();
+    }
+  } catch {
+    // Document may not contain an AcroForm dictionary
+  }
+
+  const stripLinks = options?.stripLinks ?? false;
+  for (const page of doc.getPages()) {
+    const annotsRef = page.node.get(PDFName.of('Annots'));
+    if (!annotsRef) continue;
+    const resolved = doc.context.lookup(annotsRef);
+    if (!(resolved instanceof PDFArray)) continue;
+
+    if (stripLinks) {
+      page.node.delete(PDFName.of('Annots'));
+      continue;
+    }
+
+    const kept: ReturnType<PDFArray['get']>[] = [];
+    for (let i = 0; i < resolved.size(); i++) {
+      const entry = resolved.get(i);
+      const dict = doc.context.lookup(entry);
+      if (dict instanceof PDFDict) {
+        const subtype = dict.get(PDFName.of('Subtype'));
+        if (subtype instanceof PDFName && subtype === PDFName.of('Link')) {
+          kept.push(entry);
+        }
+      }
+    }
+    if (kept.length === 0) {
+      page.node.delete(PDFName.of('Annots'));
+    } else if (kept.length !== resolved.size()) {
+      const nextArr = PDFArray.withContext(doc.context);
+      kept.forEach((item) => nextArr.push(item));
+      page.node.set(PDFName.of('Annots'), nextArr);
+    }
+  }
+
+  const out = await doc.save({ useObjectStreams: true });
+  return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+}
+
+export async function sanitizePdfBytes(
+  buf: ArrayBuffer,
+  options?: {
+    stripMetadata?: boolean;
+    flattenForms?: boolean;
+    stripOutline?: boolean;
+    stripLinks?: boolean;
+  }
+): Promise<ArrayBuffer> {
+  const stripMetadata = options?.stripMetadata ?? true;
+  const flattenForms = options?.flattenForms ?? true;
+  const stripOutline = options?.stripOutline ?? true;
+  const stripLinks = options?.stripLinks ?? false;
+
+  const doc = await PDFDocument.load(cloneBuffer(buf), {
+    ignoreEncryption: true,
+    updateMetadata: false,
+  });
+  assertPdfNotEncrypted(doc);
+
+  if (flattenForms) {
+    try {
+      const form = doc.getForm();
+      if (form.getFields().length > 0) {
+        try {
+          const helv = await doc.embedFont(StandardFonts.Helvetica);
+          form.updateFieldAppearances(helv);
+        } catch {
+          // Ignore appearance errors
+        }
+        form.flatten();
+      }
+    } catch {
+      // No AcroForm
+    }
+  }
+
+  if (stripMetadata) {
+    doc.setTitle('');
+    doc.setAuthor('');
+    doc.setSubject('');
+    doc.setKeywords([]);
+    doc.setCreator('');
+    doc.setProducer('');
+    const epoch = new Date(0);
+    doc.setCreationDate(epoch);
+    doc.setModificationDate(epoch);
+    doc.catalog.delete(PDFName.of('Metadata'));
+    doc.catalog.delete(PDFName.of('PieceInfo'));
+  }
+
+  if (stripOutline) {
+    doc.catalog.delete(PDFName.of('Outlines'));
+    doc.catalog.delete(PDFName.of('OpenAction'));
+    doc.catalog.delete(PDFName.of('AA'));
+    const names = doc.catalog.lookup(PDFName.of('Names'));
+    if (names instanceof PDFDict) {
+      names.delete(PDFName.of('JavaScript'));
+      names.delete(PDFName.of('EmbeddedFiles'));
+    }
+  }
+
+  if (stripLinks || flattenForms) {
+    for (const page of doc.getPages()) {
+      if (stripLinks) {
+        page.node.delete(PDFName.of('Annots'));
+        continue;
+      }
+      const annotsRef = page.node.get(PDFName.of('Annots'));
+      if (!annotsRef) continue;
+      const resolved = doc.context.lookup(annotsRef);
+      if (!(resolved instanceof PDFArray)) continue;
+      const kept: ReturnType<PDFArray['get']>[] = [];
+      for (let i = 0; i < resolved.size(); i++) {
+        const entry = resolved.get(i);
+        const dict = doc.context.lookup(entry);
+        if (dict instanceof PDFDict) {
+          const subtype = dict.get(PDFName.of('Subtype'));
+          if (subtype instanceof PDFName && subtype === PDFName.of('Link')) {
+            kept.push(entry);
+          }
+        }
+      }
+      if (kept.length === 0) {
+        page.node.delete(PDFName.of('Annots'));
+      } else if (kept.length !== resolved.size()) {
+        const nextArr = PDFArray.withContext(doc.context);
+        kept.forEach((item) => nextArr.push(item));
+        page.node.set(PDFName.of('Annots'), nextArr);
+      }
+    }
+  }
+
+  const out = await doc.save({ useObjectStreams: true });
+  return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+}
+
+export type NUpLayoutMode = '2-up' | '4-up' | 'booklet';
+
+export async function imposePdfNUp(
+  buf: ArrayBuffer,
+  options: {
+    layout: NUpLayoutMode;
+    paperSize?: PaperSizeKey;
+    orientation?: 'portrait' | 'landscape';
+    marginPt?: number;
+    drawBorders?: boolean;
+  }
+): Promise<ArrayBuffer> {
+  const layout = options.layout;
+  const paperKey = options.paperSize || 'A4';
+  const baseDim = PAPER_DIMENSIONS[paperKey] || PAPER_DIMENSIONS.A4;
+  const orientation =
+    options.orientation ?? (layout === '2-up' || layout === 'booklet' ? 'landscape' : 'portrait');
+  let sheetW = baseDim.widthPt;
+  let sheetH = baseDim.heightPt;
+  if (orientation === 'landscape' && sheetW < sheetH) {
+    [sheetW, sheetH] = [sheetH, sheetW];
+  } else if (orientation === 'portrait' && sheetW > sheetH) {
+    [sheetW, sheetH] = [sheetH, sheetW];
+  }
+
+  const outerMargin = Math.max(0, Math.min(48, options.marginPt ?? 18));
+  const gutter = Math.max(6, outerMargin * 0.65);
+
+  const srcDoc = await PDFDocument.load(cloneBuffer(buf), { ignoreEncryption: true });
+  assertPdfNotEncrypted(srcDoc);
+  const srcPages = srcDoc.getPages();
+  const totalSrc = srcPages.length;
+  if (totalSrc === 0) {
+    throw new Error('Source PDF has no pages to impose.');
+  }
+
+  const outDoc = await PDFDocument.create();
+
+  // Build list of sheets, each sheet containing 1-based page numbers (or null for blank padding)
+  const sheets: Array<Array<number | null>> = [];
+  if (layout === 'booklet') {
+    const paddedTotal = Math.max(4, Math.ceil(totalSrc / 4) * 4);
+    const numSignatures = paddedTotal / 4;
+    for (let s = 0; s < numSignatures; s++) {
+      const frontLeft = paddedTotal - 2 * s;
+      const frontRight = 1 + 2 * s;
+      const backLeft = 2 + 2 * s;
+      const backRight = paddedTotal - 1 - 2 * s;
+      sheets.push([
+        frontLeft <= totalSrc ? frontLeft : null,
+        frontRight <= totalSrc ? frontRight : null,
+      ]);
+      sheets.push([
+        backLeft <= totalSrc ? backLeft : null,
+        backRight <= totalSrc ? backRight : null,
+      ]);
+    }
+  } else if (layout === '2-up') {
+    for (let i = 1; i <= totalSrc; i += 2) {
+      sheets.push([i, i + 1 <= totalSrc ? i + 1 : null]);
+    }
+  } else {
+    for (let i = 1; i <= totalSrc; i += 4) {
+      sheets.push([
+        i,
+        i + 1 <= totalSrc ? i + 1 : null,
+        i + 2 <= totalSrc ? i + 2 : null,
+        i + 3 <= totalSrc ? i + 3 : null,
+      ]);
+    }
+  }
+
+  const cols = layout === '4-up' ? 2 : orientation === 'landscape' ? 2 : 1;
+  const rows = layout === '4-up' ? 2 : orientation === 'landscape' ? 1 : 2;
+  const cellW = (sheetW - outerMargin * 2 - gutter * (cols - 1)) / cols;
+  const cellH = (sheetH - outerMargin * 2 - gutter * (rows - 1)) / rows;
+
+  for (const sheetSlots of sheets) {
+    const sheetPage = outDoc.addPage([sheetW, sheetH]);
+    sheetPage.drawRectangle({ x: 0, y: 0, width: sheetW, height: sheetH, color: rgb(1, 1, 1) });
+
+    for (let slotIdx = 0; slotIdx < sheetSlots.length; slotIdx++) {
+      const col = slotIdx % cols;
+      const rowFromTop = Math.floor(slotIdx / cols);
+      const cellX = outerMargin + col * (cellW + gutter);
+      const cellY = sheetH - outerMargin - (rowFromTop + 1) * cellH - rowFromTop * gutter;
+
+      const pageNum1Based = sheetSlots[slotIdx];
+      if (!pageNum1Based) continue;
+      const srcPage = srcPages[pageNum1Based - 1];
+      if (!srcPage) continue;
+
+      if (options.drawBorders) {
+        sheetPage.drawRectangle({
+          x: cellX,
+          y: cellY,
+          width: cellW,
+          height: cellH,
+          borderColor: rgb(0.82, 0.85, 0.9),
+          borderWidth: 0.75,
+        });
+      }
+
+      if (!hasPageDrawableContents(srcPage)) {
+        continue;
+      }
+
+      const { width: srcW, height: srcH } = srcPage.getSize();
+      const rot = ((srcPage.getRotation().angle % 360) + 360) % 360;
+      const isSwapped = rot === 90 || rot === 270;
+      const visW = isSwapped ? srcH : srcW;
+      const visH = isSwapped ? srcW : srcH;
+
+      const embedded = await outDoc.embedPage(srcPage);
+      const scaleFactor = Math.min(cellW / Math.max(1, visW), cellH / Math.max(1, visH));
+      const drawW = srcW * scaleFactor;
+      const drawH = srcH * scaleFactor;
+      const cx = cellX + cellW / 2;
+      const cy = cellY + cellH / 2;
+
+      if (rot === 0) {
+        sheetPage.drawPage(embedded, {
+          x: cx - drawW / 2,
+          y: cy - drawH / 2,
+          width: drawW,
+          height: drawH,
+        });
+      } else {
+        const pdfRotDeg = -rot;
+        const rad = (pdfRotDeg * Math.PI) / 180;
+        const ox = (drawW / 2) * Math.cos(rad) - (drawH / 2) * Math.sin(rad);
+        const oy = (drawW / 2) * Math.sin(rad) + (drawH / 2) * Math.cos(rad);
+        sheetPage.drawPage(embedded, {
+          x: cx - ox,
+          y: cy - oy,
+          width: drawW,
+          height: drawH,
+          rotate: degrees(pdfRotDeg),
+        });
+      }
+    }
+  }
+
+  outDoc.setProducer('PDF MASTER N-Up & Booklet Imposition');
+  const out = await outDoc.save({ useObjectStreams: true });
   return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
 }
 

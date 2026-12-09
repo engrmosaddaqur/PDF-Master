@@ -32,23 +32,29 @@ import {
 import type { AppLanguage, DocumentRecord, PaperSizeKey } from '../types';
 import {
   PAPER_DIMENSIONS,
+  type NUpLayoutMode,
   type PageNumberPosition,
   addHeaderFooterToPdf,
   addPageNumbersToPdf,
   addWatermarkToPdf,
+  applyBatesNumberingToPdf,
   cloneBuffer,
   compressPdfWithReport,
   cropPdfPages,
   encryptPdfWithPassword,
   encryptVaultBytes,
   extractDocumentPagesText,
+  flattenPdfBytes,
   getPdfDocumentInfo,
+  imposePdfNUp,
   mergePdfs,
   renderPageThumbnail,
   renderPageToDataUrl,
   repairPdfBytes,
   resizePdfPages,
   rotateAllPages,
+  sanitizePdfBytes,
+  splitPdfByMaxSize,
   splitPdfByRanges,
   unlockPasswordProtectedPdf,
   updatePdfMetadata,
@@ -83,16 +89,29 @@ interface ToolRunnerModalProps {
   onOpenResultDoc?: (doc: DocumentRecord, target: 'viewer' | 'editor') => void;
 }
 
+const TOOL_ID_ALIASES: Record<string, string> = {
+  pdfToWord: 'pdfToDocx',
+  pdfToExcel: 'pdfToXlsx',
+  pdfToImages: 'extractImages',
+  protect: 'protectVault',
+  unlock: 'unlockPdf',
+};
+
 const TOOL_TITLES: Record<string, { en: string; bn: string }> = {
   merge: { en: 'Merge PDFs', bn: 'পিডিএফ মার্জ' },
   split: { en: 'Split PDF', bn: 'পিডিএফ স্প্লিট' },
+  splitBySize: { en: 'Split by File Size (MB)', bn: 'সাইজ অনুযায়ী ভাগ (MB)' },
+  nUpPrint: { en: 'N-Up & Booklet Print', bn: 'এন-আপ ও বুকলেট লেআউট' },
   compress: { en: 'Compress PDF', bn: 'পিডিএফ কমপ্রেস' },
   rotate: { en: 'Rotate PDF', bn: 'পিডিএফ ঘোরান' },
   cropPdf: { en: 'Crop PDF Pages', bn: 'পেজ ক্রপ করুন' },
   pageSetup: { en: 'Page Size & Orientation', bn: 'পেজ সাইজ ও দিক' },
   watermark: { en: 'Add Watermark', bn: 'ওয়াটারমার্ক যোগ' },
   pageNumbers: { en: 'Add Page Numbers', bn: 'পেজ নম্বর যোগ' },
+  batesNumbering: { en: 'Bates Numbering', bn: 'বেটস নম্বর (লিগ্যাল)' },
   headerFooter: { en: 'Add Header & Footer', bn: 'হেডার ও ফুটার যোগ' },
+  flattenPdf: { en: 'Flatten PDF Forms & Markups', bn: 'ফ্ল্যাটেন পিডিএফ' },
+  sanitizePdf: { en: 'Sanitize & Strip Metadata', bn: 'স্যানিটাইজ ও গোপন তথ্য মুছুন' },
   protectVault: { en: 'Protect PDF with Password', bn: 'পাসওয়ার্ড সুরক্ষা' },
   unlockPdf: { en: 'Remove PDF Password', bn: 'পাসওয়ার্ড সরান' },
   extractImages: { en: 'PDF to Images', bn: 'পিডিএফ থেকে ছবি' },
@@ -109,7 +128,8 @@ const TOOL_TITLES: Record<string, { en: string; bn: string }> = {
 };
 
 function getToolTitle(toolId: string, lang: AppLanguage): string {
-  const entry = TOOL_TITLES[toolId];
+  const canonical = TOOL_ID_ALIASES[toolId] || toolId;
+  const entry = TOOL_TITLES[canonical];
   if (!entry) return lang === 'bn' ? 'পিডিএফ টুল' : 'PDF Tool';
   return entry[lang];
 }
@@ -188,10 +208,17 @@ function sanitizeOutputFilename(raw: string, fallback: string, ext: string): str
   return lower.endsWith(suffix.toLowerCase()) ? base : `${base}${suffix}`;
 }
 
-const BATCH_SUPPORTED_TOOLS = new Set(['compress', 'rotate', 'watermark', 'protectVault']);
+const BATCH_SUPPORTED_TOOLS = new Set([
+  'compress',
+  'rotate',
+  'watermark',
+  'protectVault',
+  'flattenPdf',
+  'sanitizePdf',
+]);
 
 export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
-  toolId,
+  toolId: rawToolId,
   language,
   docs,
   preselectedDocId,
@@ -200,6 +227,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
   onUpdateExistingDoc,
   onOpenResultDoc,
 }) => {
+  const toolId = TOOL_ID_ALIASES[rawToolId] || rawToolId;
   const available = docs.filter((d) => !d.isTrashed && !d.isVaultLocked);
   const recentSorted = [...available].sort(
     (a, b) => (b.lastOpenedAt || b.updatedAt) - (a.lastOpenedAt || a.updatedAt)
@@ -235,6 +263,8 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
   } | null>(null);
   const [uploadedFiles, setUploadedFiles] = useState<File[]>([]);
   const [running, setRunning] = useState(false);
+  const [progressPct, setProgressPct] = useState<number | null>(null);
+  const [progressDetail, setProgressDetail] = useState<string>('');
   const [resultMsg, setResultMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -327,6 +357,25 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
   const [metaSubject, setMetaSubject] = useState('');
   const [metaKeywords, setMetaKeywords] = useState('');
   const [previewUrls, setPreviewUrls] = useState<string[]>([]);
+  // New pro tool parameters
+  const [flattenStripLinks, setFlattenStripLinks] = useState(false);
+  const [sanitizeMetadata, setSanitizeMetadata] = useState(true);
+  const [sanitizeForms, setSanitizeForms] = useState(true);
+  const [sanitizeOutline, setSanitizeOutline] = useState(true);
+  const [sanitizeLinks, setSanitizeLinks] = useState(false);
+  const [batesPrefix, setBatesPrefix] = useState('DOC-');
+  const [batesSuffix, setBatesSuffix] = useState('');
+  const [batesStart, setBatesStart] = useState(1);
+  const [batesDigits, setBatesDigits] = useState(6);
+  const [batesPosition, setBatesPosition] = useState<PageNumberPosition>('bottom-right');
+  const [batesFontSize, setBatesFontSize] = useState(10);
+  const [batesColor, setBatesColor] = useState('#1E3A5F');
+  const [splitMaxMb, setSplitMaxMb] = useState(2);
+  const [nUpLayout, setNUpLayout] = useState<NUpLayoutMode>('2-up');
+  const [nUpPaperSize, setNUpPaperSize] = useState<PaperSizeKey>('A4');
+  const [nUpOrientation, setNUpOrientation] = useState<'portrait' | 'landscape'>('landscape');
+  const [nUpMarginPt, setNUpMarginPt] = useState(18);
+  const [nUpDrawBorders, setNUpDrawBorders] = useState(true);
 
   const primaryDoc = available.find((d) => d.id === selectedIds[0]);
   const isBatchSupported =
@@ -346,7 +395,38 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
     setCropPreviewPage(1);
     setBatchMode(false);
     setOutputNameTouched(false);
-  }, [toolId]);
+    setUploadedFiles([]);
+    setRecentExternalDocId('');
+    setProgressPct(null);
+    setProgressDetail('');
+    setRunning(false);
+    const nextPrimaryId = preselectedDocId
+      ? [preselectedDocId]
+      : available[0]
+      ? [available[0].id]
+      : [];
+    setSelectedIds(nextPrimaryId);
+    setBatchDocIds(nextPrimaryId);
+    if (toolId === 'merge' && preselectedDocId) {
+      const found = available.find((d) => d.id === preselectedDocId);
+      setMergeQueue(
+        found
+          ? [
+              {
+                id: found.id,
+                name: found.name,
+                pageCount: found.pageCount,
+                sizeBytes: found.sizeBytes,
+                pdfBytes: found.pdfBytes,
+                source: 'recent',
+              },
+            ]
+          : []
+      );
+    } else if (toolId !== 'merge') {
+      setMergeQueue([]);
+    }
+  }, [toolId, preselectedDocId]);
 
   useEffect(() => {
     setCropPreviewPage(1);
@@ -418,6 +498,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
   const expectedExt = (() => {
     if (toolId === 'extractImages') return isSingleImageExport ? singleImgExt : '.zip';
     if (toolId === 'split' && splitMode === 'each-zip') return '.zip';
+    if (toolId === 'splitBySize') return '.zip';
     if (toolId === 'extractText') return '.txt';
     if (toolId === 'pdfToDocx') return '.docx';
     if (toolId === 'pdfToXlsx') return '.xlsx';
@@ -434,13 +515,18 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
       if (splitMode === 'even') return baseDocName.replace(/\.pdf$/i, '_even_pages.pdf');
       return baseDocName.replace(/\.pdf$/i, `_pages_${(splitRange || '1').replace(/\s+/g, '')}.pdf`);
     }
+    if (toolId === 'splitBySize') return baseDocName.replace(/\.pdf$/i, `_split_${splitMaxMb}MB.zip`);
+    if (toolId === 'nUpPrint') return baseDocName.replace(/\.pdf$/i, `_${nUpLayout}.pdf`);
     if (toolId === 'compress') return baseDocName.replace(/\.pdf$/i, '_compressed.pdf');
     if (toolId === 'rotate') return baseDocName.replace(/\.pdf$/i, `_rot${rotateAngle}.pdf`);
     if (toolId === 'cropPdf') return baseDocName.replace(/\.pdf$/i, '_cropped.pdf');
     if (toolId === 'pageSetup') return baseDocName.replace(/\.pdf$/i, `_${targetPaperSize}_${targetOrientation}.pdf`);
     if (toolId === 'watermark') return baseDocName.replace(/\.pdf$/i, '_watermarked.pdf');
     if (toolId === 'pageNumbers') return baseDocName.replace(/\.pdf$/i, '_numbered.pdf');
+    if (toolId === 'batesNumbering') return baseDocName.replace(/\.pdf$/i, '_bates.pdf');
     if (toolId === 'headerFooter') return baseDocName.replace(/\.pdf$/i, '_headers.pdf');
+    if (toolId === 'flattenPdf') return baseDocName.replace(/\.pdf$/i, '_flattened.pdf');
+    if (toolId === 'sanitizePdf') return baseDocName.replace(/\.pdf$/i, '_sanitized.pdf');
     if (toolId === 'protectVault') return baseDocName.replace(/\.pdf$/i, '_protected.pdf');
     if (toolId === 'unlockPdf') {
       const src = uploadedFiles[0]?.name || baseDocName;
@@ -611,6 +697,8 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
 
   const handleRun = async () => {
     setRunning(true);
+    setProgressPct(null);
+    setProgressDetail('');
     setErrorMsg(null);
     setResultMsg(null);
     setResultDoc(null);
@@ -619,6 +707,11 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
     setResultSingleImage(null);
     setCompressReport(null);
     setPreviewUrls([]);
+
+    const reportProgress = (pct: number, detail?: string) => {
+      setProgressPct(Math.max(0, Math.min(100, Math.round(pct))));
+      if (detail !== undefined) setProgressDetail(detail);
+    };
 
     try {
       if (isBatchSupported && batchMode) {
@@ -651,7 +744,12 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         let batchAchievedTarget = true;
         let lastCreatedDoc: DocumentRecord | null = null;
 
-        for (const docItem of batchDocs) {
+        for (let bIdx = 0; bIdx < batchDocs.length; bIdx++) {
+          const docItem = batchDocs[bIdx];
+          reportProgress(
+            Math.round((bIdx / Math.max(1, batchDocs.length)) * 90),
+            `${bIdx + 1} / ${batchDocs.length} · ${docItem.name}`
+          );
           totalOrigBytes += docItem.sizeBytes;
           let outBytes: ArrayBuffer;
           let outName: string;
@@ -694,6 +792,21 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             });
             outName = docItem.name.replace(/\.pdf$/i, '_watermarked.pdf');
             note = 'Added watermark';
+          } else if (toolId === 'flattenPdf') {
+            outBytes = await flattenPdfBytes(docItem.pdfBytes, {
+              stripLinks: flattenStripLinks,
+            });
+            outName = docItem.name.replace(/\.pdf$/i, '_flattened.pdf');
+            note = 'Flattened interactive forms & annotations';
+          } else if (toolId === 'sanitizePdf') {
+            outBytes = await sanitizePdfBytes(docItem.pdfBytes, {
+              stripMetadata: sanitizeMetadata,
+              flattenForms: sanitizeForms,
+              stripOutline: sanitizeOutline,
+              stripLinks: sanitizeLinks,
+            });
+            outName = docItem.name.replace(/\.pdf$/i, '_sanitized.pdf');
+            note = 'Sanitized hidden metadata & scripts';
           } else {
             outBytes = await encryptPdfWithPassword(
               docItem.pdfBytes,
@@ -726,6 +839,8 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           usedZipNames.add(zipEntryName.toLowerCase());
           batchZip.file(zipEntryName, cloneBuffer(outBytes));
         }
+
+        reportProgress(95, 'Creating ZIP archive...');
 
         if (toolId === 'protectVault') {
           setPasswordInput('');
@@ -792,7 +907,12 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         }
         if (splitMode === 'each-zip') {
           const allPages = Array.from({ length: primaryDoc.pageCount }, (_, i) => i + 1);
-          const zipBytes = await splitPdfPagesAsZip(primaryDoc.pdfBytes, allPages, primaryDoc.name);
+          const zipBytes = await splitPdfPagesAsZip(
+            primaryDoc.pdfBytes,
+            allPages,
+            primaryDoc.name,
+            reportProgress
+          );
           const zipName = resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_split_pages.zip'), '.zip');
           await saveBufferToDeviceStorage(zipBytes, zipName, 'application/zip');
           setResultZip({ bytes: zipBytes, name: zipName });
@@ -834,6 +954,67 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
               : `Created split PDF with ${pagesToKeep.length} page(s).`
           );
         }
+      } else if (toolId === 'splitBySize') {
+        if (!primaryDoc) {
+          throw new Error(language === 'bn' ? 'ভাগ করতে একটি পিডিএফ বাছুন।' : 'Select a PDF to split.');
+        }
+        const safeMb = Math.max(0.1, Math.min(100, Number(splitMaxMb) || 2));
+        reportProgress(25, language === 'bn' ? 'সাইজ হিসাব করা হচ্ছে...' : 'Partitioning PDF by size...');
+        const parts = await splitPdfByMaxSize(primaryDoc.pdfBytes, Math.round(safeMb * 1024 * 1024));
+        const cleanBase = primaryDoc.name.replace(/\.pdf$/i, '');
+        if (parts.length <= 1) {
+          const out = parts[0] || cloneBuffer(primaryDoc.pdfBytes);
+          await saveNewPdf(out, `${cleanBase}_part1.pdf`, 'edited', `Within ${safeMb} MB limit`);
+          setResultMsg(
+            language === 'bn'
+              ? `ফাইলটি ইতোমধ্যে ${safeMb} MB-এর কম (${formatBytes(out.byteLength)}) — ১টি অংশ হিসেবে সেভ হয়েছে।`
+              : `PDF fits within ${safeMb} MB (${formatBytes(out.byteLength)}) — saved as 1 file.`
+          );
+        } else {
+          const zip = new JSZip();
+          parts.forEach((pBuf, idx) => {
+            reportProgress(
+              45 + Math.round(((idx + 1) / parts.length) * 45),
+              `Part ${idx + 1} / ${parts.length}`
+            );
+            zip.file(`${cleanBase}_part${idx + 1}.pdf`, cloneBuffer(pBuf));
+          });
+          reportProgress(94, 'Archiving ZIP...');
+          const zipBuf = await zip.generateAsync({ type: 'arraybuffer' });
+          const zipName = resolveOutputFilename(`${cleanBase}_split_${safeMb}MB.zip`, '.zip');
+          setResultZip({ bytes: zipBuf, name: zipName });
+          await saveBufferToDeviceStorage(zipBuf, zipName, 'application/zip');
+          setResultMsg(
+            language === 'bn'
+              ? `${parts.length}টি অংশে ভাগ হয়ে ${zipName} তৈরি ও সেভ হয়েছে।`
+              : `Split into ${parts.length} parts under ${safeMb} MB each inside ${zipName}.`
+          );
+        }
+      } else if (toolId === 'nUpPrint') {
+        if (!primaryDoc) {
+          throw new Error(language === 'bn' ? 'একটি পিডিএফ বাছুন।' : 'Select a PDF.');
+        }
+        reportProgress(35, language === 'bn' ? 'শিট সাজানো হচ্ছে...' : 'Imposing vector sheets...');
+        const out = await imposePdfNUp(primaryDoc.pdfBytes, {
+          layout: nUpLayout,
+          paperSize: nUpPaperSize,
+          orientation: nUpOrientation,
+          marginPt: nUpMarginPt,
+          drawBorders: nUpDrawBorders,
+        });
+        const outInfo = await getPdfDocumentInfo(out).catch(() => ({ pageCount: 1 }));
+        await saveNewPdf(
+          out,
+          resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, `_${nUpLayout}.pdf`), '.pdf'),
+          'edited',
+          `Imposed (${nUpLayout} · ${nUpPaperSize})`,
+          outInfo.pageCount
+        );
+        setResultMsg(
+          language === 'bn'
+            ? `${nUpLayout.toUpperCase()} লেআউটে ${outInfo.pageCount}টি প্রিন্ট শিট তৈরি ও ভল্টে সেভ হয়েছে।`
+            : `Created ${outInfo.pageCount} ${nUpLayout} print sheet(s) (${nUpPaperSize} ${nUpOrientation}).`
+        );
       } else if (toolId === 'compress') {
         if (!primaryDoc) {
           throw new Error(language === 'bn' ? 'কমপ্রেস করতে একটি পিডিএফ বাছুন।' : 'Select a PDF to compress.');
@@ -1047,6 +1228,69 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             ? 'হেডার ও ফুটার সফলভাবে যোগ ও সেভ হয়েছে।'
             : 'Header and footer applied and saved.'
         );
+      } else if (toolId === 'batesNumbering') {
+        if (!primaryDoc) {
+          throw new Error(language === 'bn' ? 'একটি পিডিএফ নির্বাচন করুন।' : 'Select a PDF.');
+        }
+        const out = await applyBatesNumberingToPdf(primaryDoc.pdfBytes, {
+          prefix: batesPrefix,
+          suffix: batesSuffix,
+          startNumber: batesStart,
+          digits: batesDigits,
+          position: batesPosition,
+          fontSize: batesFontSize,
+          color: batesColor,
+        });
+        await saveNewPdf(
+          out,
+          resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_bates.pdf'), '.pdf'),
+          'edited',
+          `Bates stamped (${batesPrefix}${String(batesStart).padStart(batesDigits, '0')}${batesSuffix})`
+        );
+        setResultMsg(
+          language === 'bn'
+            ? 'সব পৃষ্ঠায় ধারাবাহিক বেটস নম্বর সফলভাবে যোগ হয়েছে।'
+            : 'Sequential Bates stamps applied across all pages.'
+        );
+      } else if (toolId === 'flattenPdf') {
+        if (!primaryDoc) {
+          throw new Error(language === 'bn' ? 'একটি পিডিএফ নির্বাচন করুন।' : 'Select a PDF.');
+        }
+        const out = await flattenPdfBytes(primaryDoc.pdfBytes, {
+          stripLinks: flattenStripLinks,
+        });
+        await saveNewPdf(
+          out,
+          resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_flattened.pdf'), '.pdf'),
+          'edited',
+          'Flattened interactive forms & markups'
+        );
+        setResultMsg(
+          language === 'bn'
+            ? 'সব ফর্ম ফিল্ড, স্বাক্ষর ও টীকা স্থায়ী ভেক্টর কন্টেন্টে ফ্ল্যাটেন হয়েছে।'
+            : 'All interactive form fields and markups are now permanently flattened.'
+        );
+      } else if (toolId === 'sanitizePdf') {
+        if (!primaryDoc) {
+          throw new Error(language === 'bn' ? 'একটি পিডিএফ নির্বাচন করুন।' : 'Select a PDF.');
+        }
+        const out = await sanitizePdfBytes(primaryDoc.pdfBytes, {
+          stripMetadata: sanitizeMetadata,
+          flattenForms: sanitizeForms,
+          stripOutline: sanitizeOutline,
+          stripLinks: sanitizeLinks,
+        });
+        await saveNewPdf(
+          out,
+          resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_sanitized.pdf'), '.pdf'),
+          'edited',
+          'Sanitized metadata, forms & scripts'
+        );
+        setResultMsg(
+          language === 'bn'
+            ? 'ডকুমেন্টের গোপন মেটাডাটা, ফর্ম ও অ্যাকশন স্ক্রিপ্ট পরিষ্কার করা হয়েছে।'
+            : 'Sensitive metadata, hidden streams, and interactive scripts purged cleanly.'
+        );
       } else if (toolId === 'protectVault') {
         if (!primaryDoc) {
           throw new Error(language === 'bn' ? 'একটি পিডিএফ নির্বাচন করুন।' : 'Select a PDF.');
@@ -1156,6 +1400,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           {
             quality: exportImgQuality,
             pageNumbers: requestedPages,
+            onProgress: reportProgress,
           }
         );
         setPreviewUrls(previewImages);
@@ -1264,6 +1509,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             fitMode: imageFitMode,
             marginPt: imageMarginPt,
             preserveOriginalEncoding: true,
+            onProgress: reportProgress,
           });
           await saveNewPdf(
             pdfBytes,
@@ -1288,6 +1534,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           const maxP = Math.min(rDoc.pageCount, 20);
           const imgFiles: File[] = [];
           for (let p = 1; p <= maxP; p++) {
+            reportProgress(Math.round((p / maxP) * 50), `Page ${p} / ${maxP}`);
             const url = await renderPageToDataUrl(rDoc.pdfBytes, p, 1.5, 'image/jpeg');
             const blob = await fetch(url).then((r) => r.blob());
             imgFiles.push(new File([blob], `page_${p}.jpg`, { type: 'image/jpeg' }));
@@ -1296,6 +1543,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             fitMode: imageFitMode,
             marginPt: imageMarginPt,
             preserveOriginalEncoding: true,
+            onProgress: (p, d) => reportProgress(50 + Math.round(p * 0.5), d),
           });
           await saveNewPdf(
             pdfBytes,
@@ -1326,6 +1574,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             ocrLang: docxOcrLang,
             layoutMode: docxLayoutMode,
             preservePageBreaks: docxPageBreaks,
+            onProgress: reportProgress,
           }
         );
         const outName = resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '.docx'), '.docx');
@@ -1352,6 +1601,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           tablesOnly: xlsxTablesOnly,
           useOcr: xlsxUseOcr,
           ocrLang: xlsxOcrLang,
+          onProgress: reportProgress,
         });
         const outName = resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '.xlsx'), '.xlsx');
         const mime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
@@ -1371,6 +1621,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
         const { buffer: pptxBuf, slideCount, editableBlocks } = await pdfToPptxBytes(primaryDoc.pdfBytes, {
           mode: pptxMode,
           useOcr: pptxUseOcr,
+          onProgress: reportProgress,
         });
         const outName = resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '.pptx'), '.pptx');
         const mime = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
@@ -1498,7 +1749,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             const info = await getPdfDocumentInfo(pdfBytes).catch(() => ({ pageCount: 1 }));
             const now = Date.now();
             const record: DocumentRecord = {
-              id: `doc_${now}`,
+              id: `doc_${now}_${Math.random().toString(36).slice(2, 6)}`,
               name: resolveOutputFilename(file.name.replace(/\.docx?$/i, '.pdf'), '.pdf'),
               origin: 'converted',
               createdAt: now,
@@ -1577,6 +1828,8 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
       );
     } finally {
       setRunning(false);
+      setProgressPct(null);
+      setProgressDetail('');
     }
   };
 
@@ -3637,6 +3890,333 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             </div>
           )}
 
+          {toolId === 'splitBySize' && (
+            <div className="space-y-2.5 text-xs p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+              <p className="font-bold text-[#142B4A] dark:text-slate-200">
+                {language === 'bn' ? 'প্রতি অংশের সর্বোচ্চ সাইজ (MB)' : 'Max Size Per Part (MB)'}
+              </p>
+              <div className="grid grid-cols-4 gap-1.5">
+                {[1, 2, 5, 10].map((mb) => (
+                  <button
+                    key={mb}
+                    type="button"
+                    onClick={() => setSplitMaxMb(mb)}
+                    className={`min-h-[36px] rounded-xl font-mono-nums font-bold border ${
+                      splitMaxMb === mb
+                        ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    {mb} MB
+                  </button>
+                ))}
+              </div>
+              <label className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-slate-600 dark:text-slate-300">
+                  {language === 'bn' ? 'কাস্টম সীমা (MB):' : 'Custom Limit (MB):'}
+                </span>
+                <input
+                  type="number"
+                  min={0.2}
+                  max={100}
+                  step={0.5}
+                  value={splitMaxMb}
+                  onChange={(e) => setSplitMaxMb(Math.max(0.2, Number(e.target.value) || 2))}
+                  className="w-24 min-h-[38px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono-nums text-right"
+                />
+              </label>
+            </div>
+          )}
+
+          {toolId === 'nUpPrint' && (
+            <div className="space-y-3 text-xs p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+              <div>
+                <p className="font-bold text-[#142B4A] dark:text-slate-200 mb-1.5">
+                  {language === 'bn' ? 'প্রিন্ট লেআউট (N-Up / বুকলেট)' : 'Sheet Imposition Layout'}
+                </p>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: '2-up', label: language === 'bn' ? '২-আপ (2/শিট)' : '2-Up Sheet' },
+                      { id: '4-up', label: language === 'bn' ? '৪-আপ (4/শিট)' : '4-Up Grid' },
+                      { id: 'booklet', label: language === 'bn' ? 'বুকলেট ভাঁজ' : 'Booklet' },
+                    ] as const
+                  ).map((l) => (
+                    <button
+                      key={l.id}
+                      type="button"
+                      onClick={() => {
+                        setNUpLayout(l.id);
+                        setNUpOrientation(l.id === '4-up' ? 'portrait' : 'landscape');
+                      }}
+                      className={`min-h-[38px] px-2 rounded-xl font-semibold border ${
+                        nUpLayout === l.id
+                          ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                          : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      {l.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <label className="block">
+                  <span className="block font-semibold text-slate-500 mb-1">
+                    {language === 'bn' ? 'কাগজের মাপ' : 'Sheet Paper'}
+                  </span>
+                  <select
+                    value={nUpPaperSize}
+                    onChange={(e) => setNUpPaperSize(e.target.value as PaperSizeKey)}
+                    className="w-full min-h-[38px] px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                  >
+                    {(['A4', 'Letter', 'Legal', 'A3'] as PaperSizeKey[]).map((k) => (
+                      <option key={k} value={k}>
+                        {k}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div>
+                  <span className="block font-semibold text-slate-500 mb-1">
+                    {language === 'bn' ? 'দিক' : 'Orientation'}
+                  </span>
+                  <div className="grid grid-cols-2 gap-1">
+                    {(['landscape', 'portrait'] as const).map((ori) => (
+                      <button
+                        key={ori}
+                        type="button"
+                        onClick={() => setNUpOrientation(ori)}
+                        className={`min-h-[38px] rounded-xl font-semibold capitalize border ${
+                          nUpOrientation === ori
+                            ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        {ori === 'landscape'
+                          ? language === 'bn'
+                            ? 'আড়াআড়ি'
+                            : 'Land'
+                          : language === 'bn'
+                          ? 'লম্বা'
+                          : 'Port'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={nUpDrawBorders}
+                    onChange={(e) => setNUpDrawBorders(e.target.checked)}
+                    className="w-4 h-4 accent-[#2563EB] rounded"
+                  />
+                  <span className="font-medium">
+                    {language === 'bn' ? 'পৃষ্ঠার চারপাশে বর্ডার আঁকুন' : 'Draw subtle page cell borders'}
+                  </span>
+                </label>
+                <span className="font-mono-nums text-[11px] text-slate-500">
+                  {language === 'bn' ? 'মার্জিন:' : 'Margin:'} {nUpMarginPt}pt
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={36}
+                step={2}
+                value={nUpMarginPt}
+                onChange={(e) => setNUpMarginPt(Number(e.target.value))}
+                className="w-full accent-[#2563EB]"
+              />
+            </div>
+          )}
+
+          {toolId === 'batesNumbering' && (
+            <div className="space-y-3 text-xs p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-[#142B4A] dark:text-slate-200">
+                  {language === 'bn' ? 'বেটস কোড প্রিভিউ' : 'Bates Stamp Format'}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono-nums font-bold text-[#2563EB]">
+                  {batesPrefix}
+                  {String(batesStart).padStart(batesDigits, '0')}
+                  {batesSuffix}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  value={batesPrefix}
+                  onChange={(e) => setBatesPrefix(e.target.value)}
+                  placeholder={language === 'bn' ? 'প্রিফিক্স (যেমন CASE-)' : 'Prefix (e.g. CASE-)'}
+                  className="min-h-[38px] px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono-nums"
+                />
+                <input
+                  type="text"
+                  value={batesSuffix}
+                  onChange={(e) => setBatesSuffix(e.target.value)}
+                  placeholder={language === 'bn' ? 'সাফিক্স (ঐচ্ছিক)' : 'Suffix (optional)'}
+                  className="min-h-[38px] px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono-nums"
+                />
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <label className="block">
+                  <span className="block text-[11px] font-semibold text-slate-500 mb-1">
+                    {language === 'bn' ? 'শুরু' : 'Start #'}
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={999999}
+                    value={batesStart}
+                    onChange={(e) => setBatesStart(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-full min-h-[36px] px-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono-nums"
+                  />
+                </label>
+                <label className="block">
+                  <span className="block text-[11px] font-semibold text-slate-500 mb-1">
+                    {language === 'bn' ? 'ডিজিট' : 'Digits'}
+                  </span>
+                  <input
+                    type="number"
+                    min={2}
+                    max={10}
+                    value={batesDigits}
+                    onChange={(e) => setBatesDigits(Math.max(2, Math.min(10, Number(e.target.value) || 6)))}
+                    className="w-full min-h-[36px] px-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono-nums"
+                  />
+                </label>
+                <label className="block">
+                  <span className="block text-[11px] font-semibold text-slate-500 mb-1">
+                    {language === 'bn' ? 'রঙ ও সাইজ' : 'Color'}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="color"
+                      value={batesColor}
+                      onChange={(e) => setBatesColor(e.target.value)}
+                      className="w-10 h-9 rounded-xl shrink-0"
+                    />
+                    <input
+                      type="number"
+                      min={7}
+                      max={18}
+                      value={batesFontSize}
+                      onChange={(e) => setBatesFontSize(Math.max(7, Math.min(18, Number(e.target.value) || 10)))}
+                      className="w-full min-h-[36px] px-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono-nums"
+                    />
+                  </div>
+                </label>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { id: 'top-left', label: language === 'bn' ? 'উপরে বাম' : 'Top Left' },
+                    { id: 'top-center', label: language === 'bn' ? 'উপরে মাঝ' : 'Top Center' },
+                    { id: 'top-right', label: language === 'bn' ? 'উপরে ডান' : 'Top Right' },
+                    { id: 'bottom-left', label: language === 'bn' ? 'নিচে বাম' : 'Bottom Left' },
+                    { id: 'bottom-center', label: language === 'bn' ? 'নিচে মাঝ' : 'Bottom Center' },
+                    { id: 'bottom-right', label: language === 'bn' ? 'নিচে ডান' : 'Bottom Right' },
+                  ] as const
+                ).map((pos) => (
+                  <button
+                    key={pos.id}
+                    type="button"
+                    onClick={() => setBatesPosition(pos.id)}
+                    className={`min-h-[34px] px-2 rounded-xl font-semibold border ${
+                      batesPosition === pos.id
+                        ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    {pos.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {toolId === 'flattenPdf' && (
+            <div className="space-y-2.5 text-xs p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+              <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                {language === 'bn'
+                  ? 'সব ইন্টারেক্টিভ ফর্ম ফিল্ড, চেকবক্স, ড্রপডাউন এবং পপ-আপ টীকাকে স্থায়ী ভেক্টর কনটেন্টে রূপান্তর করে যাতে প্রাপক পরিবর্তন করতে না পারে।'
+                  : 'Burns interactive form fields, checkboxes, dropdowns, and widget annotations directly into static page content so recipients cannot alter values.'}
+              </p>
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={flattenStripLinks}
+                  onChange={(e) => setFlattenStripLinks(e.target.checked)}
+                  className="w-4 h-4 accent-[#2563EB] rounded"
+                />
+                <span className="font-medium">
+                  {language === 'bn'
+                    ? 'ক্লিকেবল ওয়েব লিংকগুলোও সরিয়ে ফেলুন'
+                    : 'Also remove clickable hyperlinks'}
+                </span>
+              </label>
+            </div>
+          )}
+
+          {toolId === 'sanitizePdf' && (
+            <div className="space-y-2 text-xs p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+              <p className="font-bold text-[#142B4A] dark:text-slate-200">
+                {language === 'bn' ? 'শেয়ারের আগে যা পরিষ্কার করা হবে' : 'Items to Purge Before Sharing'}
+              </p>
+              {(
+                [
+                  {
+                    checked: sanitizeMetadata,
+                    onChange: setSanitizeMetadata,
+                    label:
+                      language === 'bn'
+                        ? 'লেখক, শিরোনাম, প্রোডিউসার, তারিখ ও XMP মেটাডাটা মুছুন'
+                        : 'Strip Author, Title, Creator, Dates & XMP Metadata',
+                  },
+                  {
+                    checked: sanitizeForms,
+                    onChange: setSanitizeForms,
+                    label:
+                      language === 'bn'
+                        ? 'ইন্টারেক্টিভ ফর্ম ফিল্ড ও টীকা ফ্ল্যাটেন করুন'
+                        : 'Flatten interactive form fields & non-link annotations',
+                  },
+                  {
+                    checked: sanitizeOutline,
+                    onChange: setSanitizeOutline,
+                    label:
+                      language === 'bn'
+                        ? 'বুকমার্ক, এমবেডেড ফাইল ও JavaScript/OpenAction স্ক্রিপ্ট মুছুন'
+                        : 'Remove Outlines, Embedded Files & JavaScript/OpenActions',
+                  },
+                  {
+                    checked: sanitizeLinks,
+                    onChange: setSanitizeLinks,
+                    label:
+                      language === 'bn'
+                        ? 'বাহ্যিক হাইপারলিংক (/Link) মুছুন'
+                        : 'Strip all external hyperlinks',
+                  },
+                ] as const
+              ).map((opt, idx) => (
+                <label key={idx} className="flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={opt.checked}
+                    onChange={(e) => opt.onChange(e.target.checked)}
+                    className="w-4 h-4 accent-[#2563EB] rounded"
+                  />
+                  <span className="font-medium">{opt.label}</span>
+                </label>
+              ))}
+            </div>
+          )}
+
           {toolId === 'editMetadata' && (
             <div className="space-y-2">
               <input
@@ -3717,6 +4297,23 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             ) : null;
           })()}
 
+          {running && progressPct !== null && (
+            <div className="space-y-1.5 px-1">
+              <div className="flex items-center justify-between text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                <span className="truncate">{progressDetail || (language === 'bn' ? 'প্রসেস চলছে...' : 'Processing...')}</span>
+                <span className="font-mono-nums tabular-nums font-bold text-[#2563EB]">
+                  {progressPct}%
+                </span>
+              </div>
+              <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-[#2563EB] transition-all duration-200 rounded-full"
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
+            </div>
+          )}
+
           <button
             onClick={handleRun}
             disabled={running}
@@ -3725,7 +4322,9 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
             {running ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
             <span>
               {running
-                ? language === 'bn'
+                ? progressPct !== null
+                  ? `${language === 'bn' ? 'প্রসেস চলছে...' : 'Processing...'} ${progressPct}%`
+                  : language === 'bn'
                   ? 'কাজ চলছে...'
                   : 'Processing...'
                 : isBatchSupported && batchMode

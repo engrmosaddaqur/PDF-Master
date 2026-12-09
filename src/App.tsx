@@ -1431,7 +1431,7 @@ export default function App() {
             <button
               onClick={() => {
                 setShowFabSheet(false);
-                setWorkspace({ type: 'scanner' });
+                openWorkspaceInTab({ type: 'scanner' });
               }}
               className="w-full min-h-[52px] px-4 rounded-2xl bg-slate-100 dark:bg-[#1A243B] flex items-center gap-3 text-sm font-semibold text-slate-900 dark:text-white"
             >
@@ -1442,7 +1442,7 @@ export default function App() {
               onClick={() => {
                 setShowFabSheet(false);
                 setCreatorTemplateHtml(undefined);
-                setWorkspace({ type: 'wordCreator' });
+                openWorkspaceInTab({ type: 'wordCreator' });
               }}
               className="w-full min-h-[52px] px-4 rounded-2xl bg-slate-100 dark:bg-[#1A243B] flex items-center gap-3 text-sm font-semibold text-slate-900 dark:text-white"
             >
@@ -1452,7 +1452,7 @@ export default function App() {
             <button
               onClick={() => {
                 setShowFabSheet(false);
-                setWorkspace({ type: 'toolRunner', toolId: 'imagesToPdf' });
+                openWorkspaceInTab({ type: 'toolRunner', toolId: 'imagesToPdf' });
               }}
               className="w-full min-h-[52px] px-4 rounded-2xl bg-slate-100 dark:bg-[#1A243B] flex items-center gap-3 text-sm font-semibold text-slate-900 dark:text-white"
             >
@@ -1551,6 +1551,7 @@ export default function App() {
 
           {workspace.type === 'organizer' && activeDocForWorkspace && (
             <PageOrganizerView
+              key={activeDocForWorkspace.id}
               doc={activeDocForWorkspace}
               allDocs={docs}
               language={settings.language}
@@ -1657,6 +1658,7 @@ export default function App() {
 
           {workspace.type === 'toolRunner' && (
             <ToolRunnerModal
+              key={`${workspace.toolId}_${workspace.preselectedDocId || ''}`}
               toolId={workspace.toolId}
               language={settings.language}
               docs={docs}

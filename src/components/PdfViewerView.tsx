@@ -15,7 +15,6 @@ import {
   Eye,
   EyeOff,
   FileCheck2,
-  FileText,
   FolderPlus,
   HardDriveDownload,
   Home,

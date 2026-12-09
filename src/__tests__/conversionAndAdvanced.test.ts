@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { PDFCheckBox, PDFDocument, PDFDropdown, PDFTextField, StandardFonts, rgb } from 'pdf-lib';
+import { PDFArray, PDFCheckBox, PDFDocument, PDFDropdown, PDFName, PDFTextField, StandardFonts, rgb } from 'pdf-lib';
 import {
   applyBatesNumberingToPdf,
   applyPdfEditsToBytes,
   createBlankPdf,
   extractDocumentPagesText,
+  flattenPdfBytes,
+  imposePdfNUp,
+  resizePdfPages,
+  sanitizePdfBytes,
   splitPdfByMaxSize,
 } from '../services/pdfEngine';
 import {
@@ -210,5 +214,136 @@ describe('pdfEngine & conversionService professional features', () => {
 
     const src = await createBlankPdf({ paperSize: 'A4', orientation: 'portrait', pageCount: 2 });
     await expect(splitPdfPagesAsZip(src, [99], 'Sample.pdf')).rejects.toThrow(/No valid pages/i);
+  });
+
+  it('flattens interactive AcroForm fields while preserving filled text content', async () => {
+    const src = await createBlankPdf({ paperSize: 'A4', orientation: 'portrait', pageCount: 1 });
+    const withForm = await applyPdfEditsToBytes(src, {
+      replacements: [],
+      addedTexts: [],
+      addedImages: [],
+      annotations: [
+        {
+          id: 'ff_flat_1',
+          pageNumber: 1,
+          kind: 'formField',
+          fieldType: 'text',
+          fieldName: 'client_company',
+          fieldDefault: 'Northwind Traders',
+          x: 72,
+          y: 120,
+          width: 240,
+          height: 30,
+          color: '#1E293B',
+        },
+        {
+          id: 'ff_flat_2',
+          pageNumber: 1,
+          kind: 'formField',
+          fieldType: 'checkbox',
+          fieldName: 'approved_flag',
+          fieldDefault: 'true',
+          x: 72,
+          y: 170,
+          width: 22,
+          height: 22,
+          color: '#1E293B',
+        },
+      ],
+    });
+
+    const flattened = await flattenPdfBytes(withForm);
+    const reloaded = await PDFDocument.load(flattened);
+    expect(reloaded.getForm().getFields()).toHaveLength(0);
+
+    const pages = await extractDocumentPagesText(flattened);
+    expect(pages[0].text).toContain('Northwind Traders');
+  });
+
+  it('sanitizes hidden metadata and resets info dictionary fields', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([595, 842]);
+    doc.setTitle('Confidential Acquisition Brief');
+    doc.setAuthor('Jane Doe');
+    doc.setSubject('M&A');
+    doc.setKeywords(['secret', 'board']);
+    doc.setCreator('Internal Authoring Suite');
+    doc.setProducer('Acme PDF');
+    const raw = await doc.save();
+    const srcBuf = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
+
+    const sanitized = await sanitizePdfBytes(srcBuf, {
+      stripMetadata: true,
+      flattenForms: true,
+      stripOutline: true,
+      stripLinks: true,
+    });
+    const clean = await PDFDocument.load(sanitized, { updateMetadata: false });
+    expect(clean.getTitle() || '').toBe('');
+    expect(clean.getAuthor() || '').toBe('');
+    expect(clean.getSubject() || '').toBe('');
+    expect(clean.getProducer() || '').toBe('');
+  });
+
+  it('imposes multi-page PDFs into 2-up, 4-up, and saddle-stitch booklet sheets', async () => {
+    const src = await createBlankPdf({ paperSize: 'A4', orientation: 'portrait', pageCount: 5 });
+
+    const twoUp = await imposePdfNUp(src, { layout: '2-up', paperSize: 'A4', drawBorders: true });
+    expect((await PDFDocument.load(twoUp)).getPageCount()).toBe(3);
+
+    const fourUp = await imposePdfNUp(src, { layout: '4-up', paperSize: 'A4', marginPt: 16 });
+    expect((await PDFDocument.load(fourUp)).getPageCount()).toBe(2);
+
+    const booklet = await imposePdfNUp(src, { layout: 'booklet', paperSize: 'A4' });
+    // 5 pages padded to multiple of 4 = 8 slots -> 4 duplex half-sheets (2-up each)
+    expect((await PDFDocument.load(booklet)).getPageCount()).toBe(4);
+  });
+
+  it('emits monotonic onProgress updates reaching 100 across Word, Excel, PowerPoint, and split ZIP exports', async () => {
+    const src = await createSampleStructuredPdf();
+
+    const docxPcts: number[] = [];
+    await pdfToDocxBytes(src, 'Report.pdf', {
+      onProgress: (p) => docxPcts.push(p),
+    });
+    expect(docxPcts.length).toBeGreaterThanOrEqual(2);
+    expect(docxPcts[docxPcts.length - 1]).toBe(100);
+
+    const xlsxPcts: number[] = [];
+    await pdfToXlsxBytes(src, {
+      onProgress: (p) => xlsxPcts.push(p),
+    });
+    expect(xlsxPcts.length).toBeGreaterThanOrEqual(2);
+    expect(xlsxPcts[xlsxPcts.length - 1]).toBe(100);
+
+    const pptxPcts: number[] = [];
+    await pdfToPptxBytes(src, {
+      mode: 'editable',
+      onProgress: (p) => pptxPcts.push(p),
+    });
+    expect(pptxPcts.length).toBeGreaterThanOrEqual(2);
+    expect(pptxPcts[pptxPcts.length - 1]).toBe(100);
+
+    const blank3 = await createBlankPdf({ paperSize: 'A4', orientation: 'portrait', pageCount: 3 });
+    const splitPcts: number[] = [];
+    await splitPdfPagesAsZip(blank3, [1, 2, 3], 'Blank.pdf', (p) => splitPcts.push(p));
+    expect(splitPcts.length).toBeGreaterThanOrEqual(3);
+    expect(splitPcts[splitPcts.length - 1]).toBe(100);
+  });
+
+  it('handles pages with empty PDFArray Contents safely during N-Up imposition and page resize', async () => {
+    const doc = await PDFDocument.create();
+    const emptyArrPage = doc.addPage([595, 842]);
+    emptyArrPage.node.set(PDFName.of('Contents'), PDFArray.withContext(doc.context));
+    const drawnPage = doc.addPage([595, 842]);
+    drawnPage.drawText('Page 2 Content', { x: 60, y: 720, size: 14 });
+    const raw = await doc.save();
+    const srcBuf = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
+
+    const imposed = await imposePdfNUp(srcBuf, { layout: '2-up', paperSize: 'A4' });
+    expect((await PDFDocument.load(imposed)).getPageCount()).toBe(1);
+
+    const resized = await resizePdfPages(srcBuf, 'Letter', 'portrait');
+    expect((await PDFDocument.load(resized)).getPageCount()).toBe(2);
   });
 });

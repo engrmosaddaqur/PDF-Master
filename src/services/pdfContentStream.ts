@@ -1,7 +1,6 @@
 import {
   PDFArray,
   PDFDocument,
-  PDFName,
   PDFPage,
   PDFRawStream,
   decodePDFRawStream,

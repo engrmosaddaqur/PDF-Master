@@ -3,6 +3,8 @@ import JSZip from 'jszip';
 import {
   Archive,
   ArrowUpDown,
+  Check,
+  CheckCircle2,
   CheckSquare,
   ChevronDown,
   ChevronUp,
@@ -27,6 +29,8 @@ import {
   RotateCcw,
   Search,
   Share2,
+  ShieldAlert,
+  ShieldCheck,
   Square,
   Star,
   Trash2,
@@ -42,6 +46,7 @@ import type {
 import { getT } from '../i18n/translations';
 import {
   cloneBuffer,
+  computeSha256Hex,
   decryptVaultBytes,
   getPdfDocumentInfo,
   mergePdfs,
@@ -109,6 +114,9 @@ export const FilesTab: React.FC<FilesTabProps> = ({
   } | null>(null);
   const [menuDoc, setMenuDoc] = useState<DocumentRecord | null>(null);
   const [infoDoc, setInfoDoc] = useState<DocumentRecord | null>(null);
+  const [infoLiveHash, setInfoLiveHash] = useState<string | null>(null);
+  const [infoHashChecking, setInfoHashChecking] = useState(false);
+  const [infoHashCopied, setInfoHashCopied] = useState(false);
   const [unlockTarget, setUnlockTarget] = useState<DocumentRecord | null>(null);
   const [unlockPass, setUnlockPass] = useState('');
   const [showUnlockPass, setShowUnlockPass] = useState(false);
@@ -127,6 +135,33 @@ export const FilesTab: React.FC<FilesTabProps> = ({
   const [batchBusy, setBatchBusy] = useState(false);
   const [showBatchMoveModal, setShowBatchMoveModal] = useState(false);
   const [batchTargetFolderId, setBatchTargetFolderId] = useState('');
+
+  useEffect(() => {
+    if (!infoDoc || infoDoc.isVaultLocked) {
+      setInfoLiveHash(null);
+      setInfoHashChecking(false);
+      return;
+    }
+    let cancelled = false;
+    setInfoHashChecking(true);
+    setInfoHashCopied(false);
+    computeSha256Hex(infoDoc.pdfBytes)
+      .then((hex) => {
+        if (!cancelled) {
+          setInfoLiveHash(hex);
+          setInfoHashChecking(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setInfoLiveHash(null);
+          setInfoHashChecking(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [infoDoc]);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -1470,12 +1505,75 @@ export const FilesTab: React.FC<FilesTabProps> = ({
               <p>{language === 'bn' ? 'পৃষ্ঠা' : 'Pages'}: {infoDoc.pageCount}</p>
               <p>{language === 'bn' ? 'আকার' : 'Size'}: {formatBytes(infoDoc.sizeBytes)}</p>
               <p>{language === 'bn' ? 'আপডেট' : 'Updated'}: {new Date(infoDoc.updatedAt).toLocaleString()}</p>
-              {infoDoc.sha256Seal && (
-                <p className="break-all text-emerald-500">
-                  SHA-256 Seal: {infoDoc.sha256Seal}
-                </p>
-              )}
             </div>
+
+            {!infoDoc.isVaultLocked && (
+              <div
+                className={`p-3 rounded-2xl border text-xs space-y-1.5 ${
+                  infoDoc.sha256Seal && !infoHashChecking && infoLiveHash !== infoDoc.sha256Seal
+                    ? 'bg-rose-500/8 border-rose-500/35'
+                    : 'bg-emerald-500/8 border-emerald-500/25'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
+                    {infoDoc.sha256Seal && !infoHashChecking && infoLiveHash !== infoDoc.sha256Seal ? (
+                      <ShieldAlert className="w-4 h-4 text-rose-500 shrink-0" />
+                    ) : infoDoc.sha256Seal && !infoHashChecking && infoLiveHash === infoDoc.sha256Seal ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                    ) : (
+                      <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0" />
+                    )}
+                    <span>
+                      {infoDoc.sha256Seal
+                        ? infoHashChecking
+                          ? language === 'bn'
+                            ? 'অখণ্ডতা যাচাই হচ্ছে...'
+                            : 'Verifying SHA-256 Integrity...'
+                          : infoLiveHash === infoDoc.sha256Seal
+                          ? language === 'bn'
+                            ? 'SHA-256 যাচাইকৃত (অপরিবর্তিত)'
+                            : 'Verified Unmodified'
+                          : language === 'bn'
+                          ? 'সতর্কতা: স্বাক্ষরের পর ফাইল পরিবর্তিত'
+                          : 'Modified Since Signature'
+                        : language === 'bn'
+                        ? 'SHA-256 ফিঙ্গারপ্রিন্ট'
+                        : 'SHA-256 Digest'}
+                    </span>
+                  </div>
+                  {(infoLiveHash || infoDoc.sha256Seal) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const hex = infoLiveHash || infoDoc.sha256Seal;
+                        if (!hex) return;
+                        navigator.clipboard?.writeText(hex).then(() => {
+                          setInfoHashCopied(true);
+                          setTimeout(() => setInfoHashCopied(false), 1800);
+                        }).catch(() => {});
+                      }}
+                      className="px-2 py-1 rounded-lg border border-slate-200 dark:border-[#1E293B] bg-white/80 dark:bg-[#0D1322] text-[11px] font-semibold flex items-center gap-1 shrink-0"
+                    >
+                      {infoHashCopied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                      <span>{infoHashCopied ? (language === 'bn' ? 'কপি' : 'Copied') : 'Copy'}</span>
+                    </button>
+                  )}
+                </div>
+                {(infoDoc.sha256Seal || infoLiveHash) && (
+                  <p className="break-all font-mono-nums text-[11px] text-slate-600 dark:text-slate-300">
+                    {infoDoc.sha256Seal
+                      ? `${language === 'bn' ? 'সিল' : 'Sealed'}: ${infoDoc.sha256Seal}`
+                      : `SHA-256: ${infoLiveHash}`}
+                  </p>
+                )}
+                {infoDoc.sha256Seal && !infoHashChecking && infoLiveHash && infoLiveHash !== infoDoc.sha256Seal && (
+                  <p className="break-all font-mono-nums text-[11px] text-rose-500">
+                    {language === 'bn' ? 'বর্তমান' : 'Current'}: {infoLiveHash}
+                  </p>
+                )}
+              </div>
+            )}
 
             <div className="border-t border-slate-100 dark:border-[#1E293B] pt-3">
               <h4 className="text-xs font-bold flex items-center gap-1.5 mb-2">

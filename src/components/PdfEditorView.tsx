@@ -79,7 +79,6 @@ import type {
   ExtractedTextRun,
   PdfEditorState,
   PdfFontFamily,
-  TextReplacementEdit,
 } from '../types';
 import { getT } from '../i18n/translations';
 import { cloneEditorState } from '../services/storageService';

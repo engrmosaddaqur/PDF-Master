@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import {
   ArrowLeft,
@@ -101,10 +101,14 @@ export const PageOrganizerView: React.FC<PageOrganizerViewProps> = ({
     });
   };
 
+  const loadSeqRef = useRef(0);
+
   const loadThumbnails = async (bytes: ArrayBuffer, count: number) => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     const list: PageTile[] = [];
     for (let i = 0; i < count; i++) {
+      if (loadSeqRef.current !== seq) return;
       const thumb = await renderPageThumbnail(bytes, i + 1, 180).catch(() => '');
       list.push({
         uid: `tile_${i}_${Date.now()}`,
@@ -115,13 +119,17 @@ export const PageOrganizerView: React.FC<PageOrganizerViewProps> = ({
         selected: false,
       });
     }
+    if (loadSeqRef.current !== seq) return;
     setTiles(list);
     setUndoStack([]);
     setLoading(false);
   };
 
   useEffect(() => {
-    loadThumbnails(workingBytes, doc.pageCount);
+    const freshBytes = cloneBuffer(doc.pdfBytes);
+    setWorkingBytes(freshBytes);
+    setErrorMsg(null);
+    void loadThumbnails(freshBytes, doc.pageCount);
   }, [doc.id]);
 
   useEffect(() => {

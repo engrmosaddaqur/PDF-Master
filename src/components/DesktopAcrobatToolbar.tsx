@@ -137,7 +137,7 @@ export const DesktopAcrobatToolbar: React.FC<DesktopAcrobatToolbarProps> = ({
 
         <button
           type="button"
-          onClick={() => openTool('pdfToWord')}
+          onClick={() => openTool('pdfToDocx')}
           title={isBn ? 'পিডিএফ থেকে ওয়ার্ড (.docx)' : 'PDF to Word (.docx)'}
           className="h-[30px] px-2 rounded-[5px] text-[11.5px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/8 flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
         >

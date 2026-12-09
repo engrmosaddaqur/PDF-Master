@@ -71,11 +71,14 @@ function decodeDataUrlBase64Bytes(dataUrl: string, label = 'encoded image'): Uin
   return bytes;
 }
 
+export type ConversionProgressCallback = (pct: number, detail?: string) => void;
+
 export interface ImagesToPdfOptions {
   fitMode?: ImageToPdfFitMode;
   marginPt?: number;
   quality?: number;
   preserveOriginalEncoding?: boolean;
+  onProgress?: ConversionProgressCallback;
 }
 
 export interface PdfToDocxOptions {
@@ -84,6 +87,7 @@ export interface PdfToDocxOptions {
   preservePageBreaks?: boolean;
   layoutMode?: 'flowing' | 'exact';
   ocrLang?: OcrLanguage;
+  onProgress?: ConversionProgressCallback;
 }
 
 export interface PdfToXlsxOptions {
@@ -91,12 +95,14 @@ export interface PdfToXlsxOptions {
   useOcr?: boolean;
   tablesOnly?: boolean;
   ocrLang?: OcrLanguage;
+  onProgress?: ConversionProgressCallback;
 }
 
 export interface PdfToPptxOptions {
   mode?: 'editable' | 'visual';
   useOcr?: boolean;
   ocrLang?: OcrLanguage;
+  onProgress?: ConversionProgressCallback;
 }
 
 function isPngMagic(bytes: Uint8Array): boolean {
@@ -171,9 +177,15 @@ export async function imagesToPdf(
   const fitMode: ImageToPdfFitMode = options?.fitMode || 'a4-fit';
   const quality = Math.max(0.6, Math.min(0.98, options?.quality ?? 0.92));
   const preserveOriginal = options?.preserveOriginalEncoding ?? true;
+  const onProgress = options?.onProgress;
   const doc = await PDFDocument.create();
 
-  for (const file of files) {
+  for (let fileIdx = 0; fileIdx < files.length; fileIdx++) {
+    const file = files[fileIdx];
+    onProgress?.(
+      Math.round((fileIdx / Math.max(1, files.length)) * 90),
+      `Image ${fileIdx + 1} / ${files.length}`
+    );
     const rawBuf = await file.arrayBuffer();
     const rawBytes = new Uint8Array(rawBuf);
     const isPng = isPngMagic(rawBytes);
@@ -259,7 +271,9 @@ export async function imagesToPdf(
       });
     }
   }
+  onProgress?.(95, 'Saving PDF...');
   const out = await doc.save();
+  onProgress?.(100);
   return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
 }
 
@@ -267,7 +281,7 @@ export async function pdfToImagesZip(
   pdfBytes: ArrayBuffer,
   format: 'image/png' | 'image/jpeg' | 'image/webp' = 'image/png',
   renderScale = 2,
-  options?: { quality?: number; pageNumbers?: number[] }
+  options?: { quality?: number; pageNumbers?: number[]; onProgress?: ConversionProgressCallback }
 ): Promise<{ zipBuffer: ArrayBuffer; previewImages: string[]; renderedPages: number[] }> {
   const pdf = await getSharedPdfDocument(pdfBytes);
   const count = pdf.numPages;
@@ -284,9 +298,14 @@ export async function pdfToImagesZip(
   const renderedPages: number[] = [];
   const ext = format === 'image/png' ? 'png' : format === 'image/webp' ? 'webp' : 'jpg';
   const quality = options?.quality ?? 0.92;
+  const onProgress = options?.onProgress;
 
   for (let idx = 0; idx < targetPages.length; idx++) {
     const p = targetPages[idx];
+    onProgress?.(
+      Math.round((idx / Math.max(1, targetPages.length)) * 90),
+      `Page ${idx + 1} / ${targetPages.length}`
+    );
     const dataUrl = await renderPageToDataUrl(pdfBytes, p, renderScale, format, quality);
     previewImages.push(dataUrl);
     renderedPages.push(p);
@@ -295,14 +314,17 @@ export async function pdfToImagesZip(
     if (idx % 6 === 5) await new Promise((r) => setTimeout(r, 0));
   }
 
+  onProgress?.(94, 'Archiving...');
   const zipBuffer = await zip.generateAsync({ type: 'arraybuffer' });
+  onProgress?.(100);
   return { zipBuffer, previewImages, renderedPages };
 }
 
 export async function splitPdfPagesAsZip(
   pdfBytes: ArrayBuffer,
   pageNumbers1Based: number[],
-  baseName: string
+  baseName: string,
+  onProgress?: ConversionProgressCallback
 ): Promise<ArrayBuffer> {
   const src = await PDFDocument.load(cloneBuffer(pdfBytes), { ignoreEncryption: true });
   assertPdfNotEncrypted(src);
@@ -316,7 +338,12 @@ export async function splitPdfPagesAsZip(
   const zip = new JSZip();
   const cleanBase = baseName.replace(/\.pdf$/i, '') || 'document';
 
-  for (const pageNum of validPages) {
+  for (let idx = 0; idx < validPages.length; idx++) {
+    const pageNum = validPages[idx];
+    onProgress?.(
+      Math.round((idx / Math.max(1, validPages.length)) * 90),
+      `Page ${idx + 1} / ${validPages.length}`
+    );
     const singleDoc = await PDFDocument.create();
     const [copied] = await singleDoc.copyPages(src, [pageNum - 1]);
     singleDoc.addPage(copied);
@@ -326,7 +353,10 @@ export async function splitPdfPagesAsZip(
       out
     );
   }
-  return zip.generateAsync({ type: 'arraybuffer' });
+  onProgress?.(95, 'Building ZIP...');
+  const zipOut = await zip.generateAsync({ type: 'arraybuffer' });
+  onProgress?.(100);
+  return zipOut;
 }
 
 type PositionedSpan = RichTextSpan;
@@ -390,18 +420,6 @@ type PageBlock =
         colorHex: string;
       }>;
     };
-
-async function extractVisualSpansPerPage(pdfBytes: ArrayBuffer): Promise<
-  Array<{ pageNumber: number; width: number; height: number; spans: PositionedSpan[] }>
-> {
-  const rich = await extractRichPdfLayout(pdfBytes, { extractImages: false });
-  return rich.map((p) => ({
-    pageNumber: p.pageNumber,
-    width: p.width,
-    height: p.height,
-    spans: p.spans,
-  }));
-}
 
 function splitRowIntoCells(spans: PositionedSpan[]): RowCell[] {
   const cells: RowCell[] = [];
@@ -915,7 +933,9 @@ export async function pdfToDocxBytes(
   const preservePageBreaks = options?.preservePageBreaks ?? true;
   const layoutMode = options?.layoutMode ?? 'flowing';
   const ocrLang: OcrLanguage = options?.ocrLang ?? 'eng+ben';
+  const onProgress = options?.onProgress;
 
+  onProgress?.(8, 'Analyzing PDF layout...');
   const pages = await extractRichPdfLayout(pdfBytes, { extractImages: true });
   const { headerTexts, footerTexts } = detectRepeatingHeaderFooterTexts(pages);
 
@@ -941,6 +961,10 @@ export async function pdfToDocxBytes(
 
   try {
     for (let pageIdx = 0; pageIdx < pages.length; pageIdx++) {
+      onProgress?.(
+        15 + Math.round((pageIdx / Math.max(1, pages.length)) * 75),
+        `Page ${pageIdx + 1} / ${pages.length}`
+      );
       const page = pages[pageIdx];
       if (pageIdx > 0 && preservePageBreaks) {
         children.push(new Paragraph({ children: [new PageBreak()] }));
@@ -1318,8 +1342,11 @@ export async function pdfToDocxBytes(
       },
     ],
   });
+  onProgress?.(94, 'Packaging DOCX...');
   const blob = await Packer.toBlob(docx);
-  return { buffer: await blob.arrayBuffer(), extractedChars, ocrUsed };
+  const outBuf = await blob.arrayBuffer();
+  onProgress?.(100);
+  return { buffer: outBuf, extractedChars, ocrUsed };
 }
 
 interface ParsedExcelCell {
@@ -1490,7 +1517,9 @@ export async function pdfToXlsxBytes(
   const useOcr = options?.useOcr ?? false;
   const tablesOnly = options?.tablesOnly ?? false;
   const ocrLang: OcrLanguage = options?.ocrLang ?? 'eng+ben';
+  const onProgress = options?.onProgress;
 
+  onProgress?.(10, 'Scanning tables...');
   const pages = await extractRichPdfLayout(pdfBytes, { extractImages: false });
   const wb = XLSX.utils.book_new();
   let extractedChars = 0;
@@ -1500,7 +1529,12 @@ export async function pdfToXlsxBytes(
   let ocrSession: OcrWorkerSession | null = null;
 
   try {
-    for (const page of pages) {
+    for (let pageIdx = 0; pageIdx < pages.length; pageIdx++) {
+      const page = pages[pageIdx];
+      onProgress?.(
+        18 + Math.round((pageIdx / Math.max(1, pages.length)) * 74),
+        `Page ${pageIdx + 1} / ${pages.length}`
+      );
       const rows = clusterSpansIntoRows(page.spans, page.width);
       let pageParsedRows: Array<Array<ParsedExcelCell>> = [];
 
@@ -1602,7 +1636,9 @@ export async function pdfToXlsxBytes(
     XLSX.utils.book_append_sheet(wb, ws, 'All_Pages');
   }
 
+  onProgress?.(95, 'Writing XLSX...');
   const buffer = XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer;
+  onProgress?.(100);
   return { buffer, extractedChars, ocrUsed };
 }
 
@@ -1650,7 +1686,9 @@ export async function pdfToPptxBytes(
   const mode = options?.mode ?? 'editable';
   const useOcr = options?.useOcr ?? false;
   const ocrLang: OcrLanguage = options?.ocrLang ?? 'eng+ben';
+  const onProgress = options?.onProgress;
 
+  onProgress?.(8, 'Reading slides...');
   const pages = await extractRichPdfLayout(pdfBytes, { extractImages: mode === 'editable' });
   const firstPage = pages[0] || {
     pageNumber: 1,
@@ -1674,7 +1712,9 @@ export async function pdfToPptxBytes(
   let editableBlocks = 0;
 
   if (mode === 'visual') {
-    const { previewImages } = await pdfToImagesZip(pdfBytes, 'image/jpeg', 2.2);
+    const { previewImages } = await pdfToImagesZip(pdfBytes, 'image/jpeg', 2.2, {
+      onProgress: (p, d) => onProgress?.(Math.min(92, Math.round(p * 0.92)), d),
+    });
     const dimsList = await Promise.all(previewImages.map((url) => measureImageDataUrlSize(url)));
 
     zip.file(
@@ -1777,6 +1817,10 @@ export async function pdfToPptxBytes(
 
   try {
     for (let pIdx = 0; pIdx < pages.length; pIdx++) {
+      onProgress?.(
+        15 + Math.round((pIdx / Math.max(1, pages.length)) * 78),
+        `Slide ${pIdx + 1} / ${pages.length}`
+      );
       const page = pages[pIdx];
       const slideIdx = pIdx + 1;
       const rows = clusterSpansIntoRows(page.spans, page.width);
@@ -2104,7 +2148,9 @@ export async function pdfToPptxBytes(
 </Relationships>`
   );
 
+  onProgress?.(95, 'Packaging PPTX...');
   const buffer = await zip.generateAsync({ type: 'arraybuffer' });
+  onProgress?.(100);
   return { buffer, slideCount, editableBlocks };
 }
 
