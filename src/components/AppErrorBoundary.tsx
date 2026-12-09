@@ -32,6 +32,22 @@ export class AppErrorBoundary extends React.Component<
 
   componentDidCatch(error: unknown, info: React.ErrorInfo): void {
     console.error('Workspace boundary caught error:', error, info.componentStack);
+    const msg = error instanceof Error ? error.message : String(error || '');
+    const isStaleReactMismatch =
+      /Invalid hook call|Cannot read properties of null \(reading '(?:useRef|useState|useEffect|useMemo|useCallback|useContext|useLayoutEffect)'\)/i.test(
+        msg
+      );
+    if (isStaleReactMismatch && typeof window !== 'undefined') {
+      try {
+        const lastReload = Number(window.sessionStorage.getItem('pm_hook_reload_ts') || '0');
+        if (Date.now() - lastReload > 10_000) {
+          window.sessionStorage.setItem('pm_hook_reload_ts', String(Date.now()));
+          window.location.reload();
+        }
+      } catch {
+        // Ignore sessionStorage restrictions in private frames
+      }
+    }
   }
 
   private handleRetry = () => {

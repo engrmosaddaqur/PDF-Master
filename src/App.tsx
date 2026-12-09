@@ -99,7 +99,24 @@ function lazyWithRetry<T extends React.ComponentType<any>>(
       await new Promise((r) => setTimeout(r, 250));
       try {
         return await loader();
-      } catch {
+      } catch (secondErr) {
+        const msg = secondErr instanceof Error ? secondErr.message : String(secondErr || '');
+        if (
+          /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module/i.test(
+            msg
+          ) &&
+          typeof window !== 'undefined'
+        ) {
+          try {
+            const lastReload = Number(window.sessionStorage.getItem('pm_chunk_reload_ts') || '0');
+            if (Date.now() - lastReload > 10_000) {
+              window.sessionStorage.setItem('pm_chunk_reload_ts', String(Date.now()));
+              window.location.reload();
+            }
+          } catch {
+            // Ignore sessionStorage errors
+          }
+        }
         throw firstErr;
       }
     }

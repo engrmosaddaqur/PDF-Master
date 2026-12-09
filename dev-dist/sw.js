@@ -78,12 +78,30 @@ define(['./workbox-afac4cd2'], (function (workbox) { 'use strict';
    */
   workbox.precacheAndRoute([{
     "url": "index.html",
-    "revision": "0.oqopbrrmmo8"
+    "revision": "0.l5vcri4pdb"
   }], {});
   workbox.cleanupOutdatedCaches();
   workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("index.html"), {
     allowlist: [/^\/$/]
   }));
+  workbox.registerRoute(/^https:\/\/tessdata\.projectnaptha\.com\/.*/i, new workbox.CacheFirst({
+    "cacheName": "tesseract-langdata-cache",
+    plugins: [new workbox.ExpirationPlugin({
+      maxEntries: 12,
+      maxAgeSeconds: 31536000
+    }), new workbox.CacheableResponsePlugin({
+      statuses: [0, 200]
+    })]
+  }), 'GET');
+  workbox.registerRoute(/^https:\/\/cdn\.jsdelivr\.net\/npm\/tesseract\.js.*/i, new workbox.CacheFirst({
+    "cacheName": "tesseract-core-cache",
+    plugins: [new workbox.ExpirationPlugin({
+      maxEntries: 15,
+      maxAgeSeconds: 31536000
+    }), new workbox.CacheableResponsePlugin({
+      statuses: [0, 200]
+    })]
+  }), 'GET');
   workbox.registerRoute(/^https:\/\/fonts\.googleapis\.com\/.*/i, new workbox.CacheFirst({
     "cacheName": "google-fonts-cache",
     plugins: [new workbox.ExpirationPlugin({
