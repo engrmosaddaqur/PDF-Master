@@ -2,48 +2,66 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import JSZip from 'jszip';
 import {
   ArrowLeft,
+  ArrowUpDown,
   Bookmark,
   BookOpen,
   Check,
   CheckSquare,
   ChevronLeft,
   ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
   Columns2,
   Copy,
+  CopyPlus,
   Crop,
   Download,
   Edit3,
   Eye,
   EyeOff,
   FileCheck2,
+  FilePlus2,
+  FileText,
   FolderPlus,
+  Hand,
   HardDriveDownload,
+  Hash,
   Home,
+  Image as ImageIcon,
   Images,
   Info,
   Layers,
+  LayoutGrid,
+  ListTree,
   Loader2,
   Lock,
   Maximize2,
   Minimize2,
   Moon,
-  MoreVertical,
+  MoveHorizontal,
   PanelLeft,
   PanelLeftClose,
   PanelRight,
   Printer,
   RotateCcw,
   RotateCw,
+  Rows3,
+  Scan,
+  Scissors,
   Search,
   Share2,
+  SlidersHorizontal,
   Sparkles,
+  Square,
   Sun,
   TextCursorInput,
+  Trash2,
   ZoomIn,
   ZoomOut,
   X,
 } from 'lucide-react';
 import type {
+  ActiveWorkspace,
   AppLanguage,
   DocumentRecord,
   ExtractedTextRun,
@@ -61,6 +79,7 @@ import {
   extractDocumentPagesText,
   extractPageTextBoxes,
   extractPdfFormFields,
+  extractPdfOutline,
   extractSinglePageText,
   getPdfDocumentInfo,
   getPdfPageDimension,
@@ -70,6 +89,7 @@ import {
   organizePdfPages,
   type PageNumberPosition,
   parsePageSelectionSpec,
+  type PdfOutlineEntry,
   remapBookmarksAfterPlan,
   renderPageThumbnail,
   renderPageToCanvas,
@@ -115,6 +135,8 @@ interface PdfViewerViewProps {
   onOpenFullApp?: () => void;
   onOpenEditor: () => void;
   onOpenOrganizer: () => void;
+  onOpenUniversalWorkspace?: (ws: ActiveWorkspace) => Promise<void> | void;
+  onOpenAllTools?: () => void;
 }
 
 type ReadingMode = 'normal' | 'sepia' | 'night';
@@ -466,6 +488,8 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
   onOpenFullApp,
   onOpenEditor,
   onOpenOrganizer,
+  onOpenUniversalWorkspace,
+  onOpenAllTools,
 }) => {
   const t = getT(language);
   const { isDesktopMode, isTabletMode, isMobileMode } = useUiMode();
@@ -503,11 +527,14 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
   const [formValues, setFormValues] = useState<Record<string, { value: string; checked: boolean }>>({});
   const [showFormListModal, setShowFormListModal] = useState(false);
   const [savingForm, setSavingForm] = useState(false);
-  const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [showLeftRail, setShowLeftRail] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 640 : true
   );
-  const [showRightPane, setShowRightPane] = useState(true);
+  const [showRightPane, setShowRightPane] = useState(false);
+  const [rightPaneTab, setRightPaneTab] = useState<'controls' | 'outline' | 'marks'>('controls');
+  const [outlineEntries, setOutlineEntries] = useState<PdfOutlineEntry[]>([]);
+  const [outlineLoaded, setOutlineLoaded] = useState(false);
+  const [loadingOutline, setLoadingOutline] = useState(false);
   const [viewerContextMenu, setViewerContextMenu] = useState<{ x: number; y: number } | null>(null);
 
   // Left Thumbnail Panel Customization State
@@ -778,6 +805,36 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     };
   }, [showTextModal, currentPage, effectivePdfBytes, pageTexts]);
 
+  useEffect(() => {
+    setOutlineEntries([]);
+    setOutlineLoaded(false);
+  }, [thumbRevisionKey]);
+
+  useEffect(() => {
+    if (!showRightPane || rightPaneTab !== 'outline' || outlineLoaded) return;
+    let active = true;
+    setLoadingOutline(true);
+    extractPdfOutline(effectivePdfBytes)
+      .then((list) => {
+        if (active) {
+          setOutlineEntries(list);
+          setOutlineLoaded(true);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setOutlineEntries([]);
+          setOutlineLoaded(true);
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingOutline(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [showRightPane, rightPaneTab, outlineLoaded, effectivePdfBytes]);
+
   const jumpToPage = useCallback(
     (targetPage: number) => {
       const safe = Math.max(1, Math.min(doc.pageCount, targetPage));
@@ -959,11 +1016,6 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
         if (showTextModal) {
           e.preventDefault();
           setShowTextModal(false);
-          return;
-        }
-        if (showMoreMenu) {
-          e.preventDefault();
-          setShowMoreMenu(false);
           return;
         }
         if (showSearch) {
@@ -2300,145 +2352,23 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     return Array.from(map.values());
   }, [formFields]);
 
-  const moreMenuDropdown = showMoreMenu ? (
-    <>
-      <div
-        className="fixed inset-0 z-40"
-        onClick={() => setShowMoreMenu(false)}
-      />
-      <div className="absolute right-0 top-10 z-50 w-60 rounded-xl bg-white dark:bg-[#171B24] border border-slate-200 dark:border-[#2C3546] shadow-2xl py-1.5 overflow-hidden">
-        <button
-          type="button"
-          onClick={() => {
-            setShowMoreMenu(false);
-            void saveBufferToDeviceStorage(doc.pdfBytes, doc.name, 'application/pdf');
-          }}
-          className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-[#2563EB] dark:text-cyan-400 hover:bg-slate-100 dark:hover:bg-[#1A243B] flex items-center gap-2.5"
-        >
-          <HardDriveDownload className="w-4 h-4 shrink-0" />
-          <span>{t.viewer.saveToLocalStorage}</span>
-        </button>
+  const launchWorkspace = (ws: ActiveWorkspace) => {
+    if (onOpenUniversalWorkspace) {
+      void onOpenUniversalWorkspace(ws);
+    } else {
+      onOpenAllTools?.();
+    }
+  };
 
-        {isExternalSession && onSaveExternalToVault && (
-          <button
-            type="button"
-            onClick={() => {
-              setShowMoreMenu(false);
-              void onSaveExternalToVault(doc);
-            }}
-            className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#1A243B] flex items-center gap-2.5"
-          >
-            <FolderPlus className="w-4 h-4 text-emerald-500 shrink-0" />
-            <span>{t.viewer.saveToVault}</span>
-          </button>
-        )}
-
-        <button
-          type="button"
-          onClick={() => {
-            setShowMoreMenu(false);
-            onOpenEditor();
-          }}
-          className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#1A243B] flex items-center gap-2.5"
-        >
-          <Edit3 className="w-4 h-4 text-[#2563EB] shrink-0" />
-          <span>{t.viewer.editMode}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            setShowMoreMenu(false);
-            onOpenOrganizer();
-          }}
-          className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1A243B] flex items-center gap-2.5"
-        >
-          <Layers className="w-4 h-4 text-slate-500 shrink-0" />
-          <span>{t.viewer.organize}</span>
-        </button>
-
-        <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
-
-        <button
-          type="button"
-          onClick={() => {
-            setShowMoreMenu(false);
-            void handleShare();
-          }}
-          className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1A243B] flex items-center gap-2.5"
-        >
-          <Share2 className="w-4 h-4 text-slate-500 shrink-0" />
-          <span>{t.viewer.share}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            setShowMoreMenu(false);
-            void handleRotateSave();
-          }}
-          className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1A243B] flex items-center gap-2.5"
-        >
-          <RotateCw className="w-4 h-4 text-slate-500 shrink-0" />
-          <span>{t.viewer.rotate}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            setShowMoreMenu(false);
-            openCropModal();
-          }}
-          className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1A243B] flex items-center gap-2.5"
-        >
-          <Crop className="w-4 h-4 text-cyan-500 shrink-0" />
-          <span>{t.viewer.cropPage}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            setShowMoreMenu(false);
-            void handlePrintPdf();
-          }}
-          disabled={printingPdf}
-          className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1A243B] flex items-center gap-2.5 disabled:opacity-50"
-        >
-          <Printer className="w-4 h-4 text-slate-500 shrink-0" />
-          <span>{language === 'bn' ? 'প্রিন্ট পিডিএফ' : 'Print PDF'}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            setShowMoreMenu(false);
-            setShowTextModal(true);
-          }}
-          className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1A243B] flex items-center gap-2.5"
-        >
-          <Copy className="w-4 h-4 text-slate-500 shrink-0" />
-          <span>{t.viewer.copyText}</span>
-        </button>
-
-        {isExternalSession && onOpenFullApp && (
-          <>
-            <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
-            <button
-              type="button"
-              onClick={() => {
-                setShowMoreMenu(false);
-                onOpenFullApp();
-              }}
-              className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:bg-slate-100 dark:hover:bg-[#1A243B] flex items-center gap-2.5"
-            >
-              <Home className="w-4 h-4 shrink-0" />
-              <span>{t.viewer.openFullApp}</span>
-            </button>
-          </>
-        )}
-      </div>
-    </>
-  ) : null;
+  const controlTargetPages =
+    selectedThumbPages.length > 0 ? selectedThumbPages : [currentPage];
+  const scalePercent = Math.round(scale * 100);
+  const presetZoomPercents = [50, 75, 100, 125, 150, 200, 300];
+  const isPresetZoom = presetZoomPercents.includes(scalePercent);
+  const pageWidthMm = Math.round((defaultPageDims.width * 25.4) / 72);
+  const pageHeightMm = Math.round((defaultPageDims.height * 25.4) / 72);
+  const ribbonIconBtnCls =
+    'h-7 w-7 rounded-[5px] flex items-center justify-center shrink-0 transition-colors disabled:opacity-35';
 
   return (
     <div
@@ -2452,441 +2382,35 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
           : 'bg-[#E5E9F0] dark:bg-[#0D1118]'
       }`}
     >
-      {/* Unified Single-Row Desktop Acrobat Context Ribbon (Desktop Mode) */}
-      {!isFullscreen && isDesktopMode && (
-        <div className="flex items-center justify-between gap-2 px-3 h-[42px] bg-[#F5F7FA] dark:bg-[#161A23] border-b border-slate-300/80 dark:border-[#252D3B] shrink-0 relative overflow-x-auto no-scrollbar">
-          {/* Left: Panel Toggle, Close/Back, Page Navigation, Zoom & Fit */}
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={handleClose}
-              title={language === 'bn' ? 'হোমে ফিরে যান' : 'Back to Home'}
-              className="h-7 px-2 rounded-[4px] hover:bg-slate-200/70 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200 flex items-center gap-1 text-[11.5px] font-medium shrink-0"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span className="hidden lg:inline">{language === 'bn' ? 'বন্ধ' : 'Close'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowLeftRail((v) => !v)}
-              title={language === 'bn' ? 'থাম্বনেইল চালু/বন্ধ' : 'Toggle Thumbnail'}
-              className={`flex h-7 w-7 items-center justify-center rounded-[4px] transition-colors shrink-0 ${
-                showLeftRail
-                  ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
-              }`}
-            >
-              <PanelLeft className="w-3.5 h-3.5" />
-            </button>
-
-            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] shrink-0" />
-
-            {/* Page Prev / Jump / Next */}
-            <div className="flex items-center gap-0.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => jumpToPage(currentPage - 1)}
-                disabled={currentPage <= 1}
-                aria-label="Previous page"
-                className="h-7 w-6 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10 disabled:opacity-35"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" />
-              </button>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const parsed = parseInt(pageJumpInput, 10);
-                  if (!Number.isNaN(parsed)) jumpToPage(parsed);
-                }}
-                className="flex items-center gap-1 text-[11.5px] font-mono-nums text-slate-600 dark:text-slate-300"
-              >
-                <input
-                  type="number"
-                  min={1}
-                  max={doc.pageCount}
-                  value={pageJumpInput}
-                  onChange={(e) => setPageJumpInput(e.target.value)}
-                  onBlur={() => {
-                    const parsed = parseInt(pageJumpInput, 10);
-                    if (!Number.isNaN(parsed) && parsed !== currentPage) {
-                      jumpToPage(parsed);
-                    } else {
-                      setPageJumpInput(String(currentPage));
-                    }
-                  }}
-                  aria-label="Jump to page number"
-                  className="w-10 h-6 px-1 text-center rounded-[4px] bg-white dark:bg-[#10141C] text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-[#2C3546]"
-                />
-                <span>/ {doc.pageCount}</span>
-              </form>
-              <button
-                type="button"
-                onClick={() => jumpToPage(currentPage + 1)}
-                disabled={currentPage >= doc.pageCount}
-                aria-label="Next page"
-                className="h-7 w-6 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10 disabled:opacity-35"
-              >
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
-
-            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] shrink-0" />
-
-            {/* Zoom & Fit Controls */}
-            <div className="flex items-center gap-0.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => setScale((s) => Math.max(0.35, Number((s - 0.15).toFixed(2))))}
-                title="Zoom Out (Ctrl+-)"
-                className="h-7 w-7 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10"
-              >
-                <ZoomOut className="w-3.5 h-3.5" />
-              </button>
-              <span className="w-11 text-center font-mono-nums text-[11.5px] font-semibold text-slate-700 dark:text-slate-200">
-                {Math.round(scale * 100)}%
-              </span>
-              <button
-                type="button"
-                onClick={() => setScale((s) => Math.min(4.0, Number((s + 0.15).toFixed(2))))}
-                title="Zoom In (Ctrl+=)"
-                className="h-7 w-7 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10"
-              >
-                <ZoomIn className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={handleFitWidth}
-                className="h-7 px-2 rounded-[4px] text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-white/10 whitespace-nowrap"
-              >
-                {t.viewer.fitWidth}
-              </button>
-              <button
-                type="button"
-                onClick={handleFitPage}
-                className="hidden xl:inline-flex items-center h-7 px-2 rounded-[4px] text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-white/10 whitespace-nowrap"
-              >
-                {t.viewer.fitPage}
-              </button>
-            </div>
-
-            <span className="hidden xl:inline-block h-4 w-px bg-slate-300 dark:bg-[#2A3242] shrink-0" />
-
-            {/* View Layout + Eye-Comfort + Text Select */}
-            <div className="hidden xl:flex items-center gap-0.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => setViewMode('continuous')}
-                title={t.viewer.continuous}
-                className={`h-7 px-2 rounded-[4px] text-[11px] font-medium ${
-                  viewMode === 'continuous'
-                    ? 'bg-white dark:bg-[#242B38] text-[#2563EB] dark:text-cyan-400 shadow-xs border border-slate-300/70 dark:border-[#323C4F]'
-                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
-                }`}
-              >
-                {t.viewer.continuous}
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode('single')}
-                title={t.viewer.single}
-                className={`h-7 px-2 rounded-[4px] text-[11px] font-medium ${
-                  viewMode === 'single'
-                    ? 'bg-white dark:bg-[#242B38] text-[#2563EB] dark:text-cyan-400 shadow-xs border border-slate-300/70 dark:border-[#323C4F]'
-                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
-                }`}
-              >
-                {t.viewer.single}
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode('double')}
-                title={language === 'bn' ? '২-পৃষ্ঠা স্প্রেড' : '2-Page Spread'}
-                className={`h-7 px-2 rounded-[4px] text-[11px] font-medium flex items-center gap-1 ${
-                  viewMode === 'double'
-                    ? 'bg-white dark:bg-[#242B38] text-[#2563EB] dark:text-cyan-400 shadow-xs border border-slate-300/70 dark:border-[#323C4F]'
-                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
-                }`}
-              >
-                <Columns2 className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={cycleReadingMode}
-                title={t.viewer.normalMode}
-                className="h-7 w-7 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10"
-              >
-                {readingMode === 'night' ? (
-                  <Moon className="w-3.5 h-3.5 text-cyan-400" />
-                ) : readingMode === 'sepia' ? (
-                  <BookOpen className="w-3.5 h-3.5 text-amber-600" />
-                ) : (
-                  <Sun className="w-3.5 h-3.5" />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => setTextSelectEnabled((v) => !v)}
-                title={t.viewer.textSelect}
-                className={`h-7 px-2 rounded-[4px] text-[11px] font-medium flex items-center gap-1 ${
-                  textSelectEnabled
-                    ? 'bg-[#2563EB] text-white'
-                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
-                }`}
-              >
-                <TextCursorInput className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-
-          {/* Right: Acrobat Document Actions */}
-          <div className="flex items-center gap-1 shrink-0">
-            {formFields.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setFormFillMode((v) => !v)}
-                className={`h-7 px-2 rounded-[4px] text-[11px] font-semibold flex items-center gap-1 ${
-                  formFillMode
-                    ? 'bg-emerald-600 text-white'
-                    : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
-                }`}
-              >
-                <CheckSquare className="w-3.5 h-3.5" />
-                <span>
-                  {t.viewer.forms} ({uniqueFieldDescriptors.length})
-                </span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={onOpenEditor}
-              className="h-7 px-2.5 rounded-[4px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[11.5px] font-semibold flex items-center gap-1.5 transition-colors"
-            >
-              <Edit3 className="w-3.5 h-3.5" />
-              <span>{t.viewer.editMode}</span>
-            </button>
-            <button
-              type="button"
-              onClick={onOpenOrganizer}
-              className="h-7 px-2 rounded-[4px] border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#1E2430] hover:bg-slate-100 dark:hover:bg-[#262E3D] text-[11.5px] font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1"
-            >
-              <Layers className="w-3.5 h-3.5" />
-              <span className="hidden lg:inline">{t.viewer.organize}</span>
-            </button>
-            <button
-              type="button"
-              onClick={openCropModal}
-              title={t.viewer.cropPage}
-              className="h-7 px-2 rounded-[4px] border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#1E2430] hover:bg-slate-100 dark:hover:bg-[#262E3D] text-[11.5px] font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1"
-            >
-              <Crop className="w-3.5 h-3.5 text-cyan-500" />
-              <span className="hidden lg:inline">{t.viewer.cropPage}</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleRotateSave}
-              title={t.viewer.rotate}
-              className="h-7 w-7 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10"
-            >
-              <RotateCw className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => void saveBufferToDeviceStorage(doc.pdfBytes, doc.name, 'application/pdf')}
-              title={t.viewer.saveToLocalStorage}
-              className="h-7 w-7 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10"
-            >
-              <HardDriveDownload className="w-3.5 h-3.5 text-[#2563EB]" />
-            </button>
-            <button
-              type="button"
-              onClick={() => void handlePrintPdf()}
-              disabled={printingPdf}
-              title={language === 'bn' ? 'প্রিন্ট পিডিএফ' : 'Print PDF'}
-              className="h-7 w-7 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10 disabled:opacity-45"
-            >
-              <Printer className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowSearch((v) => !v)}
-              title="Find (Ctrl+F)"
-              className={`h-7 w-7 flex items-center justify-center rounded-[4px] ${
-                showSearch
-                  ? 'bg-[#2563EB]/15 text-[#2563EB]'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
-              }`}
-            >
-              <Search className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={toggleBookmark}
-              title={t.viewer.bookmark}
-              className={`h-7 w-7 flex items-center justify-center rounded-[4px] ${
-                isCurrentBookmarked
-                  ? 'text-[#2563EB]'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
-              }`}
-            >
-              <Bookmark className={`w-3.5 h-3.5 ${isCurrentBookmarked ? 'fill-current' : ''}`} />
-            </button>
-            <button
-              type="button"
-              onClick={() => window.dispatchEvent(new CustomEvent('pm-open-properties'))}
-              title={language === 'bn' ? 'ডকুমেন্ট প্রোপার্টিজ (Ctrl+D)' : 'Document Properties (Ctrl+D)'}
-              className="h-7 w-7 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10"
-            >
-              <Info className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowRightPane((v) => !v)}
-              title={language === 'bn' ? 'ডানদিকের টুলস প্যানেল' : 'Toggle Quick-Tools Pane'}
-              className={`flex h-7 w-7 items-center justify-center rounded-[4px] transition-colors ${
-                showRightPane
-                  ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
-              }`}
-            >
-              <PanelRight className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setIsFullscreen(true)}
-              title="Fullscreen (F11)"
-              className="h-7 w-7 flex items-center justify-center rounded-[4px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10"
-            >
-              <Maximize2 className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Tablet Mode Touch-Ergonomic Toolbar */}
-      {!isFullscreen && isTabletMode && (
-        <header className="flex items-center justify-between gap-2 px-3 min-h-[48px] bg-white/95 dark:bg-[#161A23]/95 backdrop-blur-md border-b border-slate-200 dark:border-[#252D3B] shrink-0 relative">
+      {/* Slim Document Bar for Tablet & Mobile Modes */}
+      {!isFullscreen && !isDesktopMode && (
+        <header className="flex items-center justify-between gap-2 px-2.5 h-[40px] bg-white dark:bg-[#141821] border-b border-slate-200 dark:border-[#252D3B] shrink-0">
           <div className="flex items-center gap-1.5 min-w-0">
             <button
               type="button"
               onClick={handleClose}
               aria-label="Back"
-              className="min-h-[38px] px-2.5 rounded-lg hover:bg-slate-100 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200 flex items-center gap-1 text-xs font-semibold shrink-0 whitespace-nowrap"
+              className="h-7 px-2 rounded-md hover:bg-slate-100 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200 flex items-center gap-1 text-xs font-semibold shrink-0"
             >
               <ArrowLeft className="w-4 h-4" />
-              <span>{language === 'bn' ? 'বন্ধ' : 'Close'}</span>
+              {isTabletMode && <span>{language === 'bn' ? 'বন্ধ' : 'Close'}</span>}
             </button>
-
-            <button
-              type="button"
-              onClick={() => setShowLeftRail((v) => !v)}
-              title={language === 'bn' ? 'থাম্বনেইল চালু/বন্ধ' : 'Toggle Thumbnail'}
-              className={`min-h-[38px] px-2.5 rounded-lg flex items-center gap-1.5 text-xs font-semibold shrink-0 whitespace-nowrap transition-colors ${
-                showLeftRail
-                  ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
-                  : 'bg-slate-100 dark:bg-[#1E2534] hover:bg-slate-200 dark:hover:bg-white/15 text-slate-700 dark:text-slate-200'
-              }`}
-            >
-              <Images className="w-4 h-4" />
-              <span>{language === 'bn' ? 'থাম্বনেইল' : 'Thumbnail'}</span>
-            </button>
-
-            <div className="flex items-center gap-0.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => jumpToPage(currentPage - 1)}
-                disabled={currentPage <= 1}
-                aria-label="Previous page"
-                className="min-h-[38px] min-w-[34px] flex items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 disabled:opacity-35"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const parsed = parseInt(pageJumpInput, 10);
-                  if (!Number.isNaN(parsed)) jumpToPage(parsed);
-                }}
-                className="flex items-center gap-1 text-xs font-mono-nums text-slate-600 dark:text-slate-300"
-              >
-                <input
-                  type="number"
-                  min={1}
-                  max={doc.pageCount}
-                  value={pageJumpInput}
-                  onChange={(e) => setPageJumpInput(e.target.value)}
-                  onBlur={() => {
-                    const parsed = parseInt(pageJumpInput, 10);
-                    if (!Number.isNaN(parsed) && parsed !== currentPage) {
-                      jumpToPage(parsed);
-                    } else {
-                      setPageJumpInput(String(currentPage));
-                    }
-                  }}
-                  aria-label="Jump to page number"
-                  className="w-11 h-8 px-1 text-center rounded-lg bg-slate-100 dark:bg-[#10141C] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-[#2C3546]"
-                />
-                <span>/ {doc.pageCount}</span>
-              </form>
-              <button
-                type="button"
-                onClick={() => jumpToPage(currentPage + 1)}
-                disabled={currentPage >= doc.pageCount}
-                aria-label="Next page"
-                className="min-h-[38px] min-w-[34px] flex items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 disabled:opacity-35"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
-            </div>
+            <h1 className="text-xs sm:text-sm font-bold text-[#142B4A] dark:text-white truncate max-w-[170px] sm:max-w-[320px]">
+              {doc.name}
+            </h1>
           </div>
 
-          <div className="flex items-center gap-1 shrink-0 relative">
-            <button
-              type="button"
-              onClick={() => setScale((s) => Math.max(0.35, Number((s - 0.15).toFixed(2))))}
-              aria-label="Zoom out"
-              className="min-h-[38px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10"
-            >
-              <ZoomOut className="w-4 h-4" />
-            </button>
-            <span className="w-11 text-center font-mono-nums text-xs font-semibold text-slate-700 dark:text-slate-200">
-              {Math.round(scale * 100)}%
+          <div className="flex items-center gap-1 shrink-0">
+            <span className="text-[11px] font-mono-nums text-slate-500 dark:text-slate-400 px-1.5 whitespace-nowrap">
+              {pageWidthMm}×{pageHeightMm} mm
             </span>
             <button
               type="button"
-              onClick={() => setScale((s) => Math.min(4.0, Number((s + 0.15).toFixed(2))))}
-              aria-label="Zoom in"
-              className="min-h-[38px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10"
-            >
-              <ZoomIn className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={handleFitWidth}
-              className="min-h-[38px] px-2.5 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10 whitespace-nowrap"
-            >
-              {t.viewer.fitWidth}
-            </button>
-            <button
-              type="button"
-              onClick={cycleReadingMode}
-              aria-label={t.viewer.normalMode}
-              className="min-h-[38px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10"
-            >
-              {readingMode === 'night' ? (
-                <Moon className="w-4 h-4 text-cyan-400" />
-              ) : readingMode === 'sepia' ? (
-                <BookOpen className="w-4 h-4 text-amber-600" />
-              ) : (
-                <Sun className="w-4 h-4" />
-              )}
-            </button>
-            <button
-              type="button"
               onClick={() => setShowSearch((v) => !v)}
-              aria-label="Search PDF"
-              className={`min-h-[38px] min-w-[36px] flex items-center justify-center rounded-lg ${
+              aria-label="Search in PDF"
+              className={`h-7 w-7 flex items-center justify-center rounded-md ${
                 showSearch
-                  ? 'bg-[#2563EB]/15 text-[#2563EB]'
+                  ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
                   : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10'
               }`}
             >
@@ -2894,150 +2418,482 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={toggleBookmark}
-              aria-label={t.viewer.bookmark}
-              className={`min-h-[38px] min-w-[36px] flex items-center justify-center rounded-lg ${
-                isCurrentBookmarked
-                  ? 'text-[#2563EB]'
+              onClick={() => setShowRightPane((v) => !v)}
+              aria-label={language === 'bn' ? 'কন্ট্রোল প্যানেল' : 'Control Panel'}
+              className={`h-7 w-7 flex items-center justify-center rounded-md ${
+                showRightPane
+                  ? 'bg-[#2563EB] text-white'
                   : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10'
               }`}
             >
-              <Bookmark className={`w-4 h-4 ${isCurrentBookmarked ? 'fill-current' : ''}`} />
+              <SlidersHorizontal className="w-4 h-4" />
             </button>
-            <button
-              type="button"
-              onClick={onOpenEditor}
-              className="min-h-[38px] px-3 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <Edit3 className="w-3.5 h-3.5" />
-              <span>{t.viewer.editMode}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowMoreMenu((v) => !v)}
-              aria-label={t.viewer.moreOptions}
-              aria-expanded={showMoreMenu}
-              className={`min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg ${
-                showMoreMenu
-                  ? 'bg-[#2563EB]/15 text-[#2563EB]'
-                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10'
-              }`}
-            >
-              <MoreVertical className="w-4 h-4" />
-            </button>
-            {moreMenuDropdown}
           </div>
         </header>
       )}
 
-      {/* Mobile Top Bar (Mobile Mode only) */}
-      {!isFullscreen && isMobileMode && (
-        <header className="flex items-center justify-between gap-2 px-3 py-2 bg-white/95 dark:bg-[#171B24] backdrop-blur-md border-b border-slate-200 dark:border-[#272F3D] shrink-0">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <button
-              onClick={handleClose}
-              aria-label="Back"
-              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10"
-            >
-              <ArrowLeft className="w-5 h-5" />
-            </button>
-            <div className="min-w-0">
-              <h1 className="text-sm font-bold text-[#142B4A] dark:text-white truncate max-w-[160px] sm:max-w-xs">
-                {doc.name}
-              </h1>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const parsed = parseInt(pageJumpInput, 10);
-                  if (!Number.isNaN(parsed)) jumpToPage(parsed);
-                }}
-                className="flex items-center gap-1 text-[11px] font-mono-nums text-slate-500 dark:text-slate-400"
-              >
-                <span>{t.viewer.page}</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={doc.pageCount}
-                  value={pageJumpInput}
-                  onChange={(e) => setPageJumpInput(e.target.value)}
-                  onBlur={() => {
-                    const parsed = parseInt(pageJumpInput, 10);
-                    if (!Number.isNaN(parsed) && parsed !== currentPage) {
-                      jumpToPage(parsed);
-                    } else {
-                      setPageJumpInput(String(currentPage));
-                    }
-                  }}
-                  aria-label="Jump to page number"
-                  className="w-11 px-1 py-0.5 text-center rounded bg-slate-100 dark:bg-[#10141C] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-[#2C3546]"
-                />
-                <span>
-                  {t.viewer.of} {doc.pageCount} · {Math.round(scale * 100)}%
-                </span>
-              </form>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-0.5 shrink-0 relative">
-
+      {/* Standard Universal PDF Viewer & Control Icon Ribbon (Desktop, Tablet, Mobile) */}
+      {!isFullscreen && (
+        <div
+          role="toolbar"
+          aria-label={language === 'bn' ? 'ইউনিভার্সাল পিডিএফ কন্ট্রোল রিবন' : 'Universal PDF Viewer Ribbon'}
+          className="flex items-center justify-between gap-1 px-2 h-[40px] bg-[#F5F7FA] dark:bg-[#161A23] border-b border-slate-300/80 dark:border-[#252D3B] shrink-0 overflow-x-auto no-scrollbar select-none"
+        >
+          {/* Left Group: Thumbnail Panel Toggle & Cursor Mode */}
+          <div className="flex items-center gap-0.5 shrink-0">
             <button
               type="button"
               onClick={() => setShowLeftRail((v) => !v)}
-              aria-label={language === 'bn' ? 'থাম্বনেইল চালু/বন্ধ' : 'Toggle Thumbnail'}
-              title={language === 'bn' ? 'থাম্বনেইল চালু/বন্ধ' : 'Toggle Thumbnail'}
-              className={`min-h-[42px] min-w-[40px] md:min-h-[30px] md:min-w-[30px] flex items-center justify-center rounded-xl md:rounded-[5px] transition-colors ${
+              title={language === 'bn' ? 'থাম্বনেইল প্যানেল টগল' : 'Toggle Thumbnail Panel'}
+              aria-label="Toggle Thumbnail Panel"
+              className={`${ribbonIconBtnCls} ${
                 showLeftRail
-                  ? 'bg-[#2563EB]/12 text-[#2563EB] dark:text-cyan-400'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10'
+                  ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
+                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
               }`}
             >
-              <Images className="w-5 h-5 md:w-4 md:h-4" />
-            </button>
-            <button
-              onClick={() => setShowSearch((v) => !v)}
-              aria-label="Search PDF"
-              className={`min-h-[42px] min-w-[40px] md:min-h-[30px] md:min-w-[30px] flex items-center justify-center rounded-xl md:rounded-[5px] transition-colors ${
-                showSearch
-                  ? 'bg-[#2563EB]/10 text-[#2563EB]'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10'
-              }`}
-            >
-              <Search className="w-5 h-5 md:w-4 md:h-4" />
-            </button>
-            <button
-              onClick={toggleBookmark}
-              aria-label={t.viewer.bookmark}
-              className={`min-h-[42px] min-w-[40px] md:min-h-[30px] md:min-w-[30px] flex items-center justify-center rounded-xl md:rounded-[5px] transition-colors ${
-                isCurrentBookmarked
-                  ? 'text-[#2563EB]'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10'
-              }`}
-            >
-              <Bookmark className={`w-5 h-5 md:w-4 md:h-4 ${isCurrentBookmarked ? 'fill-current' : ''}`} />
-            </button>
-            <button
-              onClick={() => setIsFullscreen(true)}
-              aria-label="Fullscreen"
-              className="min-h-[42px] min-w-[40px] md:min-h-[30px] md:min-w-[30px] flex items-center justify-center rounded-xl md:rounded-[5px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10"
-            >
-              <Maximize2 className="w-5 h-5 md:w-4 md:h-4" />
-            </button>
-            <button
-              onClick={() => setShowMoreMenu((v) => !v)}
-              aria-label={t.viewer.moreOptions}
-              aria-expanded={showMoreMenu}
-              className={`min-h-[42px] min-w-[40px] md:min-h-[30px] md:min-w-[30px] flex items-center justify-center rounded-xl md:rounded-[5px] transition-colors ${
-                showMoreMenu
-                  ? 'bg-[#2563EB]/15 text-[#2563EB]'
-                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10'
-              }`}
-            >
-              <MoreVertical className="w-5 h-5 md:w-4 md:h-4" />
+              <PanelLeft className="w-4 h-4" />
             </button>
 
-            {moreMenuDropdown}
+            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0" />
+
+            <button
+              type="button"
+              onClick={() => setTextSelectEnabled(false)}
+              title={language === 'bn' ? 'হ্যান্ড প্যান টুল' : 'Hand Pan Tool'}
+              aria-label="Hand Pan Tool"
+              className={`${ribbonIconBtnCls} ${
+                !textSelectEnabled
+                  ? 'bg-[#2563EB] text-white'
+                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
+              }`}
+            >
+              <Hand className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setTextSelectEnabled(true)}
+              title={t.viewer.textSelect}
+              aria-label={t.viewer.textSelect}
+              className={`${ribbonIconBtnCls} ${
+                textSelectEnabled
+                  ? 'bg-[#2563EB] text-white'
+                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
+              }`}
+            >
+              <TextCursorInput className="w-3.5 h-3.5" />
+            </button>
           </div>
-        </header>
+
+          {/* Center Group: Page Navigation, Zoom & Fit, Page Layout, Rotation, Reading Theme */}
+          <div className="flex items-center gap-0.5 shrink-0">
+            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0" />
+
+            <button
+              type="button"
+              onClick={() => jumpToPage(1)}
+              disabled={currentPage <= 1}
+              title={language === 'bn' ? 'প্রথম পৃষ্ঠা' : 'First Page'}
+              aria-label="First Page"
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              <ChevronsLeft className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => jumpToPage(currentPage - 1)}
+              disabled={currentPage <= 1}
+              title={language === 'bn' ? 'পূর্ববর্তী পৃষ্ঠা' : 'Previous Page'}
+              aria-label="Previous Page"
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const parsed = parseInt(pageJumpInput, 10);
+                if (!Number.isNaN(parsed)) jumpToPage(parsed);
+              }}
+              className="flex items-center gap-1 px-0.5 text-[11px] font-mono-nums text-slate-600 dark:text-slate-300 shrink-0"
+            >
+              <input
+                type="number"
+                min={1}
+                max={doc.pageCount}
+                value={pageJumpInput}
+                onChange={(e) => setPageJumpInput(e.target.value)}
+                onBlur={() => {
+                  const parsed = parseInt(pageJumpInput, 10);
+                  if (!Number.isNaN(parsed) && parsed !== currentPage) {
+                    jumpToPage(parsed);
+                  } else {
+                    setPageJumpInput(String(currentPage));
+                  }
+                }}
+                aria-label="Current page number"
+                className="w-10 h-[26px] px-1 text-center rounded-[4px] bg-white dark:bg-[#10141C] text-slate-800 dark:text-slate-100 border border-slate-300/80 dark:border-[#2C3546] focus:outline-none focus:border-[#2563EB]"
+              />
+              <span className="whitespace-nowrap">/ {doc.pageCount}</span>
+            </form>
+
+            <button
+              type="button"
+              onClick={() => jumpToPage(currentPage + 1)}
+              disabled={currentPage >= doc.pageCount}
+              title={language === 'bn' ? 'পরবর্তী পৃষ্ঠা' : 'Next Page'}
+              aria-label="Next Page"
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => jumpToPage(doc.pageCount)}
+              disabled={currentPage >= doc.pageCount}
+              title={language === 'bn' ? 'শেষ পৃষ্ঠা' : 'Last Page'}
+              aria-label="Last Page"
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              <ChevronsRight className="w-3.5 h-3.5" />
+            </button>
+
+            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0" />
+
+            <button
+              type="button"
+              onClick={() => setScale((s) => Math.max(0.35, Number((s - 0.15).toFixed(2))))}
+              title={language === 'bn' ? 'জুম আউট (Ctrl+-)' : 'Zoom Out (Ctrl+-)'}
+              aria-label="Zoom Out"
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+
+            <select
+              value={String(scalePercent)}
+              onChange={(e) => {
+                const v = e.target.value;
+                if (v === 'fit-width') {
+                  handleFitWidth();
+                } else if (v === 'fit-page') {
+                  handleFitPage();
+                } else {
+                  const n = Number(v);
+                  if (!Number.isNaN(n) && n >= 35 && n <= 400) {
+                    setScale(Number((n / 100).toFixed(2)));
+                  }
+                }
+              }}
+              aria-label={language === 'bn' ? 'জুম শতাংশ' : 'Zoom Percentage'}
+              title={language === 'bn' ? 'জুম স্তর নির্বাচন' : 'Select Zoom Level'}
+              className="h-[26px] px-1.5 rounded-[4px] bg-white dark:bg-[#10141C] border border-slate-300/80 dark:border-[#2C3546] text-[11px] font-mono-nums font-semibold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-[#2563EB] cursor-pointer shrink-0"
+            >
+              {!isPresetZoom && <option value={String(scalePercent)}>{scalePercent}%</option>}
+              {presetZoomPercents.map((pct) => (
+                <option key={pct} value={String(pct)}>
+                  {pct}%
+                </option>
+              ))}
+              <option value="fit-width">{t.viewer.fitWidth}</option>
+              <option value="fit-page">{t.viewer.fitPage}</option>
+            </select>
+
+            <button
+              type="button"
+              onClick={() => setScale((s) => Math.min(4.0, Number((s + 0.15).toFixed(2))))}
+              title={language === 'bn' ? 'জুম ইন (Ctrl+=)' : 'Zoom In (Ctrl+=)'}
+              aria-label="Zoom In"
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={handleFitWidth}
+              title={t.viewer.fitWidth}
+              aria-label={t.viewer.fitWidth}
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              <MoveHorizontal className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={handleFitPage}
+              title={t.viewer.fitPage}
+              aria-label={t.viewer.fitPage}
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              <Scan className="w-3.5 h-3.5" />
+            </button>
+
+            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0" />
+
+            <button
+              type="button"
+              onClick={() => setViewMode('continuous')}
+              title={t.viewer.continuous}
+              aria-label={t.viewer.continuous}
+              className={`${ribbonIconBtnCls} ${
+                viewMode === 'continuous'
+                  ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
+                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
+              }`}
+            >
+              <Rows3 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('single')}
+              title={t.viewer.single}
+              aria-label={t.viewer.single}
+              className={`${ribbonIconBtnCls} ${
+                viewMode === 'single'
+                  ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
+                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
+              }`}
+            >
+              <Square className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('double')}
+              title={language === 'bn' ? '২-পৃষ্ঠা স্প্রেড' : '2-Page Spread'}
+              aria-label="2-Page Spread"
+              className={`${ribbonIconBtnCls} ${
+                viewMode === 'double'
+                  ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
+                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
+              }`}
+            >
+              <Columns2 className="w-3.5 h-3.5" />
+            </button>
+
+            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0" />
+
+            <button
+              type="button"
+              disabled={thumbBusy}
+              onClick={() => void handleThumbRotatePages(controlTargetPages, -90)}
+              title={language === 'bn' ? 'বামে ৯০° ঘোরান' : 'Rotate Left 90°'}
+              aria-label="Rotate Left 90°"
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={thumbBusy}
+              onClick={() => void handleThumbRotatePages(controlTargetPages, 90)}
+              title={language === 'bn' ? 'ডানে ৯০° ঘোরান' : 'Rotate Right 90°'}
+              aria-label="Rotate Right 90°"
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={openCropModal}
+              title={t.viewer.cropPage}
+              aria-label={t.viewer.cropPage}
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              <Crop className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={cycleReadingMode}
+              title={
+                readingMode === 'night'
+                  ? t.viewer.nightMode
+                  : readingMode === 'sepia'
+                  ? t.viewer.sepiaMode
+                  : t.viewer.normalMode
+              }
+              aria-label="Cycle Reading Mode"
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              {readingMode === 'night' ? (
+                <Moon className="w-3.5 h-3.5 text-cyan-400" />
+              ) : readingMode === 'sepia' ? (
+                <BookOpen className="w-3.5 h-3.5 text-amber-600" />
+              ) : (
+                <Sun className="w-3.5 h-3.5" />
+              )}
+            </button>
+          </div>
+
+          {/* Right Group: Document Actions, Viewer Studio Launchers, & Right Control Panel Toggle */}
+          <div className="flex items-center gap-0.5 shrink-0">
+            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0" />
+
+            <button
+              type="button"
+              onClick={() => setShowSearch((v) => !v)}
+              title={language === 'bn' ? 'খুঁজুন (Ctrl+F)' : 'Find in PDF (Ctrl+F)'}
+              aria-label="Find in PDF"
+              className={`${ribbonIconBtnCls} ${
+                showSearch
+                  ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
+                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
+              }`}
+            >
+              <Search className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void toggleBookmark()}
+              title={t.viewer.bookmark}
+              aria-label={t.viewer.bookmark}
+              className={`${ribbonIconBtnCls} ${
+                isCurrentBookmarked
+                  ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
+                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
+              }`}
+            >
+              <Bookmark className={`w-3.5 h-3.5 ${isCurrentBookmarked ? 'fill-current' : ''}`} />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowTextModal(true)}
+              title={t.viewer.copyText}
+              aria-label={t.viewer.copyText}
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              <Copy className="w-3.5 h-3.5" />
+            </button>
+
+            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0" />
+
+            <button
+              type="button"
+              disabled={printingPdf}
+              onClick={() => void handlePrintPdf()}
+              title={language === 'bn' ? 'প্রিন্ট (Ctrl+P)' : 'Print PDF (Ctrl+P)'}
+              aria-label="Print PDF"
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              {printingPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Printer className="w-3.5 h-3.5" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => void saveBufferToDeviceStorage(doc.pdfBytes, doc.name, 'application/pdf')}
+              title={language === 'bn' ? 'ডাউনলোড / সেভ কপি' : 'Download / Save Copy'}
+              aria-label="Download PDF"
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              <Download className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleShare()}
+              title={t.viewer.share}
+              aria-label={t.viewer.share}
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              <Share2 className="w-3.5 h-3.5" />
+            </button>
+
+            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0" />
+
+            <button
+              type="button"
+              onClick={onOpenEditor}
+              title={t.viewer.editMode}
+              aria-label={t.viewer.editMode}
+              className={`${ribbonIconBtnCls} text-[#2563EB] dark:text-cyan-400 hover:bg-[#2563EB]/12`}
+            >
+              <Edit3 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onOpenOrganizer}
+              title={t.viewer.organize}
+              aria-label={t.viewer.organize}
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              <Layers className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent('pm-open-properties'))}
+              title={language === 'bn' ? 'ডকুমেন্ট প্রোপার্টিজ' : 'Document Properties'}
+              aria-label="Document Properties"
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              <Info className="w-3.5 h-3.5" />
+            </button>
+
+            {formFields.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setFormFillMode((v) => !v)}
+                title={`${t.viewer.forms} (${uniqueFieldDescriptors.length})`}
+                aria-label={t.viewer.forms}
+                className={`${ribbonIconBtnCls} ${
+                  formFillMode
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/15'
+                }`}
+              >
+                <CheckSquare className="w-3.5 h-3.5" />
+              </button>
+            )}
+
+            {isExternalSession && onSaveExternalToVault && (
+              <button
+                type="button"
+                onClick={() => void onSaveExternalToVault(doc)}
+                title={t.viewer.saveToVault}
+                aria-label={t.viewer.saveToVault}
+                className={`${ribbonIconBtnCls} text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/15`}
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+              </button>
+            )}
+
+            {isExternalSession && onOpenFullApp && (
+              <button
+                type="button"
+                onClick={onOpenFullApp}
+                title={t.viewer.openFullApp}
+                aria-label={t.viewer.openFullApp}
+                className={`${ribbonIconBtnCls} text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/15`}
+              >
+                <Home className="w-3.5 h-3.5" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setIsFullscreen(true)}
+              title={language === 'bn' ? 'পূর্ণ স্ক্রিন' : 'Fullscreen'}
+              aria-label="Fullscreen"
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+            </button>
+
+            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0" />
+
+            <button
+              type="button"
+              onClick={() => setShowRightPane((v) => !v)}
+              title={language === 'bn' ? 'কন্ট্রোল প্যানেল টগল' : 'Toggle Control Panel'}
+              aria-label="Toggle Control Panel"
+              className={`${ribbonIconBtnCls} ${
+                showRightPane
+                  ? 'bg-[#2563EB] text-white'
+                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
+              }`}
+            >
+              <PanelRight className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
       )}
 
       {/* Search Bar */}
@@ -3127,166 +2983,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
         </div>
       )}
 
-      {/* Secondary Reading Controls (Mobile Mode only) */}
-      {!isFullscreen && isMobileMode && (
-        <div className="flex items-center gap-1.5 px-3 py-1.5 bg-[#F8FAFC] dark:bg-[#141821] border-b border-slate-200 dark:border-[#272F3D] overflow-x-auto no-scrollbar shrink-0">
-          <div className="flex items-center bg-slate-100 dark:bg-[#1D232E] border border-slate-200/80 dark:border-[#2C3546] rounded-lg md:rounded-[5px] p-0.5 shrink-0">
-            <button
-              onClick={() => setViewMode('continuous')}
-              className={`px-2.5 py-1 rounded-md text-xs font-semibold whitespace-nowrap ${
-                viewMode === 'continuous'
-                  ? 'bg-white dark:bg-slate-900 text-[#142B4A] dark:text-white shadow-sm'
-                  : 'text-slate-500'
-              }`}
-            >
-              {t.viewer.continuous}
-            </button>
-            <button
-              onClick={() => setViewMode('single')}
-              className={`px-2.5 py-1 rounded-md text-xs font-semibold whitespace-nowrap ${
-                viewMode === 'single'
-                  ? 'bg-white dark:bg-slate-900 text-[#142B4A] dark:text-white shadow-sm'
-                  : 'text-slate-500'
-              }`}
-            >
-              {t.viewer.single}
-            </button>
-            <button
-              onClick={() => setViewMode('double')}
-              title={language === 'bn' ? '২-পৃষ্ঠা বইয়ের মতো ভিউ' : '2-Page Book Spread'}
-              className={`px-2.5 py-1 rounded-md text-xs font-semibold whitespace-nowrap flex items-center gap-1 ${
-                viewMode === 'double'
-                  ? 'bg-white dark:bg-slate-900 text-[#142B4A] dark:text-white shadow-sm'
-                  : 'text-slate-500'
-              }`}
-            >
-              <Columns2 className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">{language === 'bn' ? '২-পেজ' : 'Spread'}</span>
-            </button>
-          </div>
-
-          <button
-            onClick={() => setScale((s) => Math.max(0.35, Number((s - 0.15).toFixed(2))))}
-            aria-label="Zoom out"
-            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 shrink-0"
-          >
-            <ZoomOut className="w-4 h-4" />
-          </button>
-          <button
-            onClick={() => setScale((s) => Math.min(4.0, Number((s + 0.15).toFixed(2))))}
-            aria-label="Zoom in"
-            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 shrink-0"
-          >
-            <ZoomIn className="w-4 h-4" />
-          </button>
-          <button
-            onClick={handleFitWidth}
-            className="px-2.5 min-h-[36px] rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0"
-          >
-            {t.viewer.fitWidth}
-          </button>
-          <button
-            onClick={handleFitPage}
-            className="px-2.5 min-h-[36px] rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0"
-          >
-            {t.viewer.fitPage}
-          </button>
-
-          {/* Eye-Comfort Reading Mode */}
-          <button
-            onClick={cycleReadingMode}
-            className={`px-2.5 min-h-[36px] rounded-lg text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 ${
-              readingMode === 'sepia'
-                ? 'bg-amber-100 text-amber-900 border border-amber-300'
-                : readingMode === 'night'
-                ? 'bg-slate-800 text-cyan-300 border border-cyan-700'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
-            }`}
-          >
-            {readingMode === 'night' ? (
-              <Moon className="w-3.5 h-3.5" />
-            ) : readingMode === 'sepia' ? (
-              <BookOpen className="w-3.5 h-3.5" />
-            ) : (
-              <Sun className="w-3.5 h-3.5" />
-            )}
-            <span>
-              {readingMode === 'night'
-                ? t.viewer.nightMode
-                : readingMode === 'sepia'
-                ? t.viewer.sepiaMode
-                : t.viewer.normalMode}
-            </span>
-          </button>
-
-          {/* Direct Text Selection Toggle */}
-          <button
-            onClick={() => setTextSelectEnabled((v) => !v)}
-            className={`px-2.5 min-h-[36px] rounded-lg text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 ${
-              textSelectEnabled
-                ? 'bg-[#2563EB] text-white'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
-            }`}
-          >
-            <TextCursorInput className="w-3.5 h-3.5" />
-            <span>{t.viewer.textSelect}</span>
-          </button>
-
-          {/* Fillable AcroForm Trigger when detected */}
-          {formFields.length > 0 && (
-            <button
-              onClick={() => setFormFillMode((v) => !v)}
-              className={`px-2.5 min-h-[36px] rounded-lg text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 ${
-                formFillMode
-                  ? 'bg-emerald-600 text-white'
-                  : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700'
-              }`}
-            >
-              <CheckSquare className="w-3.5 h-3.5" />
-              <span>
-                {t.viewer.forms} ({uniqueFieldDescriptors.length})
-              </span>
-            </button>
-          )}
-
-          <button
-            onClick={handleRotateSave}
-            className="px-2.5 min-h-[36px] rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1 whitespace-nowrap shrink-0"
-          >
-            <RotateCw className="w-3.5 h-3.5" />
-            {t.viewer.rotate}
-          </button>
-          <button
-            onClick={openCropModal}
-            className="px-2.5 min-h-[36px] rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-cyan-50 dark:hover:bg-cyan-950/50 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1 whitespace-nowrap shrink-0"
-          >
-            <Crop className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
-            {t.viewer.cropPage}
-          </button>
-          <button
-            onClick={() => setShowTextModal(true)}
-            className="px-2.5 min-h-[36px] rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1 whitespace-nowrap shrink-0"
-          >
-            <Copy className="w-3.5 h-3.5" />
-            {t.viewer.copyText}
-          </button>
-          <button
-            onClick={() => void handlePrintPdf()}
-            disabled={printingPdf}
-            className="px-2.5 min-h-[36px] rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1 whitespace-nowrap shrink-0 disabled:opacity-50"
-          >
-            {printingPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Printer className="w-3.5 h-3.5" />}
-            {language === 'bn' ? 'প্রিন্ট' : 'Print'}
-          </button>
-          <button
-            onClick={() => void saveBufferToDeviceStorage(doc.pdfBytes, doc.name, 'application/pdf')}
-            className="px-2.5 min-h-[36px] rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1 whitespace-nowrap shrink-0"
-          >
-            <Download className="w-3.5 h-3.5" />
-            {t.viewer.download}
-          </button>
-        </div>
-      )}
+      {/* Search Bar */}
 
       {/* AcroForm Active Banner */}
       {!isFullscreen && formFillMode && formFields.length > 0 && (
@@ -3544,103 +3241,514 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
           )}
         </div>
 
-        {/* Docked Right Acrobat Quick-Tools Pane (Desktop Mode) */}
-        {!isFullscreen && isDesktopMode && showRightPane && (
-          <aside className="flex w-[188px] shrink-0 flex-col bg-[#F5F7FA] dark:bg-[#141821] border-l border-slate-300/80 dark:border-[#252D3B] select-none">
-            <div className="px-3 py-2 border-b border-slate-200 dark:border-[#252D3B] flex items-center justify-between">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                {language === 'bn' ? 'ডকুমেন্ট টুলস' : 'Quick Tools'}
-              </span>
-              <button
-                type="button"
-                onClick={() => setShowRightPane(false)}
-                aria-label="Hide tools pane"
-                className="w-5 h-5 rounded hover:bg-slate-200 dark:hover:bg-white/10 flex items-center justify-center text-slate-500"
-              >
-                <X className="w-3 h-3" />
-              </button>
-            </div>
-            <div className="p-2 space-y-1 overflow-y-auto flex-1">
-              {[
-                {
-                  id: 'edit',
-                  label: t.viewer.editMode,
-                  icon: <Edit3 className="w-3.5 h-3.5 text-[#2563EB]" />,
-                  onClick: onOpenEditor,
-                },
-                {
-                  id: 'org',
-                  label: t.viewer.organize,
-                  icon: <Layers className="w-3.5 h-3.5 text-indigo-500" />,
-                  onClick: onOpenOrganizer,
-                },
-                {
-                  id: 'crop',
-                  label: t.viewer.cropPage,
-                  icon: <Crop className="w-3.5 h-3.5 text-cyan-500" />,
-                  onClick: openCropModal,
-                },
-                {
-                  id: 'rotate',
-                  label: t.viewer.rotate,
-                  icon: <RotateCw className="w-3.5 h-3.5 text-amber-500" />,
-                  onClick: handleRotateSave,
-                },
-                {
-                  id: 'copy',
-                  label: t.viewer.copyText,
-                  icon: <Copy className="w-3.5 h-3.5 text-emerald-500" />,
-                  onClick: () => setShowTextModal(true),
-                },
-                {
-                  id: 'print',
-                  label: language === 'bn' ? 'প্রিন্ট পিডিএফ' : 'Print PDF',
-                  icon: <Printer className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300" />,
-                  onClick: () => void handlePrintPdf(),
-                },
-                {
-                  id: 'save',
-                  label: language === 'bn' ? 'ডিস্কে সেভ করুন' : 'Save Copy As...',
-                  icon: <HardDriveDownload className="w-3.5 h-3.5 text-[#2563EB]" />,
-                  onClick: () =>
-                    void saveBufferToDeviceStorage(doc.pdfBytes, doc.name, 'application/pdf'),
-                },
-                {
-                  id: 'share',
-                  label: t.viewer.share,
-                  icon: <Share2 className="w-3.5 h-3.5 text-violet-500" />,
-                  onClick: () => void handleShare(),
-                },
-                {
-                  id: 'props',
-                  label: language === 'bn' ? 'প্রোপার্টিজ...' : 'Properties...',
-                  icon: <Info className="w-3.5 h-3.5 text-slate-500" />,
-                  onClick: () => window.dispatchEvent(new CustomEvent('pm-open-properties')),
-                },
-              ].map((tool) => (
+        {/* Collapsible Right Control Panel (Controls / Outline / Marks across Desktop, Tablet, and Mobile) */}
+        {!isFullscreen && showRightPane && (
+          <>
+            <div
+              onClick={() => setShowRightPane(false)}
+              className="fixed inset-0 z-40 bg-black/40 sm:hidden"
+            />
+            <aside className="fixed inset-y-0 right-0 z-50 w-[260px] sm:static sm:z-auto sm:w-[244px] shrink-0 flex flex-col bg-[#F5F7FA] dark:bg-[#141821] border-l border-slate-300/80 dark:border-[#252D3B] select-none shadow-2xl sm:shadow-none">
+              <div className="px-2 py-1.5 border-b border-slate-200 dark:border-[#252D3B] flex items-center justify-between gap-1">
+                <div className="flex items-center gap-0.5 bg-slate-200/70 dark:bg-[#1B212E] p-0.5 rounded-md flex-1 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => setRightPaneTab('controls')}
+                    className={`flex-1 h-6 px-1.5 rounded-[4px] text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors ${
+                      rightPaneTab === 'controls'
+                        ? 'bg-white dark:bg-[#262F40] text-[#2563EB] dark:text-cyan-400 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    <SlidersHorizontal className="w-3 h-3 shrink-0" />
+                    <span className="truncate">{language === 'bn' ? 'কন্ট্রোল' : 'Controls'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRightPaneTab('outline')}
+                    className={`flex-1 h-6 px-1.5 rounded-[4px] text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors ${
+                      rightPaneTab === 'outline'
+                        ? 'bg-white dark:bg-[#262F40] text-[#2563EB] dark:text-cyan-400 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    <ListTree className="w-3 h-3 shrink-0" />
+                    <span className="truncate">{language === 'bn' ? 'সূচিপত্র' : 'Outline'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRightPaneTab('marks')}
+                    className={`flex-1 h-6 px-1.5 rounded-[4px] text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors ${
+                      rightPaneTab === 'marks'
+                        ? 'bg-white dark:bg-[#262F40] text-[#2563EB] dark:text-cyan-400 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    <Bookmark className="w-3 h-3 shrink-0" />
+                    <span className="truncate">
+                      {language === 'bn' ? `চিহ্ন (${bookmarks.length})` : `Marks (${bookmarks.length})`}
+                    </span>
+                  </button>
+                </div>
                 <button
-                  key={tool.id}
                   type="button"
-                  onClick={tool.onClick}
-                  className="w-full px-2.5 py-2 rounded-[5px] bg-white dark:bg-[#1B202B] hover:bg-slate-100 dark:hover:bg-[#232A38] border border-slate-200/80 dark:border-[#293141] flex items-center gap-2 text-left text-[11.5px] font-medium text-slate-700 dark:text-slate-200 transition-colors"
+                  onClick={() => setShowRightPane(false)}
+                  aria-label="Hide control panel"
+                  className="w-6 h-6 rounded-[4px] hover:bg-slate-200 dark:hover:bg-white/10 flex items-center justify-center text-slate-500 shrink-0"
                 >
-                  <span className="shrink-0">{tool.icon}</span>
-                  <span className="truncate">{tool.label}</span>
+                  <X className="w-3.5 h-3.5" />
                 </button>
-              ))}
+              </div>
 
-              {isExternalSession && onSaveExternalToVault && (
-                <button
-                  type="button"
-                  onClick={() => void onSaveExternalToVault(doc)}
-                  className="w-full mt-2 px-2.5 py-2 rounded-[5px] bg-emerald-600 hover:bg-emerald-700 text-white flex items-center gap-2 text-left text-[11.5px] font-semibold transition-colors"
-                >
-                  <FolderPlus className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">{t.viewer.saveToVault}</span>
-                </button>
+              {rightPaneTab === 'controls' ? (
+                <div className="p-2.5 space-y-3 overflow-y-auto flex-1">
+                  {/* View & Display Controls */}
+                  <section className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[10.5px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      <span>{language === 'bn' ? 'ভিউ ও জুম' : 'View & Zoom'}</span>
+                      <span className="font-mono-nums text-[#2563EB] dark:text-cyan-400">
+                        {scalePercent}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={35}
+                      max={300}
+                      step={5}
+                      value={Math.max(35, Math.min(300, scalePercent))}
+                      onChange={(e) => setScale(Number((Number(e.target.value) / 100).toFixed(2)))}
+                      aria-label="Control panel zoom slider"
+                      className="w-full h-1.5 accent-[#2563EB] cursor-pointer"
+                    />
+                    <div className="grid grid-cols-4 gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setTextSelectEnabled(false)}
+                        title={language === 'bn' ? 'হ্যান্ড টুল' : 'Hand Pan'}
+                        className={`h-8 rounded-[5px] border flex items-center justify-center transition-colors ${
+                          !textSelectEnabled
+                            ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                            : 'bg-white dark:bg-[#1B202B] border-slate-200/80 dark:border-[#293141] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#232A38]'
+                        }`}
+                      >
+                        <Hand className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTextSelectEnabled(true)}
+                        title={t.viewer.textSelect}
+                        className={`h-8 rounded-[5px] border flex items-center justify-center transition-colors ${
+                          textSelectEnabled
+                            ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                            : 'bg-white dark:bg-[#1B202B] border-slate-200/80 dark:border-[#293141] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#232A38]'
+                        }`}
+                      >
+                        <TextCursorInput className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleFitWidth}
+                        title={t.viewer.fitWidth}
+                        className="h-8 rounded-[5px] border bg-white dark:bg-[#1B202B] border-slate-200/80 dark:border-[#293141] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#232A38] flex items-center justify-center"
+                      >
+                        <MoveHorizontal className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleFitPage}
+                        title={t.viewer.fitPage}
+                        className="h-8 rounded-[5px] border bg-white dark:bg-[#1B202B] border-slate-200/80 dark:border-[#293141] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#232A38] flex items-center justify-center"
+                      >
+                        <Scan className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setViewMode('continuous')}
+                        title={t.viewer.continuous}
+                        className={`h-8 rounded-[5px] border flex items-center justify-center transition-colors ${
+                          viewMode === 'continuous'
+                            ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                            : 'bg-white dark:bg-[#1B202B] border-slate-200/80 dark:border-[#293141] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#232A38]'
+                        }`}
+                      >
+                        <Rows3 className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setViewMode('single')}
+                        title={t.viewer.single}
+                        className={`h-8 rounded-[5px] border flex items-center justify-center transition-colors ${
+                          viewMode === 'single'
+                            ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                            : 'bg-white dark:bg-[#1B202B] border-slate-200/80 dark:border-[#293141] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#232A38]'
+                        }`}
+                      >
+                        <Square className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setViewMode('double')}
+                        title={language === 'bn' ? '২-পৃষ্ঠা স্প্রেড' : '2-Page Spread'}
+                        className={`h-8 rounded-[5px] border flex items-center justify-center transition-colors ${
+                          viewMode === 'double'
+                            ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                            : 'bg-white dark:bg-[#1B202B] border-slate-200/80 dark:border-[#293141] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#232A38]'
+                        }`}
+                      >
+                        <Columns2 className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={cycleReadingMode}
+                        title={
+                          readingMode === 'night'
+                            ? t.viewer.nightMode
+                            : readingMode === 'sepia'
+                            ? t.viewer.sepiaMode
+                            : t.viewer.normalMode
+                        }
+                        className="h-8 rounded-[5px] border bg-white dark:bg-[#1B202B] border-slate-200/80 dark:border-[#293141] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#232A38] flex items-center justify-center"
+                      >
+                        {readingMode === 'night' ? (
+                          <Moon className="w-3.5 h-3.5 text-cyan-400" />
+                        ) : readingMode === 'sepia' ? (
+                          <BookOpen className="w-3.5 h-3.5 text-amber-600" />
+                        ) : (
+                          <Sun className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  </section>
+
+                  {/* Page Control Tools */}
+                  <section className="space-y-1.5 pt-2 border-t border-slate-200 dark:border-[#252D3B]">
+                    <div className="flex items-center justify-between text-[10.5px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      <span>{language === 'bn' ? 'পৃষ্ঠা কন্ট্রোল' : 'Page Controls'}</span>
+                      <span className="font-mono-nums text-[10px] text-slate-500 dark:text-slate-400">
+                        {selectedThumbPages.length > 0
+                          ? `${selectedThumbPages.length} sel`
+                          : `P${currentPage}`}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1">
+                      <button
+                        type="button"
+                        disabled={thumbBusy}
+                        onClick={() => void handleThumbRotatePages(controlTargetPages, -90)}
+                        className="h-7 px-2 rounded-[5px] bg-white dark:bg-[#1B202B] hover:bg-slate-100 dark:hover:bg-[#232A38] border border-slate-200/80 dark:border-[#293141] flex items-center gap-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 disabled:opacity-45"
+                      >
+                        <RotateCcw className="w-3 h-3 text-amber-500 shrink-0" />
+                        <span className="truncate">{language === 'bn' ? 'বামে -৯০°' : 'Rot -90°'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={thumbBusy}
+                        onClick={() => void handleThumbRotatePages(controlTargetPages, 90)}
+                        className="h-7 px-2 rounded-[5px] bg-white dark:bg-[#1B202B] hover:bg-slate-100 dark:hover:bg-[#232A38] border border-slate-200/80 dark:border-[#293141] flex items-center gap-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 disabled:opacity-45"
+                      >
+                        <RotateCw className="w-3 h-3 text-amber-500 shrink-0" />
+                        <span className="truncate">{language === 'bn' ? 'ডানে +৯০°' : 'Rot +90°'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleThumbCropPage(controlTargetPages[0])}
+                        className="h-7 px-2 rounded-[5px] bg-white dark:bg-[#1B202B] hover:bg-slate-100 dark:hover:bg-[#232A38] border border-slate-200/80 dark:border-[#293141] flex items-center gap-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200"
+                      >
+                        <Crop className="w-3 h-3 text-cyan-500 shrink-0" />
+                        <span className="truncate">{language === 'bn' ? 'ক্রপ' : 'Crop'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={thumbBusy}
+                        onClick={() => void handleThumbDuplicatePages(controlTargetPages)}
+                        className="h-7 px-2 rounded-[5px] bg-white dark:bg-[#1B202B] hover:bg-slate-100 dark:hover:bg-[#232A38] border border-slate-200/80 dark:border-[#293141] flex items-center gap-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 disabled:opacity-45"
+                      >
+                        <CopyPlus className="w-3 h-3 text-emerald-500 shrink-0" />
+                        <span className="truncate">{language === 'bn' ? 'ডুপ্লিকেট' : 'Duplicate'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={thumbBusy}
+                        onClick={() => setExtractModalPages(controlTargetPages)}
+                        className="h-7 px-2 rounded-[5px] bg-white dark:bg-[#1B202B] hover:bg-slate-100 dark:hover:bg-[#232A38] border border-slate-200/80 dark:border-[#293141] flex items-center gap-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 disabled:opacity-45"
+                      >
+                        <Scissors className="w-3 h-3 text-indigo-500 shrink-0" />
+                        <span className="truncate">{language === 'bn' ? 'এক্সট্র্যাক্ট' : 'Extract'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={thumbBusy || doc.pageCount < 2}
+                        onClick={() => setMoveModalPages(controlTargetPages)}
+                        className="h-7 px-2 rounded-[5px] bg-white dark:bg-[#1B202B] hover:bg-slate-100 dark:hover:bg-[#232A38] border border-slate-200/80 dark:border-[#293141] flex items-center gap-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 disabled:opacity-45"
+                      >
+                        <ArrowUpDown className="w-3 h-3 text-sky-500 shrink-0" />
+                        <span className="truncate">{language === 'bn' ? 'মুভ' : 'Move'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={thumbBusy}
+                        onClick={() =>
+                          setInsertModalState({
+                            open: true,
+                            config: { mode: 'blank', anchorPage: currentPage, position: 'after' },
+                          })
+                        }
+                        className="h-7 px-2 rounded-[5px] bg-white dark:bg-[#1B202B] hover:bg-slate-100 dark:hover:bg-[#232A38] border border-slate-200/80 dark:border-[#293141] flex items-center gap-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 disabled:opacity-45"
+                      >
+                        <FilePlus2 className="w-3 h-3 text-[#2563EB] shrink-0" />
+                        <span className="truncate">{language === 'bn' ? 'খালি পেজ' : 'Blank Page'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={thumbBusy}
+                        onClick={() =>
+                          setInsertModalState({
+                            open: true,
+                            config: { mode: 'pdf', anchorPage: currentPage, position: 'after' },
+                          })
+                        }
+                        className="h-7 px-2 rounded-[5px] bg-white dark:bg-[#1B202B] hover:bg-slate-100 dark:hover:bg-[#232A38] border border-slate-200/80 dark:border-[#293141] flex items-center gap-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 disabled:opacity-45"
+                      >
+                        <FileText className="w-3 h-3 text-[#2563EB] shrink-0" />
+                        <span className="truncate">{language === 'bn' ? 'পিডিএফ যুক্ত' : 'Insert PDF'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={thumbBusy}
+                        onClick={() =>
+                          setInsertModalState({
+                            open: true,
+                            config: { mode: 'image', anchorPage: currentPage, position: 'after' },
+                          })
+                        }
+                        className="h-7 px-2 rounded-[5px] bg-white dark:bg-[#1B202B] hover:bg-slate-100 dark:hover:bg-[#232A38] border border-slate-200/80 dark:border-[#293141] flex items-center gap-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 disabled:opacity-45"
+                      >
+                        <ImageIcon className="w-3 h-3 text-purple-500 shrink-0" />
+                        <span className="truncate">{language === 'bn' ? 'ছবি যুক্ত' : 'Insert Img'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={thumbBusy || doc.pageCount <= 1}
+                        onClick={() => handleThumbRequestDeletePages(controlTargetPages)}
+                        className="h-7 px-2 rounded-[5px] bg-white dark:bg-[#1B202B] hover:bg-rose-50 dark:hover:bg-rose-950/30 border border-slate-200/80 dark:border-[#293141] flex items-center gap-1.5 text-[11px] font-medium text-rose-600 dark:text-rose-400 disabled:opacity-45"
+                      >
+                        <Trash2 className="w-3 h-3 shrink-0" />
+                        <span className="truncate">{language === 'bn' ? 'মুছুন' : 'Delete'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowThumbBatesModal(true)}
+                        className="h-7 px-2 rounded-[5px] bg-white dark:bg-[#1B202B] hover:bg-slate-100 dark:hover:bg-[#232A38] border border-slate-200/80 dark:border-[#293141] flex items-center gap-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200"
+                      >
+                        <Hash className="w-3 h-3 text-violet-500 shrink-0" />
+                        <span className="truncate">{language === 'bn' ? 'বেটস' : 'Bates'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowThumbSplitMbModal(true)}
+                        className="h-7 px-2 rounded-[5px] bg-white dark:bg-[#1B202B] hover:bg-slate-100 dark:hover:bg-[#232A38] border border-slate-200/80 dark:border-[#293141] flex items-center gap-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200"
+                      >
+                        <Scissors className="w-3 h-3 text-rose-500 shrink-0" />
+                        <span className="truncate">{language === 'bn' ? 'MB বিভক্ত' : 'Split MB'}</span>
+                      </button>
+                    </div>
+                  </section>
+
+                  {/* Document Actions & Properties */}
+                  <section className="space-y-1 pt-2 border-t border-slate-200 dark:border-[#252D3B]">
+                    <div className="flex items-center justify-between text-[10.5px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 pb-0.5">
+                      <span>{language === 'bn' ? 'ডকুমেন্ট কন্ট্রোল' : 'Document Controls'}</span>
+                      <span className="font-mono-nums text-[10px]">
+                        {pageWidthMm}×{pageHeightMm}
+                      </span>
+                    </div>
+                    {[
+                      {
+                        id: 'edit',
+                        label: t.viewer.editMode,
+                        icon: <Edit3 className="w-3.5 h-3.5 text-[#2563EB]" />,
+                        onClick: onOpenEditor,
+                      },
+                      {
+                        id: 'org',
+                        label: t.viewer.organize,
+                        icon: <Layers className="w-3.5 h-3.5 text-indigo-500" />,
+                        onClick: onOpenOrganizer,
+                      },
+                      {
+                        id: 'copy',
+                        label: t.viewer.copyText,
+                        icon: <Copy className="w-3.5 h-3.5 text-emerald-500" />,
+                        onClick: () => setShowTextModal(true),
+                      },
+                      {
+                        id: 'print',
+                        label: language === 'bn' ? 'প্রিন্ট পিডিএফ' : 'Print PDF',
+                        icon: <Printer className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300" />,
+                        onClick: () => void handlePrintPdf(),
+                      },
+                      {
+                        id: 'save',
+                        label: language === 'bn' ? 'ডিস্কে সেভ করুন' : 'Save Copy As...',
+                        icon: <HardDriveDownload className="w-3.5 h-3.5 text-[#2563EB]" />,
+                        onClick: () =>
+                          void saveBufferToDeviceStorage(doc.pdfBytes, doc.name, 'application/pdf'),
+                      },
+                      {
+                        id: 'share',
+                        label: t.viewer.share,
+                        icon: <Share2 className="w-3.5 h-3.5 text-violet-500" />,
+                        onClick: () => void handleShare(),
+                      },
+                      {
+                        id: 'props',
+                        label: language === 'bn' ? 'ডকুমেন্ট প্রোপার্টিজ...' : 'Document Properties...',
+                        icon: <Info className="w-3.5 h-3.5 text-slate-500" />,
+                        onClick: () => window.dispatchEvent(new CustomEvent('pm-open-properties')),
+                      },
+                    ].map((tool) => (
+                      <button
+                        key={tool.id}
+                        type="button"
+                        onClick={tool.onClick}
+                        className="w-full h-8 px-2.5 rounded-[5px] bg-white dark:bg-[#1B202B] hover:bg-slate-100 dark:hover:bg-[#232A38] border border-slate-200/80 dark:border-[#293141] flex items-center gap-2 text-left text-[11.5px] font-medium text-slate-700 dark:text-slate-200 transition-colors"
+                      >
+                        <span className="shrink-0">{tool.icon}</span>
+                        <span className="truncate">{tool.label}</span>
+                      </button>
+                    ))}
+
+                    {(onOpenAllTools || onOpenUniversalWorkspace) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (onOpenAllTools) {
+                            onOpenAllTools();
+                          } else {
+                            launchWorkspace({ type: 'ocr', docId: doc.id });
+                          }
+                        }}
+                        className="w-full h-8 mt-1 px-2.5 rounded-[5px] bg-[#2563EB]/10 hover:bg-[#2563EB]/20 border border-[#2563EB]/25 flex items-center gap-2 text-left text-[11.5px] font-semibold text-[#2563EB] dark:text-cyan-400 transition-colors"
+                      >
+                        <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">
+                          {language === 'bn' ? 'সকল পিডিএফ টুলস' : 'All PDF Tools'}
+                        </span>
+                      </button>
+                    )}
+
+                    {isExternalSession && onSaveExternalToVault && (
+                      <button
+                        type="button"
+                        onClick={() => void onSaveExternalToVault(doc)}
+                        className="w-full h-8 mt-1 px-2.5 rounded-[5px] bg-emerald-600 hover:bg-emerald-700 text-white flex items-center gap-2 text-left text-[11.5px] font-semibold transition-colors"
+                      >
+                        <FolderPlus className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">{t.viewer.saveToVault}</span>
+                      </button>
+                    )}
+                  </section>
+                </div>
+              ) : rightPaneTab === 'outline' ? (
+                <div className="p-2 overflow-y-auto flex-1 space-y-1">
+                  {loadingOutline ? (
+                    <div className="py-8 flex flex-col items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <Loader2 className="w-4 h-4 animate-spin text-[#2563EB]" />
+                      <span>{language === 'bn' ? 'সূচিপত্র লোড হচ্ছে...' : 'Loading outline...'}</span>
+                    </div>
+                  ) : outlineEntries.length === 0 ? (
+                    <p className="py-8 px-2 text-center text-xs text-slate-500 dark:text-slate-400">
+                      {language === 'bn'
+                        ? 'এই পিডিএফ-এ কোনো সূচিপত্র (Outline) যুক্ত নেই।'
+                        : 'No embedded outline in this PDF.'}
+                    </p>
+                  ) : (
+                    outlineEntries.map((entry, idx) => (
+                      <button
+                        key={`${entry.pageNumber}_${idx}`}
+                        type="button"
+                        onClick={() => jumpToPage(entry.pageNumber)}
+                        style={{ paddingLeft: `${8 + Math.min(entry.level, 4) * 12}px` }}
+                        className={`w-full pr-2 py-1.5 rounded-[5px] text-left text-[11.5px] flex items-center justify-between gap-2 transition-colors ${
+                          currentPage === entry.pageNumber
+                            ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400 font-semibold'
+                            : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-white/10'
+                        }`}
+                      >
+                        <span className="truncate">{entry.title}</span>
+                        <span className="font-mono-nums text-[10px] text-slate-400 shrink-0">
+                          {entry.pageNumber}
+                        </span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              ) : (
+                <div className="p-2.5 overflow-y-auto flex-1 space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => void toggleBookmark()}
+                    className={`w-full h-8 px-2.5 rounded-[5px] border flex items-center justify-center gap-1.5 text-[11.5px] font-semibold transition-colors ${
+                      isCurrentBookmarked
+                        ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                        : 'bg-white dark:bg-[#1B202B] border-slate-200/80 dark:border-[#293141] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#232A38]'
+                    }`}
+                  >
+                    <Bookmark className={`w-3.5 h-3.5 ${isCurrentBookmarked ? 'fill-current' : ''}`} />
+                    <span>
+                      {isCurrentBookmarked
+                        ? language === 'bn'
+                          ? `পৃষ্ঠা ${currentPage} বুকমার্ক সরান`
+                          : `Remove Page ${currentPage} Mark`
+                        : language === 'bn'
+                        ? `পৃষ্ঠা ${currentPage} বুকমার্ক করুন`
+                        : `Bookmark Page ${currentPage}`}
+                    </span>
+                  </button>
+
+                  {bookmarks.length === 0 ? (
+                    <p className="py-6 px-2 text-center text-xs text-slate-500 dark:text-slate-400">
+                      {language === 'bn'
+                        ? 'এখনো কোনো পৃষ্ঠা বুকমার্ক করা হয়নি।'
+                        : 'No bookmarked pages yet.'}
+                    </p>
+                  ) : (
+                    <div className="space-y-1">
+                      {bookmarks.map((bp) => (
+                        <div
+                          key={bp}
+                          className={`h-8 px-2 rounded-[5px] border flex items-center justify-between gap-2 text-[11.5px] ${
+                            currentPage === bp
+                              ? 'bg-[#2563EB]/15 border-[#2563EB]/30 text-[#2563EB] dark:text-cyan-400 font-semibold'
+                              : 'bg-white dark:bg-[#1B202B] border-slate-200/80 dark:border-[#293141] text-slate-700 dark:text-slate-200'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => jumpToPage(bp)}
+                            className="flex-1 text-left font-mono-nums flex items-center gap-1.5 truncate"
+                          >
+                            <Bookmark className="w-3 h-3 fill-current shrink-0" />
+                            <span>
+                              {language === 'bn' ? `পৃষ্ঠা ${bp}` : `Page ${bp}`}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleThumbToggleBookmark(bp)}
+                            aria-label={`Remove bookmark page ${bp}`}
+                            className="w-5 h-5 rounded hover:bg-slate-200 dark:hover:bg-white/10 flex items-center justify-center text-slate-400 hover:text-rose-500"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               )}
-            </div>
-          </aside>
+            </aside>
+          </>
         )}
       </div>
 
@@ -3765,17 +3873,19 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
         </>
       )}
 
-      {/* Bottom Action & Page Navigation Bar (Mobile Mode only) */}
+      {/* Compact Bottom Page & View Bar (Mobile Mode only) */}
       {!isFullscreen && isMobileMode && (
-        <footer className="bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 px-3 py-2 pb-safe shrink-0">
+        <footer className="bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 px-3 py-2 pb-safe shrink-0 space-y-1.5">
           {doc.pageCount > 1 && (
-            <div className="flex items-center justify-between gap-3 pb-2 mb-2 border-b border-slate-100 dark:border-slate-800">
+            <div className="flex items-center justify-between gap-2.5">
               <button
+                type="button"
                 onClick={() => jumpToPage(currentPage - 1)}
                 disabled={currentPage <= 1}
-                className="min-h-[40px] min-w-[44px] flex items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-800 disabled:opacity-40"
+                aria-label="Previous page"
+                className="min-h-[36px] min-w-[40px] flex items-center justify-center rounded-lg bg-slate-100 dark:bg-slate-800 disabled:opacity-40"
               >
-                <ChevronLeft className="w-5 h-5" />
+                <ChevronLeft className="w-4 h-4" />
               </button>
               <input
                 type="range"
@@ -3786,30 +3896,76 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
                 className="flex-1 accent-[#2563EB]"
               />
               <button
+                type="button"
                 onClick={() => jumpToPage(currentPage + 1)}
                 disabled={currentPage >= doc.pageCount}
-                className="min-h-[40px] min-w-[44px] flex items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-800 disabled:opacity-40"
+                aria-label="Next page"
+                className="min-h-[36px] min-w-[40px] flex items-center justify-center rounded-lg bg-slate-100 dark:bg-slate-800 disabled:opacity-40"
               >
-                <ChevronRight className="w-5 h-5" />
+                <ChevronRight className="w-4 h-4" />
               </button>
             </div>
           )}
 
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              onClick={onOpenEditor}
-              className="min-h-[44px] rounded-xl bg-[#2563EB] text-white text-xs font-semibold flex items-center justify-center gap-1.5 active:scale-[0.98] transition-transform"
-            >
-              <Edit3 className="w-4 h-4" />
-              <span>{t.viewer.editMode}</span>
-            </button>
-            <button
-              onClick={onOpenOrganizer}
-              className="min-h-[44px] rounded-xl bg-slate-100 dark:bg-slate-800 text-[#142B4A] dark:text-slate-100 text-xs font-semibold flex items-center justify-center gap-1.5 active:scale-[0.98] transition-transform"
-            >
-              <Layers className="w-4 h-4" />
-              <span>{t.viewer.organize}</span>
-            </button>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center bg-slate-100 dark:bg-[#1D232E] border border-slate-200/80 dark:border-[#2C3546] rounded-lg p-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setViewMode('continuous')}
+                className={`px-2 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap ${
+                  viewMode === 'continuous'
+                    ? 'bg-white dark:bg-slate-900 text-[#142B4A] dark:text-white shadow-sm'
+                    : 'text-slate-500'
+                }`}
+              >
+                {t.viewer.continuous}
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('single')}
+                className={`px-2 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap ${
+                  viewMode === 'single'
+                    ? 'bg-white dark:bg-slate-900 text-[#142B4A] dark:text-white shadow-sm'
+                    : 'text-slate-500'
+                }`}
+              >
+                {t.viewer.single}
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('double')}
+                title={language === 'bn' ? '২-পৃষ্ঠা স্প্রেড' : '2-Page Spread'}
+                className={`px-2 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap flex items-center gap-1 ${
+                  viewMode === 'double'
+                    ? 'bg-white dark:bg-slate-900 text-[#142B4A] dark:text-white shadow-sm'
+                    : 'text-slate-500'
+                }`}
+              >
+                <Columns2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => setScale((s) => Math.max(0.35, Number((s - 0.15).toFixed(2))))}
+                aria-label="Zoom out"
+                className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200"
+              >
+                <ZoomOut className="w-3.5 h-3.5" />
+              </button>
+              <span className="w-10 text-center font-mono-nums text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                {Math.round(scale * 100)}%
+              </span>
+              <button
+                type="button"
+                onClick={() => setScale((s) => Math.min(4.0, Number((s + 0.15).toFixed(2))))}
+                aria-label="Zoom in"
+                className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         </footer>
       )}

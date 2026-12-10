@@ -1225,17 +1225,7 @@ export default function App() {
       <DesktopAcrobatToolbar
         language={settings.language}
         activeTab={activeTab}
-        isDesktopApp={isDesktopApp}
         onSelectTab={(tab) => setActiveTab(tab)}
-        onImportPdf={() => void handleOpenPdfFromDesktopOrPicker('viewer')}
-        onOpenWorkspace={(ws) => {
-          setCreatorTemplateHtml(undefined);
-          openWorkspaceInTab(ws);
-        }}
-        onPickDocForWorkspace={(mode) => {
-          setPickSearch('');
-          setPendingPickMode(mode);
-        }}
       />
 
       {/* Tablet Mode Top Studio Header */}
