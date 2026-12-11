@@ -5,6 +5,8 @@ import {
   Combine,
   Crop,
   Edit3,
+  EyeOff,
+  FileArchive,
   FileCheck2,
   FileSpreadsheet,
   FileText,
@@ -12,6 +14,7 @@ import {
   Hash,
   Image as ImageIcon,
   Info,
+  KeyRound,
   LayoutGrid,
   ListOrdered,
   Lock,
@@ -24,6 +27,7 @@ import {
   Scissors,
   Search,
   ShieldAlert,
+  ShieldCheck,
   Stamp,
   Type,
   Unlock,
@@ -150,6 +154,18 @@ export const ToolsTab: React.FC<ToolsTabProps> = ({
       icon: <GitCompare className="w-[18px] h-[18px] text-amber-600 dark:text-amber-400" />,
       iconBg: 'bg-amber-500/10',
       onClick: () => onOpenWorkspace({ type: 'compare' }),
+    },
+    {
+      id: 'batchPipeline',
+      name: language === 'bn' ? 'ব্যাচ পাইপলাইন স্টুডিও' : 'Batch Pipeline Studio',
+      desc:
+        language === 'bn'
+          ? 'একাধিক ফাইলে কমপ্রেস, স্যানিটাইজ, বেটস ও PDF/A একসাথে চালান'
+          : 'Chain compress, sanitize, Bates & PDF/A across PDFs',
+      group: 'organize',
+      icon: <FileArchive className="w-[18px] h-[18px] text-[#2563EB] dark:text-[#60A5FA]" />,
+      iconBg: 'bg-[#2563EB]/10',
+      onClick: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'batchPipeline' }),
     },
 
     // CONVERT
@@ -381,6 +397,42 @@ export const ToolsTab: React.FC<ToolsTabProps> = ({
       icon: <Wrench className="w-[18px] h-[18px] text-amber-600 dark:text-amber-400" />,
       iconBg: 'bg-amber-500/10',
       onClick: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'repairPdf' }),
+    },
+    {
+      id: 'digitalSign',
+      name: language === 'bn' ? 'ডিজিটাল সিল (ECDSA P-256)' : 'Cryptographic Seal & Verify',
+      desc:
+        language === 'bn'
+          ? 'ECDSA P-256 ও SHA-256 দিয়ে নকলরোধী সিল ও যাচাই করুন'
+          : 'Sign with ECDSA P-256 key & verify tamper resistance',
+      group: 'security',
+      icon: <KeyRound className="w-[18px] h-[18px] text-[#2563EB] dark:text-[#60A5FA]" />,
+      iconBg: 'bg-[#2563EB]/10',
+      onClick: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'digitalSign' }),
+    },
+    {
+      id: 'trueRedact',
+      name: language === 'bn' ? 'স্থায়ী রিড্যাকশন (গোপন তথ্য)' : 'True Permanent Redaction',
+      desc:
+        language === 'bn'
+          ? 'নির্বাচিত অংশ স্থায়ীভাবে কালো ব্লক করে মূল টেক্সট মুছুন'
+          : 'Burn permanent opaque blocks & purge underlying text',
+      group: 'security',
+      icon: <EyeOff className="w-[18px] h-[18px] text-rose-600 dark:text-rose-400" />,
+      iconBg: 'bg-rose-500/10',
+      onClick: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'trueRedact' }),
+    },
+    {
+      id: 'pdfAExport',
+      name: language === 'bn' ? 'PDF/A-2b আর্কাইভ ও প্রিফ্লাইট' : 'PDF/A-2b Archival & Preflight',
+      desc:
+        language === 'bn'
+          ? 'ISO 19005-2 প্রিফ্লাইট যাচাই ও দীর্ঘমেয়াদী আর্কাইভ রূপান্তর'
+          : 'Run ISO 19005-2 preflight checks & convert to PDF/A-2b',
+      group: 'security',
+      icon: <ShieldCheck className="w-[18px] h-[18px] text-emerald-600 dark:text-emerald-400" />,
+      iconBg: 'bg-emerald-500/10',
+      onClick: () => onOpenWorkspace({ type: 'toolRunner', toolId: 'pdfAExport' }),
     },
 
     // SMART TOOLS

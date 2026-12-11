@@ -15,17 +15,21 @@ import {
   Copy,
   CopyPlus,
   Crop,
+  Crosshair,
   Download,
   Edit3,
+  Eraser,
   Eye,
   EyeOff,
   FileCheck2,
   FilePlus2,
   FileText,
   FolderPlus,
+  Grid3x3,
   Hand,
   HardDriveDownload,
   Hash,
+  Highlighter,
   Home,
   Image as ImageIcon,
   Images,
@@ -35,37 +39,54 @@ import {
   ListTree,
   Loader2,
   Lock,
+  Magnet,
   Maximize2,
+  MessageSquare,
   Minimize2,
   Moon,
+  MoreHorizontal,
   MoveHorizontal,
   PanelLeft,
-  PanelLeftClose,
   PanelRight,
+  PenTool,
+  Pin,
   Printer,
+  Redo2,
   RotateCcw,
   RotateCw,
   Rows3,
+  Ruler,
   Scan,
   Scissors,
   Search,
   Share2,
+  ShieldAlert,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  SplitSquareHorizontal,
   Square,
   Sun,
   TextCursorInput,
   Trash2,
+  Underline,
+  Undo2,
+  Unlock,
+  Volume2,
   ZoomIn,
   ZoomOut,
   X,
 } from 'lucide-react';
 import type {
   ActiveWorkspace,
+  AnnotationOverlay,
   AppLanguage,
+  AppSettings,
   DocumentRecord,
   ExtractedTextRun,
+  MeasurementUnit,
   PdfFormFieldDescriptor,
+  PdfMeasurementItem,
 } from '../types';
 import { getT } from '../i18n/translations';
 import {
@@ -99,6 +120,20 @@ import {
   splitPdfByRanges,
   unlockPasswordProtectedPdf,
 } from '../services/pdfEngine';
+import {
+  computeDistanceUnits,
+  computePolygonAreaUnits,
+  computePolylineLengthUnits,
+  extractDocumentOcgGroups,
+  extractDocumentReviewAnnotations,
+  formatMeasurementLabel,
+  type PdfOcgLayerItem,
+  type SignatureVerificationResult,
+  trueRedactPdfBytes,
+  type TrueRedactionBox,
+  type UnifiedReviewCommentItem,
+  verifyDigitalSignature,
+} from '../services/universalSecurityAndCompliance';
 import { imagesToPdf } from '../services/conversionService';
 import {
   emitAppToast,
@@ -108,9 +143,14 @@ import {
 import { usePdfPinchZoom } from '../hooks/usePdfPinchZoom';
 import {
   emitWorkspaceTelemetry,
+  type WorkspaceCommandPayload,
   type WorkspaceCommandType,
 } from '../services/desktopBridge';
+import { formatBytes } from '../services/storageService';
 import { ViewerThumbnailPanel } from './ViewerThumbnailPanel';
+import { ViewerPrintModal } from './ViewerPrintModal';
+import { ViewerReflowTtsModal } from './ViewerReflowTtsModal';
+import { ViewerLayersPanelTab, ViewerReviewPanelTab } from './ViewerExtrasPanelTabs';
 import { useUiMode } from '../hooks/useUiMode';
 import {
   BatesStampModal,
@@ -121,12 +161,33 @@ import {
   MovePagesModal,
   SplitByMbModal,
 } from './ViewerPageModals';
+import {
+  CustomizeRibbonModal,
+  DEFAULT_PINNED_VIEWER_TOOLS,
+  DEFAULT_STYLUS_RADIAL_SLOTS,
+  handleToolbarArrowKeyDown,
+  PageRulersAndGridOverlay,
+  pdfPointsToUnit,
+  snapNormalizedToOrtho,
+  StylusRadialPalette,
+  ZoomMiniMap,
+  type RadialToolAction,
+} from './UniversalControlWidgets';
 
 interface PdfViewerViewProps {
   doc: DocumentRecord;
   allDocs?: DocumentRecord[];
   language: AppLanguage;
   defaultViewMode: 'continuous' | 'single';
+  panelDockSide?: 'left' | 'right';
+  stylusPalmRejection?: boolean;
+  toolbarDensity?: 'compact' | 'touch';
+  viewerPreset?: 'reader' | 'reviewer' | 'cad' | 'forms';
+  pinnedViewerTools?: string[];
+  showRulersDefault?: boolean;
+  showGridDefault?: boolean;
+  orthoSnapDefault?: boolean;
+  onUpdateSettings?: (patch: Partial<AppSettings>) => void;
   isExternalSession?: boolean;
   onClose: () => void;
   onUpdateDoc: (updated: DocumentRecord) => Promise<void>;
@@ -140,6 +201,19 @@ interface PdfViewerViewProps {
 }
 
 type ReadingMode = 'normal' | 'sepia' | 'night';
+
+type ViewerInteractiveTool =
+  | 'none'
+  | 'markup-highlight'
+  | 'markup-underline'
+  | 'markup-note'
+  | 'markup-ink'
+  | 'markup-redact'
+  | 'measure-distance'
+  | 'measure-perimeter'
+  | 'measure-area'
+  | 'measure-calibrate'
+  | 'loupe';
 
 const LazyPageCanvas: React.FC<{
   pdfBytes: ArrayBuffer;
@@ -157,6 +231,57 @@ const LazyPageCanvas: React.FC<{
   isBookmarked: boolean;
   defaultDims: { width: number; height: number };
   shouldRender: boolean;
+  hiddenOcgGroupIds?: string[];
+  pageAnnotations?: AnnotationOverlay[];
+  pageMeasurements?: PdfMeasurementItem[];
+  pendingRedactions?: TrueRedactionBox[];
+  activeTool?: ViewerInteractiveTool;
+  stylusPalmRejection?: boolean;
+  measureUnit?: MeasurementUnit;
+  unitsPerPdfPoint?: number;
+  showRulers?: boolean;
+  showGrid?: boolean;
+  orthoSnap?: boolean;
+  markupColor?: string;
+  markupStrokeWidth?: number;
+  markupOpacity?: number;
+  selectedAnnotationId?: string | null;
+  onSelectAnnotation?: (id: string | null) => void;
+  onUpdateAnnotationStyle?: (
+    id: string,
+    patch: { color?: string; status?: 'open' | 'accepted' | 'rejected' | 'resolved' }
+  ) => void;
+  onDeleteAnnotation?: (id: string) => void;
+  onOpenReviewForAnnotation?: () => void;
+  onCursorMoveUnit?: (info: { x: number; y: number; unit: MeasurementUnit } | null) => void;
+  onLongPressRadial?: (pos: { x: number; y: number }) => void;
+  onCreateAnnotation?: (overlay: Omit<AnnotationOverlay, 'id'>) => void;
+  onCompleteDistanceMeasure?: (
+    pageNumber: number,
+    p1: { xPct: number; yPct: number },
+    p2: { xPct: number; yPct: number },
+    dims: { width: number; height: number }
+  ) => void;
+  onAddPolyVertex?: (
+    pageNumber: number,
+    pt: { xPct: number; yPct: number },
+    dims: { width: number; height: number },
+    finish?: boolean
+  ) => void;
+  activePolyPoints?: Array<{ xPct: number; yPct: number }>;
+  activePolyPage?: number;
+  onQueueRedactionBox?: (box: TrueRedactionBox) => void;
+  onLoupeInspect?: (
+    info: {
+      pageNumber: number;
+      clientX: number;
+      clientY: number;
+      xPct: number;
+      yPct: number;
+      sourceCanvas: HTMLCanvasElement;
+    } | null
+  ) => void;
+  onTextSelectionUp?: (pageNumber: number, e: React.MouseEvent | React.TouchEvent) => void;
   registerPageRef: (pageNumber: number, el: HTMLDivElement | null) => void;
   onPasswordRequired?: () => void;
 }> = React.memo(
@@ -176,17 +301,53 @@ const LazyPageCanvas: React.FC<{
     isBookmarked,
     defaultDims,
     shouldRender,
+    hiddenOcgGroupIds = [],
+    pageAnnotations = [],
+    pageMeasurements = [],
+    pendingRedactions = [],
+    activeTool = 'none',
+    stylusPalmRejection = false,
+    measureUnit = 'mm',
+    unitsPerPdfPoint,
+    showRulers = false,
+    showGrid = false,
+    orthoSnap = false,
+    markupColor = '#FACC15',
+    markupStrokeWidth = 2.5,
+    markupOpacity = 0.9,
+    selectedAnnotationId = null,
+    onSelectAnnotation,
+    onUpdateAnnotationStyle,
+    onDeleteAnnotation,
+    onOpenReviewForAnnotation,
+    onCursorMoveUnit,
+    onLongPressRadial,
+    onCreateAnnotation,
+    onCompleteDistanceMeasure,
+    onAddPolyVertex,
+    activePolyPoints = [],
+    activePolyPage = 0,
+    onQueueRedactionBox,
+    onLoupeInspect,
+    onTextSelectionUp,
     registerPageRef,
     onPasswordRequired,
   }) => {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const hasRenderedRef = useRef(false);
+    const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
     const [rendering, setRendering] = useState(shouldRender);
     const [hasRendered, setHasRendered] = useState(false);
     const [renderError, setRenderError] = useState(false);
     const [retryTick, setRetryTick] = useState(0);
     const [dims, setDims] = useState<{ width: number; height: number }>(defaultDims);
     const [textBoxes, setTextBoxes] = useState<ExtractedTextRun[]>([]);
+    const [dragBox, setDragBox] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+    const [inkPoints, setInkPoints] = useState<Array<{ x: number; y: number }>>([]);
+    const [measureStart, setMeasureStart] = useState<{ xPct: number; yPct: number } | null>(null);
+    const [measureHover, setMeasureHover] = useState<{ xPct: number; yPct: number } | null>(null);
+    const hiddenOcgKey = hiddenOcgGroupIds.join('|');
 
     useEffect(() => {
       setDims(defaultDims);
@@ -223,7 +384,15 @@ const LazyPageCanvas: React.FC<{
       const targetCanvas = useOffscreen ? document.createElement('canvas') : canvas;
       setRendering(true);
       setRenderError(false);
-      renderPageToCanvas(pdfBytes, pageNumber, targetCanvas, renderScale, rotation)
+      renderPageToCanvas(
+        pdfBytes,
+        pageNumber,
+        targetCanvas,
+        renderScale,
+        rotation,
+        false,
+        hiddenOcgGroupIds
+      )
         .then((res) => {
           if (!active) return;
           if (useOffscreen && canvasRef.current) {
@@ -273,7 +442,7 @@ const LazyPageCanvas: React.FC<{
         active = false;
         cancelCanvasRender(targetCanvas);
       };
-    }, [shouldRender, pdfBytes, pageNumber, renderScale, rotation, retryTick]);
+    }, [shouldRender, pdfBytes, pageNumber, renderScale, rotation, retryTick, hiddenOcgKey]);
 
     const needTextBoxes = shouldRender && (textSelectEnabled || searchQuery.trim().length > 0);
     useEffect(() => {
@@ -322,13 +491,100 @@ const LazyPageCanvas: React.FC<{
         ? 'invert(0.9) hue-rotate(180deg) contrast(0.94)'
         : undefined;
 
+    const clearLongPress = () => {
+      if (longPressTimerRef.current) {
+        clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+      longPressOriginRef.current = null;
+    };
+
+    const selectedAnn = useMemo(
+      () => pageAnnotations.find((a) => a.id === selectedAnnotationId) || null,
+      [pageAnnotations, selectedAnnotationId]
+    );
+
+    const selectedAnnBoundsPct = useMemo(() => {
+      if (!selectedAnn) return null;
+      const safeW = Math.max(1, dims.width);
+      const safeH = Math.max(1, dims.height);
+      if (selectedAnn.kind === 'freehand' && selectedAnn.points && selectedAnn.points.length > 0) {
+        const xs = selectedAnn.points.map((p) => p.x);
+        const ys = selectedAnn.points.map((p) => p.y);
+        return {
+          leftPct: (Math.min(...xs) / safeW) * 100,
+          topPct: (Math.min(...ys) / safeH) * 100,
+        };
+      }
+      return {
+        leftPct: (selectedAnn.x / safeW) * 100,
+        topPct: (selectedAnn.y / safeH) * 100,
+      };
+    }, [selectedAnn, dims.width, dims.height]);
+
     return (
       <div
         data-page={pageNumber}
         ref={(el) => registerPageRef(pageNumber, el)}
+        onPointerDown={(e) => {
+          // Stylus barrel/secondary button opens radial quick-tool menu immediately
+          if (e.pointerType === 'pen' && ((e.buttons & 2) !== 0 || e.button === 5)) {
+            onLongPressRadial?.({ x: e.clientX, y: e.clientY });
+            return;
+          }
+          if (activeTool === 'none' && onLongPressRadial && (e.pointerType === 'touch' || e.pointerType === 'pen')) {
+            clearLongPress();
+            longPressOriginRef.current = { x: e.clientX, y: e.clientY };
+            const cx = e.clientX;
+            const cy = e.clientY;
+            longPressTimerRef.current = setTimeout(() => {
+              onLongPressRadial({ x: cx, y: cy });
+              longPressTimerRef.current = null;
+            }, 520);
+          }
+        }}
+        onPointerMove={(e) => {
+          if (longPressOriginRef.current) {
+            const dist = Math.hypot(
+              e.clientX - longPressOriginRef.current.x,
+              e.clientY - longPressOriginRef.current.y
+            );
+            if (dist > 8) clearLongPress();
+          }
+          if (onCursorMoveUnit) {
+            const rect = e.currentTarget.getBoundingClientRect();
+            const xPct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+            const yPct = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+            onCursorMoveUnit({
+              x: pdfPointsToUnit(xPct * dims.width, measureUnit, unitsPerPdfPoint),
+              y: pdfPointsToUnit(yPct * dims.height, measureUnit, unitsPerPdfPoint),
+              unit: measureUnit,
+            });
+          }
+        }}
+        onPointerUp={clearLongPress}
+        onPointerCancel={clearLongPress}
+        onPointerLeave={() => {
+          clearLongPress();
+          onCursorMoveUnit?.(null);
+        }}
+        onClick={() => {
+          if (activeTool === 'none' && selectedAnnotationId) {
+            onSelectAnnotation?.(null);
+          }
+        }}
         style={{ width: boxW, height: boxH, contain: 'layout style paint' }}
         className="relative mx-auto my-3 bg-white shadow-md rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 shrink-0"
       >
+        <PageRulersAndGridOverlay
+          pageWidthPt={dims.width}
+          pageHeightPt={dims.height}
+          scale={scale}
+          unit={measureUnit}
+          unitsPerPdfPoint={unitsPerPdfPoint}
+          showRulers={showRulers}
+          showGrid={showGrid}
+        />
         {(!shouldRender || (rendering && !hasRendered && !renderError)) && (
           <div className="absolute inset-0 bg-slate-100/70 dark:bg-slate-800/70 flex items-center justify-center z-10 pointer-events-none">
             <span className="text-xs font-mono-nums text-slate-500">Page {pageNumber}</span>
@@ -382,6 +638,8 @@ const LazyPageCanvas: React.FC<{
         {/* Direct Text Selection Overlay */}
         {textSelectEnabled && shouldRender && textBoxes.length > 0 && (
           <div
+            onMouseUp={(e) => onTextSelectionUp?.(pageNumber, e)}
+            onTouchEnd={(e) => onTextSelectionUp?.(pageNumber, e)}
             style={{ userSelect: 'text', WebkitUserSelect: 'text' }}
             className="absolute inset-0 z-20 overflow-hidden select-text cursor-text"
           >
@@ -401,6 +659,513 @@ const LazyPageCanvas: React.FC<{
                 {box.str}
               </span>
             ))}
+          </div>
+        )}
+
+        {/* Saved Viewer Annotations & Pending Redaction Previews */}
+        {(pageAnnotations.length > 0 || pendingRedactions.length > 0) && (
+          <div className="absolute inset-0 pointer-events-none z-25">
+            {pageAnnotations.map((ov) => {
+              if (ov.visible === false) return null;
+              const safeW = Math.max(1, dims.width);
+              const safeH = Math.max(1, dims.height);
+              const canSelectOv = activeTool === 'none' && !textSelectEnabled && !formFillMode;
+              const isSelectedOv = ov.id === selectedAnnotationId;
+              const handleSelectOv = (ev: React.MouseEvent) => {
+                if (!canSelectOv) return;
+                ev.stopPropagation();
+                onSelectAnnotation?.(isSelectedOv ? null : ov.id);
+              };
+
+              if (ov.kind === 'freehand' && ov.points && ov.points.length > 1) {
+                const pathD = ov.points
+                  .map(
+                    (p, idx) =>
+                      `${idx === 0 ? 'M' : 'L'} ${(p.x / safeW) * 100} ${(p.y / safeH) * 100}`
+                  )
+                  .join(' ');
+                return (
+                  <svg
+                    key={ov.id}
+                    viewBox="0 0 100 100"
+                    preserveAspectRatio="none"
+                    className="absolute inset-0 w-full h-full pointer-events-none"
+                  >
+                    <path
+                      d={pathD}
+                      fill="none"
+                      stroke={ov.color || '#2563EB'}
+                      strokeWidth={Math.max(0.35, (ov.strokeWidth || 2.5) * 0.16)}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      opacity={ov.opacity ?? 0.9}
+                      onClick={handleSelectOv}
+                      style={{ pointerEvents: canSelectOv ? 'stroke' : 'none' }}
+                      className={canSelectOv ? 'cursor-pointer' : undefined}
+                    />
+                  </svg>
+                );
+              }
+              if (ov.kind === 'highlight' || ov.kind === 'underline') {
+                const isUnderline =
+                  ov.kind === 'underline' ||
+                  ov.lineStyle === 'dashed' ||
+                  ov.layerName === 'underline';
+                return (
+                  <div
+                    key={ov.id}
+                    onClick={handleSelectOv}
+                    style={{
+                      left: `${(ov.x / safeW) * 100}%`,
+                      top: `${(ov.y / safeH) * 100}%`,
+                      width: `${Math.max(1, (ov.width / safeW) * 100)}%`,
+                      height: `${Math.max(0.8, (ov.height / safeH) * 100)}%`,
+                      backgroundColor: isUnderline ? 'transparent' : ov.color || '#FACC15',
+                      opacity: isUnderline ? 1 : ov.opacity ?? 0.35,
+                      borderBottom: isUnderline
+                        ? `${Math.max(2, ov.strokeWidth || 2.5)}px solid ${ov.color || '#EF4444'}`
+                        : undefined,
+                      pointerEvents: canSelectOv ? 'auto' : 'none',
+                    }}
+                    className={`absolute rounded-[2px] ${canSelectOv ? 'cursor-pointer' : ''} ${
+                      isSelectedOv ? 'ring-2 ring-[#2563EB] ring-offset-1' : ''
+                    }`}
+                  />
+                );
+              }
+              if (ov.kind === 'sticky') {
+                return (
+                  <button
+                    key={ov.id}
+                    type="button"
+                    onClick={handleSelectOv}
+                    title={ov.comment || 'Review Note'}
+                    style={{
+                      left: `${(ov.x / safeW) * 100}%`,
+                      top: `${(ov.y / safeH) * 100}%`,
+                      backgroundColor: ov.color || '#F59E0B',
+                      pointerEvents: canSelectOv ? 'auto' : 'none',
+                    }}
+                    className={`absolute -translate-x-1/2 -translate-y-1/2 w-5 h-5 rounded-md text-slate-900 shadow flex items-center justify-center border border-black/20 ${
+                      isSelectedOv ? 'ring-2 ring-[#2563EB] scale-110' : ''
+                    }`}
+                  >
+                    <MessageSquare className="w-3 h-3" />
+                  </button>
+                );
+              }
+              if (ov.kind === 'redact') {
+                return (
+                  <div
+                    key={ov.id}
+                    style={{
+                      left: `${(ov.x / safeW) * 100}%`,
+                      top: `${(ov.y / safeH) * 100}%`,
+                      width: `${(ov.width / safeW) * 100}%`,
+                      height: `${(ov.height / safeH) * 100}%`,
+                    }}
+                    className="absolute bg-black"
+                  />
+                );
+              }
+              return null;
+            })}
+
+            {pendingRedactions.map((rb, idx) => (
+              <div
+                key={`pend_red_${idx}`}
+                style={{
+                  left: `${rb.xPct * 100}%`,
+                  top: `${rb.yPct * 100}%`,
+                  width: `${rb.wPct * 100}%`,
+                  height: `${rb.hPct * 100}%`,
+                }}
+                className="absolute bg-black/75 border-2 border-rose-500"
+              />
+            ))}
+
+            {/* Inline Canvas Annotation Action Pill */}
+            {selectedAnn && selectedAnnBoundsPct && activeTool === 'none' && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                style={{
+                  left: `${Math.max(4, Math.min(68, selectedAnnBoundsPct.leftPct))}%`,
+                  top: `${Math.max(4, selectedAnnBoundsPct.topPct - 7)}%`,
+                }}
+                className="pointer-events-auto absolute z-40 flex items-center gap-1 px-1.5 py-1 rounded-lg bg-slate-900 text-white shadow-xl border border-slate-700 text-[10.5px]"
+              >
+                {(['#FACC15', '#2563EB', '#EF4444', '#10B981'] as const).map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    onClick={() => onUpdateAnnotationStyle?.(selectedAnn.id, { color: c })}
+                    style={{ backgroundColor: c }}
+                    aria-label={`Recolor ${c}`}
+                    className={`w-3.5 h-3.5 rounded-full border ${
+                      selectedAnn.color === c ? 'border-white scale-115' : 'border-white/40'
+                    }`}
+                  />
+                ))}
+                <span className="h-3 w-px bg-slate-700 mx-0.5" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const order: Array<'open' | 'accepted' | 'resolved'> = ['open', 'accepted', 'resolved'];
+                    const curIdx = order.indexOf(
+                      (selectedAnn.status === 'rejected' ? 'open' : selectedAnn.status || 'open') as
+                        | 'open'
+                        | 'accepted'
+                        | 'resolved'
+                    );
+                    const nextStatus = order[(curIdx + 1) % order.length];
+                    onUpdateAnnotationStyle?.(selectedAnn.id, { status: nextStatus });
+                  }}
+                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 font-semibold capitalize whitespace-nowrap"
+                >
+                  {selectedAnn.status || 'open'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenReviewForAnnotation?.()}
+                  title="Open Review Thread"
+                  className="p-1 rounded hover:bg-slate-700 text-cyan-300"
+                >
+                  <MessageSquare className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDeleteAnnotation?.(selectedAnn.id);
+                    onSelectAnnotation?.(null);
+                  }}
+                  aria-label="Delete annotation"
+                  className="p-1 rounded hover:bg-rose-600 text-rose-300 hover:text-white"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSelectAnnotation?.(null)}
+                  aria-label="Dismiss annotation actions"
+                  className="p-1 rounded hover:bg-slate-700 text-slate-400"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* CAD Measurements SVG Overlay */}
+        {(pageMeasurements.length > 0 ||
+          measureStart ||
+          (activePolyPage === pageNumber && activePolyPoints.length > 0)) && (
+          <svg
+            viewBox="0 0 100 100"
+            preserveAspectRatio="none"
+            className="absolute inset-0 w-full h-full pointer-events-none z-25"
+          >
+            {pageMeasurements.map((m) => {
+              if (m.points.length < 2) return null;
+              const ptsAttr = m.points.map((p) => `${p.x * 100},${p.y * 100}`).join(' ');
+              const mid = m.points[Math.floor(m.points.length / 2)];
+              return (
+                <g key={m.id}>
+                  {m.kind === 'area' ? (
+                    <polygon
+                      points={ptsAttr}
+                      fill="rgba(37, 99, 235, 0.14)"
+                      stroke="#2563EB"
+                      strokeWidth="0.4"
+                    />
+                  ) : (
+                    <polyline
+                      points={ptsAttr}
+                      fill="none"
+                      stroke={m.color || '#2563EB'}
+                      strokeWidth="0.45"
+                    />
+                  )}
+                  {m.points.map((pt, i) => (
+                    <circle
+                      key={i}
+                      cx={pt.x * 100}
+                      cy={pt.y * 100}
+                      r="0.7"
+                      fill="#2563EB"
+                    />
+                  ))}
+                  {m.label && mid && (
+                    <text
+                      x={mid.x * 100}
+                      y={Math.max(3, mid.y * 100 - 1.2)}
+                      fontSize="2.3"
+                      fontWeight="bold"
+                      fill="#1D4ED8"
+                      textAnchor="middle"
+                    >
+                      {m.label}
+                    </text>
+                  )}
+                </g>
+              );
+            })}
+            {measureStart && measureHover && (
+              <line
+                x1={measureStart.xPct * 100}
+                y1={measureStart.yPct * 100}
+                x2={measureHover.xPct * 100}
+                y2={measureHover.yPct * 100}
+                stroke="#0EA5E9"
+                strokeWidth="0.45"
+                strokeDasharray="1 1"
+              />
+            )}
+            {activePolyPage === pageNumber && activePolyPoints.length > 0 && (
+              <polyline
+                points={activePolyPoints.map((p) => `${p.xPct * 100},${p.yPct * 100}`).join(' ')}
+                fill="none"
+                stroke="#0EA5E9"
+                strokeWidth="0.45"
+              />
+            )}
+          </svg>
+        )}
+
+        {/* Interactive Overlay Surface for Markup / CAD Measurement / Loupe */}
+        {activeTool !== 'none' && shouldRender && (
+          <div
+            onPointerDown={(e) => {
+              if (activeTool === 'markup-ink' && stylusPalmRejection && e.pointerType === 'touch') {
+                return;
+              }
+              const rect = e.currentTarget.getBoundingClientRect();
+              const xPct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+              const yPct = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+
+              if (activeTool === 'markup-note') {
+                onCreateAnnotation?.({
+                  kind: 'sticky',
+                  pageNumber,
+                  x: xPct * dims.width,
+                  y: yPct * dims.height,
+                  width: 24,
+                  height: 24,
+                  color: markupColor === '#FACC15' ? '#F59E0B' : markupColor,
+                  comment: `Note on P${pageNumber}`,
+                  author: 'You',
+                  dateStr: new Date().toLocaleDateString(),
+                  status: 'open',
+                  replies: [],
+                });
+                return;
+              }
+
+              if (activeTool === 'measure-distance' || activeTool === 'measure-calibrate') {
+                if (!measureStart) {
+                  setMeasureStart({ xPct, yPct });
+                  setMeasureHover({ xPct, yPct });
+                } else {
+                  const target =
+                    orthoSnap || e.shiftKey
+                      ? snapNormalizedToOrtho(measureStart, { xPct, yPct }, dims.width, dims.height)
+                      : { xPct, yPct };
+                  onCompleteDistanceMeasure?.(pageNumber, measureStart, target, dims);
+                  setMeasureStart(null);
+                  setMeasureHover(null);
+                }
+                return;
+              }
+
+              if (activeTool === 'measure-perimeter' || activeTool === 'measure-area') {
+                const prevPt =
+                  activePolyPage === pageNumber && activePolyPoints.length > 0
+                    ? activePolyPoints[activePolyPoints.length - 1]
+                    : null;
+                const target =
+                  prevPt && (orthoSnap || e.shiftKey)
+                    ? snapNormalizedToOrtho(prevPt, { xPct, yPct }, dims.width, dims.height)
+                    : { xPct, yPct };
+                onAddPolyVertex?.(pageNumber, target, dims, e.detail >= 2);
+                return;
+              }
+
+              if (activeTool === 'markup-ink') {
+                (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                setInkPoints([{ x: xPct, y: yPct }]);
+                return;
+              }
+
+              if (
+                activeTool === 'markup-highlight' ||
+                activeTool === 'markup-underline' ||
+                activeTool === 'markup-redact'
+              ) {
+                (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                setDragBox({ x1: xPct, y1: yPct, x2: xPct, y2: yPct });
+              }
+            }}
+            onPointerMove={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              const rawXPct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+              const rawYPct = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+
+              if (onCursorMoveUnit) {
+                onCursorMoveUnit({
+                  x: pdfPointsToUnit(rawXPct * dims.width, measureUnit, unitsPerPdfPoint),
+                  y: pdfPointsToUnit(rawYPct * dims.height, measureUnit, unitsPerPdfPoint),
+                  unit: measureUnit,
+                });
+              }
+
+              if (activeTool === 'loupe' && canvasRef.current) {
+                onLoupeInspect?.({
+                  pageNumber,
+                  clientX: e.clientX,
+                  clientY: e.clientY,
+                  xPct: rawXPct,
+                  yPct: rawYPct,
+                  sourceCanvas: canvasRef.current,
+                });
+                return;
+              }
+
+              if ((activeTool === 'measure-distance' || activeTool === 'measure-calibrate') && measureStart) {
+                const target =
+                  orthoSnap || e.shiftKey
+                    ? snapNormalizedToOrtho(measureStart, { xPct: rawXPct, yPct: rawYPct }, dims.width, dims.height)
+                    : { xPct: rawXPct, yPct: rawYPct };
+                setMeasureHover(target);
+                return;
+              }
+
+              if (activeTool === 'markup-ink' && inkPoints.length > 0) {
+                if (stylusPalmRejection && e.pointerType === 'touch') return;
+                setInkPoints((prev) => [...prev, { x: rawXPct, y: rawYPct }]);
+                return;
+              }
+
+              if (dragBox) {
+                setDragBox((prev) => (prev ? { ...prev, x2: rawXPct, y2: rawYPct } : null));
+              }
+            }}
+            onPointerUp={() => {
+              if (activeTool === 'markup-ink' && inkPoints.length > 1) {
+                // Midpoint smoothing pass
+                const smoothed = inkPoints.map((p, idx, arr) =>
+                  idx === 0 || idx === arr.length - 1
+                    ? p
+                    : {
+                        x: (arr[idx - 1].x + p.x * 2 + arr[idx + 1].x) / 4,
+                        y: (arr[idx - 1].y + p.y * 2 + arr[idx + 1].y) / 4,
+                      }
+                );
+                onCreateAnnotation?.({
+                  kind: 'freehand',
+                  pageNumber,
+                  x: 0,
+                  y: 0,
+                  width: dims.width,
+                  height: dims.height,
+                  color: markupColor,
+                  strokeWidth: markupStrokeWidth,
+                  opacity: markupOpacity,
+                  points: smoothed.map((p) => ({
+                    x: p.x * dims.width,
+                    y: p.y * dims.height,
+                  })),
+                  author: 'You',
+                  dateStr: new Date().toLocaleDateString(),
+                  status: 'open',
+                });
+                setInkPoints([]);
+                return;
+              }
+
+              if (dragBox) {
+                const xPct = Math.min(dragBox.x1, dragBox.x2);
+                const yPct = Math.min(dragBox.y1, dragBox.y2);
+                const wPct = Math.abs(dragBox.x2 - dragBox.x1);
+                const hPct = Math.abs(dragBox.y2 - dragBox.y1);
+                setDragBox(null);
+                if (wPct > 0.01 && hPct > 0.006) {
+                  if (activeTool === 'markup-redact') {
+                    onQueueRedactionBox?.({ pageNumber, xPct, yPct, wPct, hPct });
+                  } else if (activeTool === 'markup-underline') {
+                    onCreateAnnotation?.({
+                      kind: 'underline',
+                      pageNumber,
+                      x: xPct * dims.width,
+                      y: (yPct + hPct * 0.72) * dims.height,
+                      width: wPct * dims.width,
+                      height: Math.max(0.012, hPct * 0.25) * dims.height,
+                      color: markupColor === '#FACC15' ? '#EF4444' : markupColor,
+                      strokeWidth: markupStrokeWidth,
+                      opacity: markupOpacity,
+                      layerName: 'underline',
+                      author: 'You',
+                      dateStr: new Date().toLocaleDateString(),
+                      status: 'open',
+                    });
+                  } else {
+                    onCreateAnnotation?.({
+                      kind: 'highlight',
+                      pageNumber,
+                      x: xPct * dims.width,
+                      y: yPct * dims.height,
+                      width: wPct * dims.width,
+                      height: hPct * dims.height,
+                      color: markupColor,
+                      opacity: Math.min(0.55, Math.max(0.22, markupOpacity * 0.4)),
+                      author: 'You',
+                      dateStr: new Date().toLocaleDateString(),
+                      status: 'open',
+                    });
+                  }
+                }
+              }
+            }}
+            onPointerLeave={() => {
+              onCursorMoveUnit?.(null);
+              if (activeTool === 'loupe') {
+                onLoupeInspect?.(null);
+              }
+            }}
+            style={{ touchAction: activeTool === 'loupe' ? 'pan-y' : 'none' }}
+            className={`absolute inset-0 z-28 ${
+              activeTool === 'loupe' ? 'cursor-zoom-in' : 'cursor-crosshair'
+            }`}
+          >
+            {dragBox && (
+              <div
+                style={{
+                  left: `${Math.min(dragBox.x1, dragBox.x2) * 100}%`,
+                  top: `${Math.min(dragBox.y1, dragBox.y2) * 100}%`,
+                  width: `${Math.abs(dragBox.x2 - dragBox.x1) * 100}%`,
+                  height: `${Math.abs(dragBox.y2 - dragBox.y1) * 100}%`,
+                }}
+                className={`absolute ${
+                  activeTool === 'markup-redact'
+                    ? 'bg-black/65 border-2 border-rose-500'
+                    : activeTool === 'markup-underline'
+                    ? 'border-b-2 border-rose-500 bg-rose-500/10'
+                    : 'bg-amber-300/45 border border-amber-500'
+                }`}
+              />
+            )}
+            {inkPoints.length > 1 && (
+              <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="w-full h-full">
+                <path
+                  d={inkPoints.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x * 100} ${p.y * 100}`).join(' ')}
+                  fill="none"
+                  stroke={markupColor}
+                  strokeWidth={Math.max(0.35, markupStrokeWidth * 0.16)}
+                  strokeOpacity={markupOpacity}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            )}
           </div>
         )}
 
@@ -480,6 +1245,15 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
   allDocs = [],
   language,
   defaultViewMode,
+  panelDockSide = 'left',
+  stylusPalmRejection = false,
+  toolbarDensity,
+  viewerPreset = 'reader',
+  pinnedViewerTools,
+  showRulersDefault = false,
+  showGridDefault = false,
+  orthoSnapDefault = false,
+  onUpdateSettings,
   isExternalSession = false,
   onClose,
   onUpdateDoc,
@@ -492,10 +1266,94 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
   onOpenAllTools,
 }) => {
   const t = getT(language);
-  const { isDesktopMode, isTabletMode, isMobileMode } = useUiMode();
+  const { isDesktopMode, isMobileMode } = useUiMode();
   const initialPage = Math.max(1, Math.min(doc.pageCount, doc.lastReadPage || 1));
   const [viewMode, setViewMode] = useState<'continuous' | 'single' | 'double'>(defaultViewMode);
-  const [printingPdf, setPrintingPdf] = useState(false);
+  const [showPrintModal, setShowPrintModal] = useState(false);
+  const [showReflowModal, setShowReflowModal] = useState(false);
+  const [reflowInitialText, setReflowInitialText] = useState<string | null>(null);
+  const [viewerTool, setViewerTool] = useState<ViewerInteractiveTool>('none');
+  const [showMarkupBar, setShowMarkupBar] = useState(false);
+  const [showMeasureBar, setShowMeasureBar] = useState(false);
+  const [localPalmRejection, setLocalPalmRejection] = useState(stylusPalmRejection);
+  const [toolbarDensityState, setToolbarDensityState] = useState<'compact' | 'touch'>(
+    toolbarDensity ?? (isMobileMode ? 'touch' : 'compact')
+  );
+  const [activePreset, setActivePreset] = useState<'reader' | 'reviewer' | 'cad' | 'forms'>(
+    viewerPreset
+  );
+  const [pinnedTools, setPinnedTools] = useState<string[]>(
+    pinnedViewerTools && pinnedViewerTools.length > 0
+      ? pinnedViewerTools
+      : DEFAULT_PINNED_VIEWER_TOOLS
+  );
+  const [showOverflowMenu, setShowOverflowMenu] = useState(false);
+  const [showCustomizeRibbon, setShowCustomizeRibbon] = useState(false);
+  const [showRulers, setShowRulers] = useState(showRulersDefault);
+  const [showGrid, setShowGrid] = useState(showGridDefault);
+  const [orthoSnap, setOrthoSnap] = useState(orthoSnapDefault);
+  const [keepToolActive, setKeepToolActive] = useState(true);
+  const [markupColor, setMarkupColor] = useState('#FACC15');
+  const [markupStrokeWidth, setMarkupStrokeWidth] = useState(2.5);
+  const [markupOpacity, setMarkupOpacity] = useState(0.9);
+  const [selectedAnnotationId, setSelectedAnnotationId] = useState<string | null>(null);
+  const [cursorUnitPos, setCursorUnitPos] = useState<{
+    x: number;
+    y: number;
+    unit: MeasurementUnit;
+  } | null>(null);
+  const [radialMenu, setRadialMenu] = useState<{ open: boolean; x: number; y: number } | null>(null);
+  const [liveAnnouncement, setLiveAnnouncement] = useState('');
+  const [viewerUndoStack, setViewerUndoStack] = useState<
+    Array<{
+      annotations: AnnotationOverlay[];
+      measurements: PdfMeasurementItem[];
+      pendingRedactions: TrueRedactionBox[];
+    }>
+  >([]);
+  const [viewerRedoStack, setViewerRedoStack] = useState<
+    Array<{
+      annotations: AnnotationOverlay[];
+      measurements: PdfMeasurementItem[];
+      pendingRedactions: TrueRedactionBox[];
+    }>
+  >([]);
+  const [measureUnit, setMeasureUnit] = useState<MeasurementUnit>(
+    doc.measurementCalibration?.unit || 'mm'
+  );
+  const [activePolyPoints, setActivePolyPoints] = useState<Array<{ xPct: number; yPct: number }>>([]);
+  const [activePolyPage, setActivePolyPage] = useState<number>(0);
+  const [calibrationDraft, setCalibrationDraft] = useState<{
+    pageNumber: number;
+    p1: { xPct: number; yPct: number };
+    p2: { xPct: number; yPct: number };
+    dims: { width: number; height: number };
+  } | null>(null);
+  const [calibrationDistanceInput, setCalibrationDistanceInput] = useState('100');
+  const [pendingRedactions, setPendingRedactions] = useState<TrueRedactionBox[]>([]);
+  const [applyingRedaction, setApplyingRedaction] = useState(false);
+  const [splitViewEnabled, setSplitViewEnabled] = useState(false);
+  const [splitPage, setSplitPage] = useState(Math.min(doc.pageCount, initialPage + 1));
+  const [loupeInfo, setLoupeInfo] = useState<{
+    pageNumber: number;
+    clientX: number;
+    clientY: number;
+    xPct: number;
+    yPct: number;
+    sourceCanvas: HTMLCanvasElement;
+  } | null>(null);
+  const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [textSelectionPopover, setTextSelectionPopover] = useState<{
+    text: string;
+    x: number;
+    y: number;
+    pageNumber: number;
+  } | null>(null);
+  const [sigVerifyResult, setSigVerifyResult] = useState<SignatureVerificationResult | null>(null);
+  const [ocgLayers, setOcgLayers] = useState<PdfOcgLayerItem[]>([]);
+  const [hiddenOcgIds, setHiddenOcgIds] = useState<string[]>([]);
+  const [reviewComments, setReviewComments] = useState<UnifiedReviewCommentItem[]>([]);
+
   const [currentPage, setCurrentPage] = useState(initialPage);
   const [pageJumpInput, setPageJumpInput] = useState(String(initialPage));
   const [scale, setScale] = useState<number>(() => {
@@ -518,7 +1376,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
   const [copiedNotice, setCopiedNotice] = useState(false);
   const [scrollRootEl, setScrollRootEl] = useState<HTMLDivElement | null>(null);
   const [visiblePages, setVisiblePages] = useState<Set<number>>(
-    () => new Set([1, 2, initialPage, Math.min(doc.pageCount, initialPage + 1)])
+    () => new Set([initialPage, Math.min(doc.pageCount, initialPage + 1)])
   );
 
   // AcroForm interactive form filling
@@ -528,10 +1386,14 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
   const [showFormListModal, setShowFormListModal] = useState(false);
   const [savingForm, setSavingForm] = useState(false);
   const [showLeftRail, setShowLeftRail] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 640 : true
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
   );
-  const [showRightPane, setShowRightPane] = useState(false);
-  const [rightPaneTab, setRightPaneTab] = useState<'controls' | 'outline' | 'marks'>('controls');
+  const [showRightPane, setShowRightPane] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1120 : false
+  );
+  const [rightPaneTab, setRightPaneTab] = useState<
+    'info' | 'controls' | 'outline' | 'marks' | 'review' | 'layers'
+  >('info');
   const [outlineEntries, setOutlineEntries] = useState<PdfOutlineEntry[]>([]);
   const [outlineLoaded, setOutlineLoaded] = useState(false);
   const [loadingOutline, setLoadingOutline] = useState(false);
@@ -684,7 +1546,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
                 next.add(p);
                 changed = true;
               }
-            } else if (next.has(p) && p > 2) {
+            } else if (next.has(p)) {
               next.delete(p);
               changed = true;
             }
@@ -765,6 +1627,311 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
       active = false;
     };
   }, [doc.id, effectivePdfBytes, extraRotation]);
+
+  useEffect(() => {
+    setLocalPalmRejection(stylusPalmRejection);
+  }, [stylusPalmRejection]);
+
+  useEffect(() => {
+    if (toolbarDensity) setToolbarDensityState(toolbarDensity);
+  }, [toolbarDensity]);
+
+  useEffect(() => {
+    setActivePreset(viewerPreset);
+  }, [viewerPreset]);
+
+  useEffect(() => {
+    if (pinnedViewerTools && pinnedViewerTools.length > 0) {
+      setPinnedTools(pinnedViewerTools);
+    }
+  }, [pinnedViewerTools]);
+
+  useEffect(() => {
+    setShowRulers(showRulersDefault);
+  }, [showRulersDefault]);
+
+  useEffect(() => {
+    setShowGrid(showGridDefault);
+  }, [showGridDefault]);
+
+  useEffect(() => {
+    setOrthoSnap(orthoSnapDefault);
+  }, [orthoSnapDefault]);
+
+  const overflowBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [overflowAnchor, setOverflowAnchor] = useState<{ top: number; right: number } | null>(null);
+
+  const announceAction = useCallback((msg: string) => {
+    setLiveAnnouncement('');
+    requestAnimationFrame(() => setLiveAnnouncement(msg));
+  }, []);
+
+  const pushViewerUndo = useCallback(() => {
+    const snap = {
+      annotations: [...(doc.editorState?.annotations || [])],
+      measurements: [...(doc.measurements || [])],
+      pendingRedactions: [...pendingRedactions],
+    };
+    setViewerUndoStack((prev) => [...prev.slice(-24), snap]);
+    setViewerRedoStack([]);
+  }, [doc.editorState?.annotations, doc.measurements, pendingRedactions]);
+
+  const handleViewerUndo = useCallback(async () => {
+    if (viewerUndoStack.length === 0) return;
+    const prevSnap = viewerUndoStack[viewerUndoStack.length - 1];
+    const curSnap = {
+      annotations: [...(doc.editorState?.annotations || [])],
+      measurements: [...(doc.measurements || [])],
+      pendingRedactions: [...pendingRedactions],
+    };
+    setViewerUndoStack((s) => s.slice(0, -1));
+    setViewerRedoStack((s) => [...s.slice(-24), curSnap]);
+    setPendingRedactions(prevSnap.pendingRedactions);
+    setSelectedAnnotationId(null);
+    await onUpdateDoc({
+      ...doc,
+      updatedAt: Date.now(),
+      measurements: prevSnap.measurements,
+      editorState: {
+        replacements: doc.editorState?.replacements || [],
+        addedTexts: doc.editorState?.addedTexts || [],
+        addedImages: doc.editorState?.addedImages || [],
+        annotations: prevSnap.annotations,
+      },
+    });
+    announceAction(language === 'bn' ? 'আন্ডু সম্পন্ন' : 'Undid last viewer action');
+  }, [announceAction, doc, language, onUpdateDoc, pendingRedactions, viewerUndoStack]);
+
+  const handleViewerRedo = useCallback(async () => {
+    if (viewerRedoStack.length === 0) return;
+    const nextSnap = viewerRedoStack[viewerRedoStack.length - 1];
+    const curSnap = {
+      annotations: [...(doc.editorState?.annotations || [])],
+      measurements: [...(doc.measurements || [])],
+      pendingRedactions: [...pendingRedactions],
+    };
+    setViewerRedoStack((s) => s.slice(0, -1));
+    setViewerUndoStack((s) => [...s.slice(-24), curSnap]);
+    setPendingRedactions(nextSnap.pendingRedactions);
+    setSelectedAnnotationId(null);
+    await onUpdateDoc({
+      ...doc,
+      updatedAt: Date.now(),
+      measurements: nextSnap.measurements,
+      editorState: {
+        replacements: doc.editorState?.replacements || [],
+        addedTexts: doc.editorState?.addedTexts || [],
+        addedImages: doc.editorState?.addedImages || [],
+        annotations: nextSnap.annotations,
+      },
+    });
+    announceAction(language === 'bn' ? 'রিডু সম্পন্ন' : 'Redid viewer action');
+  }, [announceAction, doc, language, onUpdateDoc, pendingRedactions, viewerRedoStack]);
+
+  const applyWorkspacePreset = useCallback(
+    (preset: 'reader' | 'reviewer' | 'cad' | 'forms') => {
+      setActivePreset(preset);
+      onUpdateSettings?.({ viewerPreset: preset });
+      if (preset === 'reader') {
+        setShowMarkupBar(false);
+        setShowMeasureBar(false);
+        setViewerTool('none');
+        setTextSelectEnabled(false);
+        setFormFillMode(false);
+      } else if (preset === 'reviewer') {
+        setShowMeasureBar(false);
+        setShowMarkupBar(true);
+        setTextSelectEnabled(false);
+        setViewerTool('markup-highlight');
+        setShowRightPane(true);
+        setRightPaneTab('review');
+      } else if (preset === 'cad') {
+        setShowMarkupBar(false);
+        setShowMeasureBar(true);
+        setTextSelectEnabled(false);
+        setViewerTool('measure-distance');
+        setShowRulers(true);
+        setShowGrid(true);
+        setOrthoSnap(true);
+        onUpdateSettings?.({
+          viewerPreset: preset,
+          showRulers: true,
+          showGrid: true,
+          orthoSnap: true,
+        });
+      } else if (preset === 'forms') {
+        setShowMarkupBar(false);
+        setShowMeasureBar(false);
+        setViewerTool('none');
+        setTextSelectEnabled(false);
+        setFormFillMode(true);
+      }
+      announceAction(`Workspace preset switched to ${preset}`);
+    },
+    [announceAction, onUpdateSettings]
+  );
+
+  const handleUpdateAnnotationStyle = useCallback(
+    async (id: string, patch: Partial<AnnotationOverlay>) => {
+      pushViewerUndo();
+      const existing = doc.editorState?.annotations || [];
+      const next = existing.map((ov) => (ov.id === id ? { ...ov, ...patch } : ov));
+      await onUpdateDoc({
+        ...doc,
+        updatedAt: Date.now(),
+        editorState: {
+          replacements: doc.editorState?.replacements || [],
+          addedTexts: doc.editorState?.addedTexts || [],
+          addedImages: doc.editorState?.addedImages || [],
+          annotations: next,
+        },
+      });
+    },
+    [doc, onUpdateDoc, pushViewerUndo]
+  );
+
+  const radialActions: RadialToolAction[] = useMemo(
+    () => [
+      {
+        id: 'pan',
+        label: language === 'bn' ? 'হ্যান্ড প্যান' : 'Hand Pan',
+        icon: DEFAULT_STYLUS_RADIAL_SLOTS[0].icon,
+        active: viewerTool === 'none' && !textSelectEnabled,
+        onSelect: () => {
+          setViewerTool('none');
+          setTextSelectEnabled(false);
+        },
+      },
+      {
+        id: 'highlight',
+        label: language === 'bn' ? 'হাইলাইট' : 'Highlight',
+        icon: DEFAULT_STYLUS_RADIAL_SLOTS[1].icon,
+        active: viewerTool === 'markup-highlight',
+        onSelect: () => {
+          setShowMeasureBar(false);
+          setShowMarkupBar(true);
+          setTextSelectEnabled(false);
+          setViewerTool('markup-highlight');
+        },
+      },
+      {
+        id: 'ink',
+        label: language === 'bn' ? 'ফ্রিহ্যান্ড কলম' : 'Ink Pen',
+        icon: DEFAULT_STYLUS_RADIAL_SLOTS[2].icon,
+        active: viewerTool === 'markup-ink',
+        onSelect: () => {
+          setShowMeasureBar(false);
+          setShowMarkupBar(true);
+          setTextSelectEnabled(false);
+          setViewerTool('markup-ink');
+        },
+      },
+      {
+        id: 'note',
+        label: language === 'bn' ? 'রিভিউ নোট' : 'Review Note',
+        icon: DEFAULT_STYLUS_RADIAL_SLOTS[3].icon,
+        active: viewerTool === 'markup-note',
+        onSelect: () => {
+          setShowMeasureBar(false);
+          setShowMarkupBar(true);
+          setTextSelectEnabled(false);
+          setViewerTool('markup-note');
+        },
+      },
+      {
+        id: 'eraser',
+        label: language === 'bn' ? 'আন্ডু' : 'Undo Last',
+        icon: <Undo2 className="w-4 h-4" />,
+        onSelect: () => {
+          void handleViewerUndo();
+        },
+      },
+      {
+        id: 'loupe',
+        label: language === 'bn' ? 'লুপ জুম ২.৫x' : 'Loupe 2.5x',
+        icon: DEFAULT_STYLUS_RADIAL_SLOTS[5].icon,
+        active: viewerTool === 'loupe',
+        onSelect: () => {
+          setTextSelectEnabled(false);
+          setLoupeInfo(null);
+          setViewerTool((cur) => (cur === 'loupe' ? 'none' : 'loupe'));
+        },
+      },
+    ],
+    [handleViewerUndo, language, textSelectEnabled, viewerTool]
+  );
+
+  useEffect(() => {
+    if (!doc.digitalSignature) {
+      setSigVerifyResult(null);
+      return;
+    }
+    let active = true;
+    verifyDigitalSignature(effectivePdfBytes, doc.digitalSignature)
+      .then((res) => {
+        if (active) setSigVerifyResult(res);
+      })
+      .catch(() => {
+        if (active) setSigVerifyResult(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [doc.digitalSignature, effectivePdfBytes]);
+
+  useEffect(() => {
+    let active = true;
+    extractDocumentOcgGroups(effectivePdfBytes)
+      .then((groups) => {
+        if (active) {
+          setOcgLayers(groups);
+          setHiddenOcgIds([]);
+        }
+      })
+      .catch(() => {
+        if (active) setOcgLayers([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [doc.id, effectivePdfBytes]);
+
+  useEffect(() => {
+    let active = true;
+    extractDocumentReviewAnnotations(effectivePdfBytes, doc.editorState?.annotations || [])
+      .then((list) => {
+        if (active) setReviewComments(list);
+      })
+      .catch(() => {
+        if (active) setReviewComments([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [doc.id, effectivePdfBytes, doc.editorState?.annotations]);
+
+  useEffect(() => {
+    if (!loupeInfo || !loupeCanvasRef.current) return;
+    const dst = loupeCanvasRef.current;
+    const src = loupeInfo.sourceCanvas;
+    if (!src || src.width === 0 || src.height === 0) return;
+    const ctx = dst.getContext('2d');
+    if (!ctx) return;
+    const size = 152;
+    dst.width = size;
+    dst.height = size;
+    const zoomFactor = 2.5;
+    const sampleW = size / zoomFactor;
+    const sampleH = size / zoomFactor;
+    const cx = loupeInfo.xPct * src.width;
+    const cy = loupeInfo.yPct * src.height;
+    const sx = Math.max(0, Math.min(src.width - sampleW, cx - sampleW / 2));
+    const sy = Math.max(0, Math.min(src.height - sampleH, cy - sampleH / 2));
+    ctx.clearRect(0, 0, size, size);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, size, size);
+    ctx.drawImage(src, sx, sy, sampleW, sampleH, 0, 0, size, size);
+  }, [loupeInfo]);
 
   // Lazy-extract all page texts only when user opens search
   useEffect(() => {
@@ -867,105 +2034,9 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     };
   }, [showCropModal, cropPageNum, effectivePdfBytes]);
 
-  const handlePrintPdf = useCallback(async () => {
-    if (printingPdf) return;
-    setPrintingPdf(true);
-    try {
-      const pageUrls: string[] = [];
-      const total = doc.pageCount;
-      const printScale = total > 25 ? 1.4 : 1.75;
-      for (let p = 1; p <= total; p++) {
-        const url = await renderPageToDataUrl(effectivePdfBytes, p, printScale, 'image/jpeg');
-        pageUrls.push(url);
-        if (p % 6 === 0) await new Promise((r) => setTimeout(r, 0));
-      }
-
-      const imgsHtml = pageUrls
-        .map(
-          (src, idx) =>
-            `<div class="sheet"><img src="${src}" alt="Page ${idx + 1}" /></div>`
-        )
-        .join('');
-      const safeTitle = doc.name.replace(/[<>&"]/g, '');
-      const printHtml = `<!DOCTYPE html><html><head><title>${safeTitle}</title><style>
-        @page { margin: 0; size: auto; }
-        * { box-sizing: border-box; margin: 0; padding: 0; }
-        body { background: #fff; }
-        .sheet { page-break-after: always; break-after: page; display: flex; align-items: center; justify-content: center; width: 100%; min-height: 100vh; }
-        .sheet:last-child { page-break-after: auto; break-after: auto; }
-        img { max-width: 100%; max-height: 100vh; width: auto; height: auto; display: block; object-fit: contain; }
-      </style></head><body>${imgsHtml}</body></html>`;
-
-      const iframe = document.createElement('iframe');
-      iframe.style.position = 'fixed';
-      iframe.style.right = '0';
-      iframe.style.bottom = '0';
-      iframe.style.width = '1px';
-      iframe.style.height = '1px';
-      iframe.style.opacity = '0';
-      iframe.style.pointerEvents = 'none';
-      iframe.setAttribute('aria-hidden', 'true');
-      document.body.appendChild(iframe);
-
-      let released = false;
-      const releasePrinting = () => {
-        if (!released) {
-          released = true;
-          setPrintingPdf(false);
-        }
-      };
-
-      const cleanup = () => {
-        releasePrinting();
-        try {
-          iframe.remove();
-        } catch {
-          // Ignore cleanup errors
-        }
-      };
-
-      iframe.onerror = () => {
-        cleanup();
-        emitAppToast({
-          message:
-            language === 'bn'
-              ? 'প্রিন্ট প্রস্তুত করতে সমস্যা হয়েছে।'
-              : 'Could not prepare PDF for printing.',
-          variant: 'error',
-        });
-      };
-
-      iframe.onload = () => {
-        const cw = iframe.contentWindow;
-        if (!cw) {
-          cleanup();
-          return;
-        }
-        cw.addEventListener('afterprint', cleanup, { once: true });
-        setTimeout(() => {
-          try {
-            cw.focus();
-            cw.print();
-          } catch {
-            cleanup();
-          } finally {
-            releasePrinting();
-          }
-        }, 120);
-        setTimeout(cleanup, 60000);
-      };
-      iframe.srcdoc = printHtml;
-    } catch {
-      setPrintingPdf(false);
-      emitAppToast({
-        message:
-          language === 'bn'
-            ? 'প্রিন্ট প্রস্তুত করতে সমস্যা হয়েছে।'
-            : 'Could not prepare PDF for printing.',
-        variant: 'error',
-      });
-    }
-  }, [printingPdf, doc.pageCount, effectivePdfBytes, doc.name, language]);
+  const handlePrintPdf = useCallback(() => {
+    setShowPrintModal(true);
+  }, []);
 
   // Keyboard shortcuts (Ctrl+F search, Ctrl+P print, Ctrl +/-/0 zoom) + arrow/page navigation
   useEffect(() => {
@@ -1023,6 +2094,26 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
           setShowSearch(false);
           return;
         }
+        if (radialMenu?.open) {
+          e.preventDefault();
+          setRadialMenu(null);
+          return;
+        }
+        if (showOverflowMenu) {
+          e.preventDefault();
+          setShowOverflowMenu(false);
+          return;
+        }
+        if (showCustomizeRibbon) {
+          e.preventDefault();
+          setShowCustomizeRibbon(false);
+          return;
+        }
+        if (selectedAnnotationId) {
+          e.preventDefault();
+          setSelectedAnnotationId(null);
+          return;
+        }
       }
       if (
         showTextModal ||
@@ -1033,12 +2124,27 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
         moveModalPages !== null ||
         deleteConfirmPages !== null ||
         showThumbBatesModal ||
-        showThumbSplitMbModal
+        showThumbSplitMbModal ||
+        showCustomizeRibbon
       )
         return;
       const mod = e.ctrlKey || e.metaKey;
       if (mod) {
         const k = e.key.toLowerCase();
+        if (k === 'z' && !e.shiftKey) {
+          if (viewerUndoStack.length > 0) {
+            e.preventDefault();
+            void handleViewerUndo();
+            return;
+          }
+        }
+        if (k === 'y' || (k === 'z' && e.shiftKey)) {
+          if (viewerRedoStack.length > 0) {
+            e.preventDefault();
+            void handleViewerRedo();
+            return;
+          }
+        }
         if (k === 'f') {
           e.preventDefault();
           setIsFullscreen(false);
@@ -1128,6 +2234,42 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
       } else if (e.key === 'End') {
         e.preventDefault();
         jumpToPage(doc.pageCount);
+      } else if (!mod && e.key.toLowerCase() === 'h') {
+        e.preventDefault();
+        setShowMarkupBar(true);
+        setTextSelectEnabled(false);
+        setViewerTool((cur) => (cur === 'markup-highlight' ? 'none' : 'markup-highlight'));
+      } else if (!mod && e.key.toLowerCase() === 'v') {
+        e.preventDefault();
+        setViewerTool('none');
+        setTextSelectEnabled(false);
+      } else if (!mod && e.key.toLowerCase() === 'm') {
+        e.preventDefault();
+        setShowMeasureBar((v) => !v);
+        setTextSelectEnabled(false);
+        setViewerTool((cur) => (cur === 'measure-distance' ? 'none' : 'measure-distance'));
+      } else if (!mod && e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        setTextSelectEnabled(false);
+        setViewerTool((cur) => (cur === 'loupe' ? 'none' : 'loupe'));
+      } else if (!mod && e.key.toLowerCase() === 'r') {
+        e.preventDefault();
+        setReflowInitialText(null);
+        setShowReflowModal(true);
+      } else if (!mod && e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        const nextR = !(showRulers || showGrid);
+        setShowRulers(nextR);
+        setShowGrid(nextR);
+        onUpdateSettings?.({ showRulers: nextR, showGrid: nextR });
+        announceAction(nextR ? 'Rulers and grid enabled' : 'Rulers and grid disabled');
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        if (viewMode === 'continuous' && c) {
+          c.scrollBy({ top: e.shiftKey ? -420 : 420, behavior: 'smooth' });
+        } else {
+          jumpToPage(currentPage + (e.shiftKey ? -pageStep : pageStep));
+        }
       }
     };
 
@@ -1143,6 +2285,10 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     deleteConfirmPages,
     showThumbBatesModal,
     showThumbSplitMbModal,
+    showCustomizeRibbon,
+    showOverflowMenu,
+    radialMenu,
+    selectedAnnotationId,
     thumbBusy,
     isFullscreen,
     viewMode,
@@ -1151,7 +2297,297 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
     defaultPageDims.width,
     jumpToPage,
     handlePrintPdf,
+    viewerUndoStack.length,
+    viewerRedoStack.length,
+    handleViewerUndo,
+    handleViewerRedo,
+    showRulers,
+    showGrid,
+    onUpdateSettings,
+    announceAction,
   ]);
+
+  const handleQuickOverlayCreate = useCallback(
+    async (overlay: Omit<AnnotationOverlay, 'id'>) => {
+      pushViewerUndo();
+      const id = `ov_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const existing = doc.editorState?.annotations || [];
+      const nextAnnotations: AnnotationOverlay[] = [...existing, { ...overlay, id }];
+      await onUpdateDoc({
+        ...doc,
+        updatedAt: Date.now(),
+        editorState: {
+          replacements: doc.editorState?.replacements || [],
+          addedTexts: doc.editorState?.addedTexts || [],
+          addedImages: doc.editorState?.addedImages || [],
+          annotations: nextAnnotations,
+        },
+      });
+      if (overlay.kind === 'sticky') {
+        setShowRightPane(true);
+        setRightPaneTab('review');
+      }
+      if (!keepToolActive) {
+        setViewerTool('none');
+      }
+      announceAction(language === 'bn' ? 'অ্যানোটেশন যুক্ত হয়েছে' : 'Annotation added');
+    },
+    [announceAction, doc, keepToolActive, language, onUpdateDoc, pushViewerUndo]
+  );
+
+  const handleUpdateReviewStatus = useCallback(
+    async (id: string, status: 'open' | 'accepted' | 'rejected' | 'resolved') => {
+      pushViewerUndo();
+      const existing = doc.editorState?.annotations || [];
+      const next = existing.map((ov) => (ov.id === id ? { ...ov, status } : ov));
+      await onUpdateDoc({
+        ...doc,
+        updatedAt: Date.now(),
+        editorState: {
+          replacements: doc.editorState?.replacements || [],
+          addedTexts: doc.editorState?.addedTexts || [],
+          addedImages: doc.editorState?.addedImages || [],
+          annotations: next,
+        },
+      });
+    },
+    [doc, onUpdateDoc, pushViewerUndo]
+  );
+
+  const handleAddReviewReply = useCallback(
+    async (id: string, replyText: string) => {
+      const existing = doc.editorState?.annotations || [];
+      const next = existing.map((ov) =>
+        ov.id === id
+          ? {
+              ...ov,
+              replies: [
+                ...(ov.replies || []),
+                { id: `rep_${Date.now()}`, author: 'You', text: replyText, createdAt: Date.now() },
+              ],
+            }
+          : ov
+      );
+      await onUpdateDoc({
+        ...doc,
+        updatedAt: Date.now(),
+        editorState: {
+          replacements: doc.editorState?.replacements || [],
+          addedTexts: doc.editorState?.addedTexts || [],
+          addedImages: doc.editorState?.addedImages || [],
+          annotations: next,
+        },
+      });
+    },
+    [doc, onUpdateDoc]
+  );
+
+  const handleDeleteOverlayNote = useCallback(
+    async (id: string) => {
+      pushViewerUndo();
+      const existing = doc.editorState?.annotations || [];
+      const next = existing.filter((ov) => ov.id !== id);
+      if (selectedAnnotationId === id) setSelectedAnnotationId(null);
+      await onUpdateDoc({
+        ...doc,
+        updatedAt: Date.now(),
+        editorState: {
+          replacements: doc.editorState?.replacements || [],
+          addedTexts: doc.editorState?.addedTexts || [],
+          addedImages: doc.editorState?.addedImages || [],
+          annotations: next,
+        },
+      });
+      announceAction(language === 'bn' ? 'অ্যানোটেশন মুছে ফেলা হয়েছে' : 'Annotation deleted');
+    },
+    [announceAction, doc, language, onUpdateDoc, pushViewerUndo, selectedAnnotationId]
+  );
+
+  const handleCompleteDistanceMeasure = useCallback(
+    async (
+      pageNumber: number,
+      p1: { xPct: number; yPct: number },
+      p2: { xPct: number; yPct: number },
+      dims: { width: number; height: number }
+    ) => {
+      if (viewerTool === 'measure-calibrate') {
+        setCalibrationDraft({ pageNumber, p1, p2, dims });
+        return;
+      }
+      pushViewerUndo();
+      const pt1 = { x: p1.xPct, y: p1.yPct };
+      const pt2 = { x: p2.xPct, y: p2.yPct };
+      const calUnitsPerPt = doc.measurementCalibration?.unitsPerPdfPoint;
+      const pointsPerUnit = calUnitsPerPt && calUnitsPerPt > 0 ? 1 / calUnitsPerPt : undefined;
+      const val = computeDistanceUnits(
+        pt1,
+        pt2,
+        dims.width,
+        dims.height,
+        measureUnit,
+        pointsPerUnit
+      );
+      const item: PdfMeasurementItem = {
+        id: `meas_${Date.now()}`,
+        pageNumber,
+        kind: 'distance',
+        points: [pt1, pt2],
+        unit: measureUnit,
+        unitsPerPdfPoint: calUnitsPerPt || 0,
+        label: formatMeasurementLabel(val, measureUnit, 'distance'),
+        createdAt: Date.now(),
+      };
+      await onUpdateDoc({
+        ...doc,
+        updatedAt: Date.now(),
+        measurements: [...(doc.measurements || []), item],
+      });
+      if (!keepToolActive) {
+        setViewerTool('none');
+      }
+      announceAction(`Measured ${item.label}`);
+    },
+    [announceAction, viewerTool, measureUnit, doc, keepToolActive, onUpdateDoc, pushViewerUndo]
+  );
+
+  const handleAddPolyVertex = useCallback(
+    async (
+      pageNumber: number,
+      pt: { xPct: number; yPct: number },
+      dims: { width: number; height: number },
+      finish = false
+    ) => {
+      const basePts = activePolyPage === pageNumber ? activePolyPoints : [];
+      const nextPts = [...basePts, pt];
+      if (!finish) {
+        setActivePolyPage(pageNumber);
+        setActivePolyPoints(nextPts);
+        return;
+      }
+      setActivePolyPoints([]);
+      setActivePolyPage(0);
+      const kind = viewerTool === 'measure-area' ? 'area' : 'perimeter';
+      if (kind === 'area' && nextPts.length < 3) return;
+      if (kind === 'perimeter' && nextPts.length < 2) return;
+      pushViewerUndo();
+      const normPts = nextPts.map((p) => ({ x: p.xPct, y: p.yPct }));
+      const calUnitsPerPt = doc.measurementCalibration?.unitsPerPdfPoint;
+      const pointsPerUnit = calUnitsPerPt && calUnitsPerPt > 0 ? 1 / calUnitsPerPt : undefined;
+      const val =
+        kind === 'area'
+          ? computePolygonAreaUnits(
+              normPts,
+              dims.width,
+              dims.height,
+              measureUnit,
+              pointsPerUnit
+            )
+          : computePolylineLengthUnits(
+              normPts,
+              dims.width,
+              dims.height,
+              measureUnit,
+              pointsPerUnit
+            );
+      const item: PdfMeasurementItem = {
+        id: `meas_${Date.now()}`,
+        pageNumber,
+        kind,
+        points: normPts,
+        unit: measureUnit,
+        unitsPerPdfPoint: calUnitsPerPt || 0,
+        label: formatMeasurementLabel(val, measureUnit, kind),
+        createdAt: Date.now(),
+      };
+      await onUpdateDoc({
+        ...doc,
+        updatedAt: Date.now(),
+        measurements: [...(doc.measurements || []), item],
+      });
+      if (!keepToolActive) {
+        setViewerTool('none');
+      }
+      announceAction(`Measured ${item.label}`);
+    },
+    [
+      activePolyPage,
+      activePolyPoints,
+      announceAction,
+      doc,
+      keepToolActive,
+      measureUnit,
+      onUpdateDoc,
+      pushViewerUndo,
+      viewerTool,
+    ]
+  );
+
+  const handleApplyTrueRedactions = async () => {
+    if (pendingRedactions.length === 0 || applyingRedaction) return;
+    pushViewerUndo();
+    setApplyingRedaction(true);
+    try {
+      const res = await trueRedactPdfBytes(effectivePdfBytes, pendingRedactions);
+      const thumb = await renderPageThumbnail(res.bytes, 1, 200).catch(() => doc.thumbnailDataUrl);
+      const now = Date.now();
+      setPendingRedactions([]);
+      await onUpdateDoc({
+        ...doc,
+        origin: 'edited',
+        updatedAt: now,
+        sizeBytes: res.bytes.byteLength,
+        thumbnailDataUrl: thumb,
+        pdfBytes: cloneBuffer(res.bytes),
+        basePdfBytes: undefined,
+        editorState: undefined,
+        versions: [
+          {
+            id: `ver_redact_${now}`,
+            timestamp: now,
+            note: `True Redacted ${res.redactionCount} region(s) across ${res.redactedPages.length} page(s)`,
+            sizeBytes: res.bytes.byteLength,
+            pdfBytes: cloneBuffer(res.bytes),
+          },
+          ...doc.versions,
+        ],
+      });
+      setViewerTool('none');
+      setShowMarkupBar(false);
+      emitAppToast({
+        message:
+          language === 'bn'
+            ? `${res.redactionCount}টি অংশ স্থায়ীভাবে রিড্যাক্ট হয়েছে।`
+            : `Permanently redacted ${res.redactionCount} region(s) & purged underlying text.`,
+        variant: 'success',
+      });
+    } catch (err) {
+      emitAppToast({
+        message: err instanceof Error ? err.message : 'True redaction failed.',
+        variant: 'error',
+      });
+    } finally {
+      setApplyingRedaction(false);
+    }
+  };
+
+  const handleTextSelectionUp = useCallback((pageNumber: number, e: React.MouseEvent | React.TouchEvent) => {
+    setTimeout(() => {
+      const sel = window.getSelection();
+      const text = sel?.toString().trim() || '';
+      if (!text) {
+        setTextSelectionPopover(null);
+        return;
+      }
+      const clientX = 'clientX' in e ? e.clientX : e.changedTouches?.[0]?.clientX || 180;
+      const clientY = 'clientY' in e ? e.clientY : e.changedTouches?.[0]?.clientY || 140;
+      setTextSelectionPopover({
+        text: text.slice(0, 1200),
+        x: Math.max(16, Math.min(window.innerWidth - 260, clientX - 110)),
+        y: Math.max(54, clientY - 50),
+        pageNumber,
+      });
+    }, 10);
+  }, []);
 
   useEffect(() => {
     if (!searchQuery.trim()) {
@@ -2165,6 +3601,11 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
 
   // Broadcast active viewer state to the bottom Desktop Status Bar
   useEffect(() => {
+    const cadScaleLabel = doc.measurementCalibration?.unitsPerPdfPoint
+      ? `Cal · ${doc.measurementCalibration.unit}`
+      : `1:1 · ${measureUnit}`;
+    const signatureStatus =
+      sigVerifyResult?.status || (doc.digitalSignature ? 'valid' : 'unsigned');
     emitWorkspaceTelemetry({
       currentPage,
       pageCount: doc.pageCount,
@@ -2173,16 +3614,57 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
       readingMode,
       pageWidthPt: defaultPageDims.width,
       pageHeightPt: defaultPageDims.height,
+      fileSizeBytes: doc.sizeBytes || effectivePdfBytes.byteLength,
       hasUnsavedChanges: false,
+      showRulers,
+      showGrid,
+      orthoSnap,
+      cadScaleLabel,
+      ocgTotalCount: ocgLayers.length,
+      ocgHiddenCount: hiddenOcgIds.length,
+      signatureStatus,
+      cursorUnitPos,
+      activePreset,
+      canUndo: viewerUndoStack.length > 0,
+      canRedo: viewerRedoStack.length > 0,
+      activeTool: textSelectEnabled && viewerTool === 'none' ? 'selectText' : viewerTool === 'none' ? 'hand' : viewerTool,
+      leftRailOpen: showLeftRail,
+      rightPaneOpen: showRightPane,
+      splitViewEnabled,
+      formFillMode,
+      formFieldCount: formFields.length,
+      textSelectEnabled,
     });
   }, [
     currentPage,
     doc.pageCount,
+    doc.sizeBytes,
+    doc.measurementCalibration,
+    doc.digitalSignature,
+    effectivePdfBytes.byteLength,
+    measureUnit,
     scale,
     viewMode,
     readingMode,
     defaultPageDims.width,
     defaultPageDims.height,
+    showRulers,
+    showGrid,
+    orthoSnap,
+    ocgLayers.length,
+    hiddenOcgIds.length,
+    sigVerifyResult?.status,
+    cursorUnitPos,
+    activePreset,
+    viewerUndoStack.length,
+    viewerRedoStack.length,
+    viewerTool,
+    textSelectEnabled,
+    showLeftRail,
+    showRightPane,
+    splitViewEnabled,
+    formFillMode,
+    formFields.length,
   ]);
 
   // Dismiss viewer right-click context menu on Escape
@@ -2196,10 +3678,16 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
   }, [viewerContextMenu]);
 
   const viewerCommandRef = useRef<
-    (cmd: WorkspaceCommandType, payload?: { scale?: number }) => void
+    (cmd: WorkspaceCommandType, payload?: WorkspaceCommandPayload) => void
   >(() => {});
   viewerCommandRef.current = (cmd, payload) => {
     switch (cmd) {
+      case 'undo':
+        void handleViewerUndo();
+        break;
+      case 'redo':
+        void handleViewerRedo();
+        break;
       case 'zoomIn':
         setScale((s) => Math.min(4.0, Number((s + 0.15).toFixed(2))));
         break;
@@ -2211,6 +3699,19 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
           setScale(Math.max(0.35, Math.min(3.5, Number(payload.scale.toFixed(2)))));
         }
         break;
+      case 'prevPage':
+        jumpToPage(currentPage - 1);
+        break;
+      case 'nextPage':
+        jumpToPage(currentPage + 1);
+        break;
+      case 'jumpPage': {
+        const targetPage = payload?.page ?? payload?.pageNumber;
+        if (typeof targetPage === 'number' && !Number.isNaN(targetPage)) {
+          jumpToPage(targetPage);
+        }
+        break;
+      }
       case 'fitWidth':
         handleFitWidth();
         break;
@@ -2222,10 +3723,14 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
         break;
       case 'search':
         setIsFullscreen(false);
-        setShowSearch(true);
+        setShowSearch((v) => !v);
         break;
       case 'rotate':
-        void handleRotateSave();
+      case 'rotateRight':
+        void handleThumbRotatePages(controlTargetPages, 90);
+        break;
+      case 'rotateLeft':
+        void handleThumbRotatePages(controlTargetPages, -90);
         break;
       case 'crop':
         openCropModal();
@@ -2235,6 +3740,19 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
         break;
       case 'saveCopy':
         void saveBufferToDeviceStorage(doc.pdfBytes, doc.name, 'application/pdf');
+        break;
+      case 'copyPageText':
+        setShowTextModal(true);
+        break;
+      case 'openReflow':
+        setReflowInitialText(null);
+        setShowReflowModal(true);
+        break;
+      case 'toggleBookmark':
+        void toggleBookmark();
+        break;
+      case 'toggleSplitView':
+        setSplitViewEnabled((v) => !v);
         break;
       case 'viewContinuous':
         setViewMode('continuous');
@@ -2260,13 +3778,146 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
       case 'openProperties':
         window.dispatchEvent(new CustomEvent('pm-open-properties'));
         break;
+      case 'toggleRulers': {
+        const nextR = !showRulers;
+        setShowRulers(nextR);
+        onUpdateSettings?.({ showRulers: nextR });
+        break;
+      }
+      case 'toggleGrid': {
+        const nextG = !showGrid;
+        setShowGrid(nextG);
+        onUpdateSettings?.({ showGrid: nextG });
+        break;
+      }
+      case 'toggleOrthoSnap': {
+        const nextO = !orthoSnap;
+        setOrthoSnap(nextO);
+        onUpdateSettings?.({ orthoSnap: nextO });
+        break;
+      }
+      case 'openMeasureCalibrate':
+        setShowMarkupBar(false);
+        setShowMeasureBar(true);
+        setTextSelectEnabled(false);
+        setViewerTool('measure-calibrate');
+        break;
+      case 'openInfoTab':
+        setShowRightPane(true);
+        setRightPaneTab('info');
+        break;
+      case 'openOutlineTab':
+        setShowRightPane(true);
+        setRightPaneTab('outline');
+        break;
+      case 'openMarksTab':
+        setShowRightPane(true);
+        setRightPaneTab('marks');
+        break;
+      case 'openLayersTab':
+        setShowRightPane(true);
+        setRightPaneTab('layers');
+        break;
+      case 'openReviewTab':
+        setShowRightPane(true);
+        setRightPaneTab('review');
+        break;
+      case 'openCustomizeRibbon':
+        setShowCustomizeRibbon(true);
+        break;
+      case 'insertBlankPage':
+        setInsertModalState({
+          open: true,
+          config: { mode: 'blank', anchorPage: currentPage, position: 'after' },
+        });
+        break;
+      case 'insertPdfPage':
+        setInsertModalState({
+          open: true,
+          config: { mode: 'pdf', anchorPage: currentPage, position: 'after' },
+        });
+        break;
+      case 'insertImagePage':
+        setInsertModalState({
+          open: true,
+          config: { mode: 'image', anchorPage: currentPage, position: 'after' },
+        });
+        break;
+      case 'deleteCurrentPage':
+        if (doc.pageCount > 1) handleThumbRequestDeletePages(controlTargetPages);
+        break;
+      case 'extractCurrentPage':
+        setExtractModalPages(controlTargetPages);
+        break;
+      case 'toggleFormFill':
+        setFormFillMode((v) => !v);
+        break;
+      case 'openFormList':
+        setShowFormListModal(true);
+        break;
+      case 'saveFilledForm':
+        void handleSaveFilledForm(false);
+        break;
+      case 'applyPreset':
+        if (payload?.preset) applyWorkspacePreset(payload.preset);
+        break;
+      case 'setViewerTool': {
+        const tool = payload?.tool || 'hand';
+        if (tool === 'hand') {
+          setViewerTool('none');
+          setTextSelectEnabled(false);
+        } else if (tool === 'selectText') {
+          setViewerTool('none');
+          setTextSelectEnabled(true);
+        } else if (tool === 'loupe') {
+          setTextSelectEnabled(false);
+          setLoupeInfo(null);
+          setViewerTool('loupe');
+        } else if (tool === 'highlight') {
+          setShowMeasureBar(false);
+          setShowMarkupBar(true);
+          setTextSelectEnabled(false);
+          setViewerTool('markup-highlight');
+        } else if (tool === 'underline') {
+          setShowMeasureBar(false);
+          setShowMarkupBar(true);
+          setTextSelectEnabled(false);
+          setViewerTool('markup-underline');
+        } else if (tool === 'note') {
+          setShowMeasureBar(false);
+          setShowMarkupBar(true);
+          setTextSelectEnabled(false);
+          setViewerTool('markup-note');
+        } else if (tool === 'ink') {
+          setShowMeasureBar(false);
+          setShowMarkupBar(true);
+          setTextSelectEnabled(false);
+          setViewerTool('markup-ink');
+        } else if (tool === 'redact') {
+          setShowMeasureBar(false);
+          setShowMarkupBar(true);
+          setTextSelectEnabled(false);
+          setViewerTool('markup-redact');
+        } else if (tool === 'measure_distance') {
+          setShowMarkupBar(false);
+          setShowMeasureBar(true);
+          setTextSelectEnabled(false);
+          setViewerTool('measure-distance');
+        } else if (tool === 'measure_area') {
+          setShowMarkupBar(false);
+          setShowMeasureBar(true);
+          setTextSelectEnabled(false);
+          setViewerTool('measure-area');
+        }
+        break;
+      }
     }
   };
 
   useEffect(() => {
     const onCmd = (e: Event) => {
       const detail = (
-        e as CustomEvent<{ command?: WorkspaceCommandType; payload?: { scale?: number } }>
+        e as CustomEvent<{ command?: WorkspaceCommandType; payload?: WorkspaceCommandPayload }>
       ).detail;
       if (detail?.command) viewerCommandRef.current(detail.command, detail.payload);
     };
@@ -2367,8 +4018,11 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
   const isPresetZoom = presetZoomPercents.includes(scalePercent);
   const pageWidthMm = Math.round((defaultPageDims.width * 25.4) / 72);
   const pageHeightMm = Math.round((defaultPageDims.height * 25.4) / 72);
-  const ribbonIconBtnCls =
-    'h-7 w-7 rounded-[5px] flex items-center justify-center shrink-0 transition-colors disabled:opacity-35';
+  const isTouchRibbon = toolbarDensityState === 'touch' || isMobileMode;
+  const ribbonIconBtnCls = `${
+    isTouchRibbon ? 'h-9 w-9 min-w-[36px]' : 'h-7 w-7'
+  } rounded-[5px] flex items-center justify-center shrink-0 transition-colors disabled:opacity-35`;
+  const isPinned = (id: string) => pinnedTools.includes(id);
 
   return (
     <div
@@ -2382,35 +4036,64 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
           : 'bg-[#E5E9F0] dark:bg-[#0D1118]'
       }`}
     >
-      {/* Slim Document Bar for Tablet & Mobile Modes */}
+      {/* Slim Mobile/Tablet Quick Canvas Bar (Desktop uses top 10-Tab Ribbon + Bottom Status Bar) */}
       {!isFullscreen && !isDesktopMode && (
-        <header className="flex items-center justify-between gap-2 px-2.5 h-[40px] bg-white dark:bg-[#141821] border-b border-slate-200 dark:border-[#252D3B] shrink-0">
-          <div className="flex items-center gap-1.5 min-w-0">
+        <header className="flex items-center justify-between gap-2 px-2.5 h-[38px] bg-white dark:bg-[#131823] border-b border-slate-200 dark:border-[#222A3A] shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={handleClose}
-              aria-label="Back"
-              className="h-7 px-2 rounded-md hover:bg-slate-100 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200 flex items-center gap-1 text-xs font-semibold shrink-0"
+              aria-label="Close document"
+              className="h-8 px-2 rounded-md hover:bg-slate-100 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200 flex items-center gap-1 text-xs font-semibold shrink-0"
             >
               <ArrowLeft className="w-4 h-4" />
-              {isTabletMode && <span>{language === 'bn' ? 'বন্ধ' : 'Close'}</span>}
             </button>
-            <h1 className="text-xs sm:text-sm font-bold text-[#142B4A] dark:text-white truncate max-w-[170px] sm:max-w-[320px]">
-              {doc.name}
-            </h1>
+            <button
+              type="button"
+              onClick={() => setShowLeftRail((v) => !v)}
+              aria-label="Toggle Pages Panel"
+              className={`h-8 w-8 rounded-md flex items-center justify-center ${
+                showLeftRail
+                  ? 'bg-[#4F46E5]/15 text-[#4F46E5] dark:text-[#A5B4FC]'
+                  : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <PanelLeft className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1 text-xs font-mono-nums text-slate-700 dark:text-slate-200">
+            <button
+              type="button"
+              disabled={currentPage <= 1}
+              onClick={() => jumpToPage(currentPage - 1)}
+              aria-label="Previous Page"
+              className="w-7 h-7 rounded-md flex items-center justify-center disabled:opacity-35"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+            <span className="px-1 font-semibold">
+              {currentPage} / {doc.pageCount}
+            </span>
+            <button
+              type="button"
+              disabled={currentPage >= doc.pageCount}
+              onClick={() => jumpToPage(currentPage + 1)}
+              aria-label="Next Page"
+              className="w-7 h-7 rounded-md flex items-center justify-center disabled:opacity-35"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
-            <span className="text-[11px] font-mono-nums text-slate-500 dark:text-slate-400 px-1.5 whitespace-nowrap">
-              {pageWidthMm}×{pageHeightMm} mm
-            </span>
             <button
               type="button"
               onClick={() => setShowSearch((v) => !v)}
               aria-label="Search in PDF"
-              className={`h-7 w-7 flex items-center justify-center rounded-md ${
+              className={`h-8 w-8 flex items-center justify-center rounded-md ${
                 showSearch
-                  ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
+                  ? 'bg-[#4F46E5]/15 text-[#4F46E5] dark:text-[#A5B4FC]'
                   : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10'
               }`}
             >
@@ -2419,27 +4102,30 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
             <button
               type="button"
               onClick={() => setShowRightPane((v) => !v)}
-              aria-label={language === 'bn' ? 'কন্ট্রোল প্যানেল' : 'Control Panel'}
-              className={`h-7 w-7 flex items-center justify-center rounded-md ${
+              aria-label={language === 'bn' ? 'তথ্য ও কন্ট্রোল' : 'Document Info'}
+              className={`h-8 w-8 flex items-center justify-center rounded-md ${
                 showRightPane
-                  ? 'bg-[#2563EB] text-white'
+                  ? 'bg-[#4F46E5] text-white'
                   : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10'
               }`}
             >
-              <SlidersHorizontal className="w-4 h-4" />
+              <Info className="w-4 h-4" />
             </button>
           </div>
         </header>
       )}
 
-      {/* Standard Universal PDF Viewer & Control Icon Ribbon (Desktop, Tablet, Mobile) */}
-      {!isFullscreen && (
+      {/* Hide duplicate viewer ribbon since Windows Desktop & Android Shell now provide the unified 10-Tab Ribbon */}
+      {false && !isFullscreen && (
         <div
           role="toolbar"
           aria-label={language === 'bn' ? 'ইউনিভার্সাল পিডিএফ কন্ট্রোল রিবন' : 'Universal PDF Viewer Ribbon'}
-          className="flex items-center justify-between gap-1 px-2 h-[40px] bg-[#F5F7FA] dark:bg-[#161A23] border-b border-slate-300/80 dark:border-[#252D3B] shrink-0 overflow-x-auto no-scrollbar select-none"
+          onKeyDown={handleToolbarArrowKeyDown}
+          className={`flex items-center justify-between gap-1 px-2 ${
+            isTouchRibbon ? 'h-[46px]' : 'h-[40px]'
+          } bg-[#F5F7FA] dark:bg-[#161A23] border-b border-slate-300/80 dark:border-[#252D3B] shrink-0 overflow-x-auto no-scrollbar select-none`}
         >
-          {/* Left Group: Thumbnail Panel Toggle & Cursor Mode */}
+          {/* Left Group: Thumbnail Panel, Undo/Redo, Cursor Mode, Markup, CAD Measure, Rulers */}
           <div className="flex items-center gap-0.5 shrink-0">
             <button
               type="button"
@@ -2455,15 +4141,39 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
               <PanelLeft className="w-4 h-4" />
             </button>
 
+            <button
+              type="button"
+              disabled={viewerUndoStack.length === 0}
+              onClick={() => void handleViewerUndo()}
+              title={language === 'bn' ? 'আন্ডু (Ctrl+Z)' : 'Undo Viewer Action (Ctrl+Z)'}
+              aria-label="Undo"
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={viewerRedoStack.length === 0}
+              onClick={() => void handleViewerRedo()}
+              title={language === 'bn' ? 'রিডু (Ctrl+Y)' : 'Redo Viewer Action (Ctrl+Y)'}
+              aria-label="Redo"
+              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+
             <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0" />
 
             <button
               type="button"
-              onClick={() => setTextSelectEnabled(false)}
-              title={language === 'bn' ? 'হ্যান্ড প্যান টুল' : 'Hand Pan Tool'}
+              onClick={() => {
+                setViewerTool('none');
+                setTextSelectEnabled(false);
+              }}
+              title={language === 'bn' ? 'হ্যান্ড প্যান টুল (V)' : 'Hand Pan Tool (V)'}
               aria-label="Hand Pan Tool"
               className={`${ribbonIconBtnCls} ${
-                !textSelectEnabled
+                !textSelectEnabled && viewerTool === 'none'
                   ? 'bg-[#2563EB] text-white'
                   : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
               }`}
@@ -2472,22 +4182,115 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setTextSelectEnabled(true)}
+              onClick={() => {
+                setViewerTool('none');
+                setTextSelectEnabled(true);
+              }}
               title={t.viewer.textSelect}
               aria-label={t.viewer.textSelect}
               className={`${ribbonIconBtnCls} ${
-                textSelectEnabled
+                textSelectEnabled && viewerTool === 'none'
                   ? 'bg-[#2563EB] text-white'
                   : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
               }`}
             >
               <TextCursorInput className="w-3.5 h-3.5" />
             </button>
+
+            {isPinned('markup') && (
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !showMarkupBar;
+                  setShowMarkupBar(next);
+                  setTextSelectEnabled(false);
+                  if (next) {
+                    setShowMeasureBar(false);
+                    if (!viewerTool.startsWith('markup-')) setViewerTool('markup-highlight');
+                  } else if (viewerTool.startsWith('markup-')) {
+                    setViewerTool('none');
+                  }
+                }}
+                title={language === 'bn' ? 'কুইক মার্কআপ ও রিড্যাক্ট (H)' : 'Quick Markup & Redact (H)'}
+                aria-label="Quick Markup"
+                className={`${ribbonIconBtnCls} ${
+                  showMarkupBar
+                    ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
+                    : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
+                }`}
+              >
+                <PenTool className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {isPinned('measure') && (
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !showMeasureBar;
+                  setShowMeasureBar(next);
+                  setTextSelectEnabled(false);
+                  if (next) {
+                    setShowMarkupBar(false);
+                    if (!viewerTool.startsWith('measure-')) setViewerTool('measure-distance');
+                  } else if (viewerTool.startsWith('measure-')) {
+                    setViewerTool('none');
+                  }
+                }}
+                title={language === 'bn' ? 'CAD মাপজোক ও স্কেল (M)' : 'CAD Measure & Scale (M)'}
+                aria-label="CAD Measure"
+                className={`${ribbonIconBtnCls} ${
+                  showMeasureBar
+                    ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
+                    : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
+                }`}
+              >
+                <Ruler className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {isPinned('loupe') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setTextSelectEnabled(false);
+                  setLoupeInfo(null);
+                  setViewerTool((cur) => (cur === 'loupe' ? 'none' : 'loupe'));
+                }}
+                title={language === 'bn' ? 'লুপ জুম ২.৫x (L)' : 'Loupe Magnifier 2.5x (L)'}
+                aria-label="Loupe Magnifier"
+                className={`${ribbonIconBtnCls} ${
+                  viewerTool === 'loupe'
+                    ? 'bg-[#2563EB] text-white'
+                    : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
+                }`}
+              >
+                <Crosshair className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {isPinned('rulers') && (
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !showRulers;
+                  setShowRulers(next);
+                  setShowGrid(next);
+                  onUpdateSettings?.({ showRulers: next, showGrid: next });
+                }}
+                title={language === 'bn' ? 'রুলার ও গ্রিড (G)' : 'Rulers & Grid (G)'}
+                aria-label="Toggle Rulers and Grid"
+                className={`${ribbonIconBtnCls} ${
+                  showRulers || showGrid
+                    ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
+                    : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
+                }`}
+              >
+                <Grid3x3 className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
 
           {/* Center Group: Page Navigation, Zoom & Fit, Page Layout, Rotation, Reading Theme */}
           <div className="flex items-center gap-0.5 shrink-0">
-            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0" />
+            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0 hidden sm:block" />
 
             <button
               type="button"
@@ -2495,7 +4298,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
               disabled={currentPage <= 1}
               title={language === 'bn' ? 'প্রথম পৃষ্ঠা' : 'First Page'}
               aria-label="First Page"
-              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+              className={`${ribbonIconBtnCls} hidden md:flex text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
             >
               <ChevronsLeft className="w-3.5 h-3.5" />
             </button>
@@ -2554,7 +4357,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
               disabled={currentPage >= doc.pageCount}
               title={language === 'bn' ? 'শেষ পৃষ্ঠা' : 'Last Page'}
               aria-label="Last Page"
-              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+              className={`${ribbonIconBtnCls} hidden md:flex text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
             >
               <ChevronsRight className="w-3.5 h-3.5" />
             </button>
@@ -2615,7 +4418,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
               onClick={handleFitWidth}
               title={t.viewer.fitWidth}
               aria-label={t.viewer.fitWidth}
-              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+              className={`${ribbonIconBtnCls} hidden sm:flex text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
             >
               <MoveHorizontal className="w-3.5 h-3.5" />
             </button>
@@ -2624,19 +4427,19 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
               onClick={handleFitPage}
               title={t.viewer.fitPage}
               aria-label={t.viewer.fitPage}
-              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+              className={`${ribbonIconBtnCls} hidden sm:flex text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
             >
               <Scan className="w-3.5 h-3.5" />
             </button>
 
-            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0" />
+            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0 hidden md:block" />
 
             <button
               type="button"
               onClick={() => setViewMode('continuous')}
               title={t.viewer.continuous}
               aria-label={t.viewer.continuous}
-              className={`${ribbonIconBtnCls} ${
+              className={`${ribbonIconBtnCls} hidden md:flex ${
                 viewMode === 'continuous'
                   ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
                   : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
@@ -2649,7 +4452,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
               onClick={() => setViewMode('single')}
               title={t.viewer.single}
               aria-label={t.viewer.single}
-              className={`${ribbonIconBtnCls} ${
+              className={`${ribbonIconBtnCls} hidden md:flex ${
                 viewMode === 'single'
                   ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
                   : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
@@ -2662,7 +4465,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
               onClick={() => setViewMode('double')}
               title={language === 'bn' ? '২-পৃষ্ঠা স্প্রেড' : '2-Page Spread'}
               aria-label="2-Page Spread"
-              className={`${ribbonIconBtnCls} ${
+              className={`${ribbonIconBtnCls} hidden md:flex ${
                 viewMode === 'double'
                   ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
                   : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
@@ -2671,37 +4474,43 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
               <Columns2 className="w-3.5 h-3.5" />
             </button>
 
-            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0" />
+            {isPinned('rotate') && (
+              <>
+                <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0 hidden lg:block" />
+                <button
+                  type="button"
+                  disabled={thumbBusy}
+                  onClick={() => void handleThumbRotatePages(controlTargetPages, -90)}
+                  title={language === 'bn' ? 'বামে ৯০° ঘোরান' : 'Rotate Left 90°'}
+                  aria-label="Rotate Left 90°"
+                  className={`${ribbonIconBtnCls} hidden lg:flex text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={thumbBusy}
+                  onClick={() => void handleThumbRotatePages(controlTargetPages, 90)}
+                  title={language === 'bn' ? 'ডানে ৯০° ঘোরান' : 'Rotate Right 90°'}
+                  aria-label="Rotate Right 90°"
+                  className={`${ribbonIconBtnCls} hidden lg:flex text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                </button>
+              </>
+            )}
 
-            <button
-              type="button"
-              disabled={thumbBusy}
-              onClick={() => void handleThumbRotatePages(controlTargetPages, -90)}
-              title={language === 'bn' ? 'বামে ৯০° ঘোরান' : 'Rotate Left 90°'}
-              aria-label="Rotate Left 90°"
-              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              disabled={thumbBusy}
-              onClick={() => void handleThumbRotatePages(controlTargetPages, 90)}
-              title={language === 'bn' ? 'ডানে ৯০° ঘোরান' : 'Rotate Right 90°'}
-              aria-label="Rotate Right 90°"
-              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
-            >
-              <RotateCw className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={openCropModal}
-              title={t.viewer.cropPage}
-              aria-label={t.viewer.cropPage}
-              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
-            >
-              <Crop className="w-3.5 h-3.5" />
-            </button>
+            {isPinned('crop') && (
+              <button
+                type="button"
+                onClick={openCropModal}
+                title={t.viewer.cropPage}
+                aria-label={t.viewer.cropPage}
+                className={`${ribbonIconBtnCls} hidden lg:flex text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+              >
+                <Crop className="w-3.5 h-3.5" />
+              </button>
+            )}
 
             <button
               type="button"
@@ -2726,16 +4535,29 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
             </button>
           </div>
 
-          {/* Right Group: Document Actions, Viewer Studio Launchers, & Right Control Panel Toggle */}
+          {/* Right Group: Mode Preset, Document Actions, Pinned Studio Tools, Overflow Menu, Right Panel */}
           <div className="flex items-center gap-0.5 shrink-0">
-            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0" />
+            <select
+              value={activePreset}
+              onChange={(e) =>
+                applyWorkspacePreset(e.target.value as 'reader' | 'reviewer' | 'cad' | 'forms')
+              }
+              aria-label={language === 'bn' ? 'ওয়ার্কস্পেস প্রিসেট' : 'Workspace Mode Preset'}
+              title={language === 'bn' ? 'কাজের ধরন প্রিসেট' : 'Workspace Mode Preset'}
+              className="hidden sm:block h-[26px] px-1.5 mr-0.5 rounded-[4px] bg-white dark:bg-[#10141C] border border-slate-300/80 dark:border-[#2C3546] text-[11px] font-semibold text-slate-700 dark:text-slate-200 focus:outline-none focus:border-[#2563EB] cursor-pointer shrink-0"
+            >
+              <option value="reader">{language === 'bn' ? 'রিডার মোড' : 'Reader'}</option>
+              <option value="reviewer">{language === 'bn' ? 'রিভিউ মোড' : 'Reviewer'}</option>
+              <option value="cad">{language === 'bn' ? 'CAD / প্রকৌশলী' : 'CAD / Engineer'}</option>
+              <option value="forms">{language === 'bn' ? 'ফর্ম পূরণ' : 'Forms'}</option>
+            </select>
 
             <button
               type="button"
               onClick={() => setShowSearch((v) => !v)}
               title={language === 'bn' ? 'খুঁজুন (Ctrl+F)' : 'Find in PDF (Ctrl+F)'}
               aria-label="Find in PDF"
-              className={`${ribbonIconBtnCls} ${
+              className={`${ribbonIconBtnCls} hidden sm:flex ${
                 showSearch
                   ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
                   : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
@@ -2743,41 +4565,74 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
             >
               <Search className="w-3.5 h-3.5" />
             </button>
-            <button
-              type="button"
-              onClick={() => void toggleBookmark()}
-              title={t.viewer.bookmark}
-              aria-label={t.viewer.bookmark}
-              className={`${ribbonIconBtnCls} ${
-                isCurrentBookmarked
-                  ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
-                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
-              }`}
-            >
-              <Bookmark className={`w-3.5 h-3.5 ${isCurrentBookmarked ? 'fill-current' : ''}`} />
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowTextModal(true)}
-              title={t.viewer.copyText}
-              aria-label={t.viewer.copyText}
-              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
-            >
-              <Copy className="w-3.5 h-3.5" />
-            </button>
 
-            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0" />
+            {isPinned('bookmark') && (
+              <button
+                type="button"
+                onClick={() => void toggleBookmark()}
+                title={t.viewer.bookmark}
+                aria-label={t.viewer.bookmark}
+                className={`${ribbonIconBtnCls} hidden md:flex ${
+                  isCurrentBookmarked
+                    ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
+                    : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
+                }`}
+              >
+                <Bookmark className={`w-3.5 h-3.5 ${isCurrentBookmarked ? 'fill-current' : ''}`} />
+              </button>
+            )}
+            {isPinned('copyText') && (
+              <button
+                type="button"
+                onClick={() => setShowTextModal(true)}
+                title={t.viewer.copyText}
+                aria-label={t.viewer.copyText}
+                className={`${ribbonIconBtnCls} hidden md:flex text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+              >
+                <Copy className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {isPinned('split') && (
+              <button
+                type="button"
+                onClick={() => setSplitViewEnabled((v) => !v)}
+                title={language === 'bn' ? 'ডুয়াল স্প্লিট ভিউ' : 'Dual-Pane Split View'}
+                aria-label="Split View"
+                className={`${ribbonIconBtnCls} hidden md:flex ${
+                  splitViewEnabled
+                    ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
+                    : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
+                }`}
+              >
+                <SplitSquareHorizontal className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {isPinned('reflow') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setReflowInitialText(null);
+                  setShowReflowModal(true);
+                }}
+                title={language === 'bn' ? 'রিফ্লো রিডার ও ভয়েস পাঠ (R)' : 'Reflow & Read Aloud (R)'}
+                aria-label="Reflow and Read Aloud"
+                className={`${ribbonIconBtnCls} hidden md:flex text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {isPinned('print') && (
+              <button
+                type="button"
+                onClick={() => handlePrintPdf()}
+                title={language === 'bn' ? 'প্রিন্ট (Ctrl+P)' : 'Print PDF (Ctrl+P)'}
+                aria-label="Print PDF"
+                className={`${ribbonIconBtnCls} hidden lg:flex text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+              >
+                <Printer className="w-3.5 h-3.5" />
+              </button>
+            )}
 
-            <button
-              type="button"
-              disabled={printingPdf}
-              onClick={() => void handlePrintPdf()}
-              title={language === 'bn' ? 'প্রিন্ট (Ctrl+P)' : 'Print PDF (Ctrl+P)'}
-              aria-label="Print PDF"
-              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
-            >
-              {printingPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Printer className="w-3.5 h-3.5" />}
-            </button>
             <button
               type="button"
               onClick={() => void saveBufferToDeviceStorage(doc.pdfBytes, doc.name, 'application/pdf')}
@@ -2787,45 +4642,41 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
             >
               <Download className="w-3.5 h-3.5" />
             </button>
-            <button
-              type="button"
-              onClick={() => void handleShare()}
-              title={t.viewer.share}
-              aria-label={t.viewer.share}
-              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
-            >
-              <Share2 className="w-3.5 h-3.5" />
-            </button>
 
-            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0" />
+            {isPinned('share') && (
+              <button
+                type="button"
+                onClick={() => void handleShare()}
+                title={t.viewer.share}
+                aria-label={t.viewer.share}
+                className={`${ribbonIconBtnCls} hidden lg:flex text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+              >
+                <Share2 className="w-3.5 h-3.5" />
+              </button>
+            )}
 
-            <button
-              type="button"
-              onClick={onOpenEditor}
-              title={t.viewer.editMode}
-              aria-label={t.viewer.editMode}
-              className={`${ribbonIconBtnCls} text-[#2563EB] dark:text-cyan-400 hover:bg-[#2563EB]/12`}
-            >
-              <Edit3 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={onOpenOrganizer}
-              title={t.viewer.organize}
-              aria-label={t.viewer.organize}
-              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
-            >
-              <Layers className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => window.dispatchEvent(new CustomEvent('pm-open-properties'))}
-              title={language === 'bn' ? 'ডকুমেন্ট প্রোপার্টিজ' : 'Document Properties'}
-              aria-label="Document Properties"
-              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
-            >
-              <Info className="w-3.5 h-3.5" />
-            </button>
+            {isPinned('edit') && (
+              <button
+                type="button"
+                onClick={onOpenEditor}
+                title={t.viewer.editMode}
+                aria-label={t.viewer.editMode}
+                className={`${ribbonIconBtnCls} text-[#2563EB] dark:text-cyan-400 hover:bg-[#2563EB]/12`}
+              >
+                <Edit3 className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {isPinned('organize') && (
+              <button
+                type="button"
+                onClick={onOpenOrganizer}
+                title={t.viewer.organize}
+                aria-label={t.viewer.organize}
+                className={`${ribbonIconBtnCls} hidden lg:flex text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+              >
+                <Layers className="w-3.5 h-3.5" />
+              </button>
+            )}
 
             {formFields.length > 0 && (
               <button
@@ -2846,7 +4697,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
             {isExternalSession && onSaveExternalToVault && (
               <button
                 type="button"
-                onClick={() => void onSaveExternalToVault(doc)}
+                onClick={() => void onSaveExternalToVault?.(doc)}
                 title={t.viewer.saveToVault}
                 aria-label={t.viewer.saveToVault}
                 className={`${ribbonIconBtnCls} text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/15`}
@@ -2868,16 +4719,47 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
             )}
 
             <button
+              ref={overflowBtnRef}
+              type="button"
+              onClick={() => {
+                if (showOverflowMenu) {
+                  setShowOverflowMenu(false);
+                } else {
+                  const rect = overflowBtnRef.current?.getBoundingClientRect();
+                  setOverflowAnchor(
+                    rect
+                      ? {
+                          top: rect.bottom + 4,
+                          right: Math.max(8, window.innerWidth - rect.right),
+                        }
+                      : { top: 80, right: 12 }
+                  );
+                  setShowOverflowMenu(true);
+                }
+              }}
+              aria-expanded={showOverflowMenu}
+              title={language === 'bn' ? 'আরও কন্ট্রোল ও রিবন সেটিংস' : 'More Controls & Ribbon'}
+              aria-label="More Controls"
+              className={`${ribbonIconBtnCls} ${
+                showOverflowMenu
+                  ? 'bg-[#2563EB]/15 text-[#2563EB] dark:text-cyan-400'
+                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10'
+              }`}
+            >
+              <MoreHorizontal className="w-4 h-4" />
+            </button>
+
+            <button
               type="button"
               onClick={() => setIsFullscreen(true)}
               title={language === 'bn' ? 'পূর্ণ স্ক্রিন' : 'Fullscreen'}
               aria-label="Fullscreen"
-              className={`${ribbonIconBtnCls} text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
+              className={`${ribbonIconBtnCls} hidden sm:flex text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/10`}
             >
               <Maximize2 className="w-3.5 h-3.5" />
             </button>
 
-            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-1 shrink-0" />
+            <span className="h-4 w-px bg-slate-300 dark:bg-[#2A3242] mx-0.5 shrink-0" />
 
             <button
               type="button"
@@ -2891,6 +4773,405 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
               }`}
             >
               <PanelRight className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Digital Signature Cryptographic Integrity Banner */}
+      {!isFullscreen && sigVerifyResult && sigVerifyResult.status !== 'unsigned' && (
+        <div
+          className={`px-3 py-1.5 border-b flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium shrink-0 ${
+            sigVerifyResult.status === 'valid'
+              ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+              : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200'
+          }`}
+        >
+          <span className="flex items-center gap-1.5 min-w-0 truncate">
+            {sigVerifyResult.status === 'valid' ? (
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            ) : (
+              <ShieldAlert className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+            )}
+            <span className="truncate">
+              {sigVerifyResult.status === 'valid'
+                ? `${language === 'bn' ? 'ডিজিটাল সিল যাচাইকৃত:' : 'Verified Signature:'} ${
+                    sigVerifyResult.signerName
+                  }${sigVerifyResult.signerOrg ? ` (${sigVerifyResult.signerOrg})` : ''}`
+                : `${language === 'bn' ? 'সতর্কতা:' : 'Integrity Warning:'} ${sigVerifyResult.reason}`}
+            </span>
+          </span>
+          {sigVerifyResult.keyFingerprint && (
+            <span className="font-mono-nums text-[10px] opacity-80 shrink-0">
+              ECDSA P-256 · {sigVerifyResult.keyFingerprint.slice(0, 14)}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Contextual Slim Quick-Markup Sub-Bar (with Swatches, Stroke, Opacity, Tool Lock, Undo/Redo) */}
+      {!isFullscreen && showMarkupBar && (
+        <div
+          role="toolbar"
+          aria-label={language === 'bn' ? 'মার্কআপ কন্ট্রোল বার' : 'Quick Markup Sub-bar'}
+          onKeyDown={handleToolbarArrowKeyDown}
+          className="px-3 min-h-[38px] py-1 bg-white dark:bg-[#121620] border-b border-slate-200 dark:border-[#252D3B] flex items-center justify-between gap-2 overflow-x-auto no-scrollbar shrink-0 text-[11px]"
+        >
+          <div className="flex items-center gap-1 shrink-0">
+            {(
+              [
+                {
+                  id: 'markup-highlight',
+                  icon: <Highlighter className="w-3.5 h-3.5 text-amber-500" />,
+                  label: language === 'bn' ? 'হাইলাইট' : 'Highlight',
+                },
+                {
+                  id: 'markup-underline',
+                  icon: <Underline className="w-3.5 h-3.5 text-rose-500" />,
+                  label: language === 'bn' ? 'আন্ডারলাইন' : 'Underline',
+                },
+                {
+                  id: 'markup-note',
+                  icon: <MessageSquare className="w-3.5 h-3.5 text-amber-600" />,
+                  label: language === 'bn' ? 'নোট' : 'Note',
+                },
+                {
+                  id: 'markup-ink',
+                  icon: <PenTool className="w-3.5 h-3.5 text-[#2563EB]" />,
+                  label: language === 'bn' ? 'ফ্রিহ্যান্ড' : 'Ink Pen',
+                },
+                {
+                  id: 'markup-redact',
+                  icon: <Eraser className="w-3.5 h-3.5 text-slate-900 dark:text-slate-100" />,
+                  label: language === 'bn' ? 'রিড্যাক্ট বক্স' : 'Redact Box',
+                },
+              ] as const
+            ).map((btn) => (
+              <button
+                key={btn.id}
+                type="button"
+                onClick={() => setViewerTool(btn.id)}
+                className={`h-7 px-2 rounded-md border flex items-center gap-1 font-semibold transition-colors ${
+                  viewerTool === btn.id
+                    ? 'border-[#2563EB] bg-[#2563EB]/12 text-[#2563EB] dark:text-cyan-400'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                }`}
+              >
+                {btn.icon}
+                <span>{btn.label}</span>
+              </button>
+            ))}
+
+            <span className="h-4 w-px bg-slate-200 dark:bg-slate-700 mx-1 shrink-0" />
+
+            <div className="flex items-center gap-1 px-1 shrink-0" aria-label="Markup color swatches">
+              {['#FACC15', '#2563EB', '#EF4444', '#10B981', '#111827'].map((col) => (
+                <button
+                  key={col}
+                  type="button"
+                  onClick={() => setMarkupColor(col)}
+                  aria-label={`Select color ${col}`}
+                  style={{ backgroundColor: col }}
+                  className={`w-4 h-4 rounded-full border transition-transform ${
+                    markupColor === col
+                      ? 'ring-2 ring-[#2563EB] ring-offset-1 scale-110 border-white'
+                      : 'border-slate-300 dark:border-slate-600'
+                  }`}
+                />
+              ))}
+            </div>
+
+            <select
+              value={String(markupStrokeWidth)}
+              onChange={(e) => setMarkupStrokeWidth(Number(e.target.value))}
+              aria-label="Stroke Width"
+              className="h-7 px-1 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B1120] font-mono-nums text-slate-700 dark:text-slate-200"
+            >
+              {[1.5, 2.5, 4, 6].map((w) => (
+                <option key={w} value={w}>
+                  {w}px
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={String(markupOpacity)}
+              onChange={(e) => setMarkupOpacity(Number(e.target.value))}
+              aria-label="Markup Opacity"
+              className="h-7 px-1 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B1120] font-mono-nums text-slate-700 dark:text-slate-200"
+            >
+              <option value="0.35">35%</option>
+              <option value="0.7">70%</option>
+              <option value="0.9">90%</option>
+              <option value="1">100%</option>
+            </select>
+
+            <button
+              type="button"
+              onClick={() => setKeepToolActive((v) => !v)}
+              title={language === 'bn' ? 'টুল লক রাখুন' : 'Keep Tool Active'}
+              className={`h-7 px-2 rounded-md border flex items-center gap-1 font-semibold ${
+                keepToolActive
+                  ? 'border-[#2563EB] bg-[#2563EB]/10 text-[#2563EB] dark:text-cyan-400'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {keepToolActive ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+              <span>{language === 'bn' ? 'লক' : 'Keep Active'}</span>
+            </button>
+
+            <label className="ml-0.5 flex items-center gap-1 px-2 h-7 rounded-md border border-slate-200 dark:border-slate-700 cursor-pointer text-slate-600 dark:text-slate-300">
+              <input
+                type="checkbox"
+                checked={localPalmRejection}
+                onChange={(e) => setLocalPalmRejection(e.target.checked)}
+                className="w-3.5 h-3.5 accent-[#2563EB]"
+              />
+              <span>{language === 'bn' ? 'পাম রিজেক্ট' : 'Stylus Only'}</span>
+            </label>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={viewerUndoStack.length === 0}
+              onClick={() => void handleViewerUndo()}
+              title="Undo"
+              aria-label="Undo Markup"
+              className="h-7 w-7 rounded-md border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-700 dark:text-slate-200 disabled:opacity-35"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={viewerRedoStack.length === 0}
+              onClick={() => void handleViewerRedo()}
+              title="Redo"
+              aria-label="Redo Markup"
+              className="h-7 w-7 rounded-md border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-700 dark:text-slate-200 disabled:opacity-35"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+            {pendingRedactions.length > 0 && (
+              <button
+                type="button"
+                disabled={applyingRedaction}
+                onClick={() => void handleApplyTrueRedactions()}
+                className="h-7 px-2.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white font-bold flex items-center gap-1"
+              >
+                {applyingRedaction && <Loader2 className="w-3 h-3 animate-spin" />}
+                <span>
+                  {language === 'bn'
+                    ? `স্থায়ী রিড্যাক্ট (${pendingRedactions.length})`
+                    : `Burn Redactions (${pendingRedactions.length})`}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setShowMarkupBar(false);
+                setViewerTool('none');
+                setPendingRedactions([]);
+              }}
+              className="h-7 px-2 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold"
+            >
+              {language === 'bn' ? 'শেষ' : 'Done'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Contextual Slim CAD Measurement & Calibration Sub-Bar (with Ortho Snap, Rulers, Grid) */}
+      {!isFullscreen && showMeasureBar && (
+        <div
+          role="toolbar"
+          aria-label={language === 'bn' ? 'CAD মাপজোক কন্ট্রোল' : 'CAD Measure Sub-bar'}
+          onKeyDown={handleToolbarArrowKeyDown}
+          className="px-3 min-h-[38px] py-1 bg-white dark:bg-[#121620] border-b border-slate-200 dark:border-[#252D3B] flex items-center justify-between gap-2 overflow-x-auto no-scrollbar shrink-0 text-[11px]"
+        >
+          <div className="flex items-center gap-1 shrink-0">
+            {(
+              [
+                { id: 'measure-distance', label: language === 'bn' ? 'দূরত্ব' : 'Distance' },
+                { id: 'measure-perimeter', label: language === 'bn' ? 'পরিসীমা' : 'Perimeter' },
+                { id: 'measure-area', label: language === 'bn' ? 'ক্ষেত্রফল' : 'Area' },
+                { id: 'measure-calibrate', label: language === 'bn' ? 'স্কেল সেট' : 'Calibrate' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => {
+                  setActivePolyPoints([]);
+                  setViewerTool(opt.id);
+                }}
+                className={`h-7 px-2 rounded-md border font-semibold ${
+                  viewerTool === opt.id
+                    ? 'border-[#2563EB] bg-[#2563EB]/12 text-[#2563EB] dark:text-cyan-400'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+
+            <select
+              value={measureUnit}
+              onChange={(e) => setMeasureUnit(e.target.value as MeasurementUnit)}
+              className="h-7 px-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B1120] text-slate-800 dark:text-slate-200 font-mono-nums font-semibold"
+            >
+              {(['mm', 'cm', 'm', 'in', 'ft'] as MeasurementUnit[]).map((u) => (
+                <option key={u} value={u}>
+                  {u}
+                </option>
+              ))}
+            </select>
+
+            <span className="h-4 w-px bg-slate-200 dark:bg-slate-700 mx-1 shrink-0" />
+
+            <button
+              type="button"
+              onClick={() => {
+                const next = !orthoSnap;
+                setOrthoSnap(next);
+                onUpdateSettings?.({ orthoSnap: next });
+              }}
+              title={language === 'bn' ? '৪৫°/৯০° অর্থো স্ন্যাপ (Shift)' : 'Ortho 45°/90° Snap (Shift)'}
+              className={`h-7 px-2 rounded-md border flex items-center gap-1 font-semibold ${
+                orthoSnap
+                  ? 'border-[#2563EB] bg-[#2563EB]/12 text-[#2563EB] dark:text-cyan-400'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              <Magnet className="w-3 h-3" />
+              <span>Ortho</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const next = !showRulers;
+                setShowRulers(next);
+                onUpdateSettings?.({ showRulers: next });
+              }}
+              title={language === 'bn' ? 'পৃষ্ঠা রুলার' : 'Page Rulers'}
+              className={`h-7 px-2 rounded-md border flex items-center gap-1 font-semibold ${
+                showRulers
+                  ? 'border-[#2563EB] bg-[#2563EB]/12 text-[#2563EB] dark:text-cyan-400'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              <Ruler className="w-3 h-3" />
+              <span>{language === 'bn' ? 'রুলার' : 'Rulers'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const next = !showGrid;
+                setShowGrid(next);
+                onUpdateSettings?.({ showGrid: next });
+              }}
+              title={language === 'bn' ? 'পৃষ্ঠা গ্রিড' : 'Page Grid'}
+              className={`h-7 px-2 rounded-md border flex items-center gap-1 font-semibold ${
+                showGrid
+                  ? 'border-[#2563EB] bg-[#2563EB]/12 text-[#2563EB] dark:text-cyan-400'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              <Grid3x3 className="w-3 h-3" />
+              <span>{language === 'bn' ? 'গ্রিড' : 'Grid'}</span>
+            </button>
+
+            {activePolyPoints.length >= 2 && (
+              <button
+                type="button"
+                onClick={() =>
+                  void handleAddPolyVertex(
+                    activePolyPage || currentPage,
+                    activePolyPoints[activePolyPoints.length - 1],
+                    defaultPageDims,
+                    true
+                  )
+                }
+                className="h-7 px-2 rounded-md bg-emerald-600 text-white font-semibold"
+              >
+                {language === 'bn' ? 'মাপ শেষ করুন' : 'Finish Shape'}
+              </button>
+            )}
+
+            {calibrationDraft && (
+              <div className="flex items-center gap-1 ml-1 pl-2 border-l border-slate-200 dark:border-slate-700">
+                <input
+                  type="number"
+                  step="any"
+                  value={calibrationDistanceInput}
+                  onChange={(e) => setCalibrationDistanceInput(e.target.value)}
+                  className="w-16 h-7 px-1.5 rounded border border-[#2563EB] bg-white dark:bg-[#0B1120] font-mono-nums"
+                />
+                <span className="font-mono-nums">{measureUnit}</span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const known = parseFloat(calibrationDistanceInput);
+                    if (!known || known <= 0 || !calibrationDraft) return;
+                    const distPt = Math.hypot(
+                      (calibrationDraft.p2.xPct - calibrationDraft.p1.xPct) *
+                        calibrationDraft.dims.width,
+                      (calibrationDraft.p2.yPct - calibrationDraft.p1.yPct) *
+                        calibrationDraft.dims.height
+                    );
+                    const unitsPerPdfPoint = known / Math.max(0.0001, distPt);
+                    await onUpdateDoc({
+                      ...doc,
+                      updatedAt: Date.now(),
+                      measurementCalibration: {
+                        unitsPerPdfPoint,
+                        unit: measureUnit,
+                      },
+                    });
+                    setCalibrationDraft(null);
+                    setViewerTool('measure-distance');
+                    emitAppToast({
+                      message:
+                        language === 'bn'
+                          ? 'CAD স্কেল ক্যালিব্রেশন সেভ হয়েছে।'
+                          : `CAD scale calibrated (${known} ${measureUnit}).`,
+                      variant: 'success',
+                    });
+                  }}
+                  className="h-7 px-2 rounded bg-[#2563EB] text-white font-semibold"
+                >
+                  Apply
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {(doc.measurements?.length || 0) > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  pushViewerUndo();
+                  void onUpdateDoc({ ...doc, measurements: [], updatedAt: Date.now() });
+                }}
+                className="h-7 px-2 rounded-md text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-900/50 font-semibold"
+              >
+                {language === 'bn' ? `মুছুন (${doc.measurements?.length})` : `Clear (${doc.measurements?.length})`}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setShowMeasureBar(false);
+                setViewerTool('none');
+                setActivePolyPoints([]);
+              }}
+              className="h-7 px-2 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold"
+            >
+              {language === 'bn' ? 'শেষ' : 'Done'}
             </button>
           </div>
         </div>
@@ -3063,27 +5344,106 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
         </div>
       )}
 
-      {/* Docked Acrobat Three-Column Reader Workspace (Left Rail + Canvas + Right Quick-Tools) */}
+      {/* Docked Acrobat Three-Column Reader Workspace (Honors panelDockSide left/right) */}
       <div className="flex-1 flex overflow-hidden relative">
-        {/* Collapsible Left Thumbnail Rail (ON = single-column Thumbnail strip, OFF = left Thumbnail icon) */}
+        {/* Left Sidebar: Pages Panel + Mini Action Toolbar */}
         {!isFullscreen &&
           (showLeftRail ? (
-            <aside className="flex w-[148px] sm:w-[168px] shrink-0 flex-col bg-[#F5F7FA] dark:bg-[#141821] border-r border-slate-300/80 dark:border-[#252D3B] select-none">
-              <div className="px-2.5 py-2 border-b border-slate-200 dark:border-[#252D3B] flex items-center justify-between gap-1.5">
+            <aside
+              className={`flex w-[166px] sm:w-[188px] shrink-0 flex-col bg-[#F5F7FA] dark:bg-[#141924] border-slate-300/80 dark:border-[#242C3D] select-none ${
+                panelDockSide === 'right' ? 'order-3 border-l' : 'order-1 border-r'
+              }`}
+            >
+              <div className="px-2.5 py-2 border-b border-slate-200 dark:border-[#242C3D] flex items-center justify-between gap-1.5">
                 <div className="flex items-center gap-1.5 min-w-0">
-                  <Images className="w-3.5 h-3.5 text-[#2563EB] dark:text-cyan-400 shrink-0" />
-                  <span className="text-[12px] font-semibold text-slate-800 dark:text-slate-100 truncate">
-                    {language === 'bn' ? 'থাম্বনেইল' : 'Thumbnail'}
+                  <span className="text-[12.5px] font-semibold text-slate-900 dark:text-slate-100 truncate">
+                    {language === 'bn' ? 'পৃষ্ঠাসমূহ' : 'Pages'}
+                  </span>
+                  <span className="text-[10.5px] font-mono-nums text-slate-500 dark:text-slate-400">
+                    ({doc.pageCount})
                   </span>
                 </div>
+                <div className="flex items-center gap-0.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateSettings?.({
+                        panelDockSide: panelDockSide === 'right' ? 'left' : 'right',
+                      })
+                    }
+                    title={language === 'bn' ? 'প্যানেল পাশে সরান' : 'Flip Panel Dock Side'}
+                    aria-label="Flip dock side"
+                    className="h-6 w-6 flex items-center justify-center rounded-[4px] text-slate-500 dark:text-slate-400 hover:bg-slate-200/80 dark:hover:bg-white/10"
+                  >
+                    <Pin className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowLeftRail(false)}
+                    title={language === 'bn' ? 'পৃষ্ঠা প্যানেল বন্ধ করুন' : 'Close Pages Panel'}
+                    aria-label="Close Pages Panel"
+                    className="h-6 w-6 flex items-center justify-center rounded-[4px] text-slate-500 dark:text-slate-400 hover:bg-slate-200/80 dark:hover:bg-white/10"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Pages Mini Toolbar matching reference design: Insert | Delete | Rot- | Rot+ | Organize */}
+              <div className="px-2 py-1.5 border-b border-slate-200 dark:border-[#242C3D] flex items-center justify-between gap-0.5 bg-white/50 dark:bg-[#111620]">
                 <button
                   type="button"
-                  onClick={() => setShowLeftRail(false)}
-                  title={language === 'bn' ? 'থাম্বনেইল বন্ধ করুন' : 'Hide Thumbnail'}
-                  aria-label="Hide Thumbnail"
-                  className="h-6 w-6 flex items-center justify-center rounded-[4px] text-slate-500 dark:text-slate-400 hover:bg-slate-200/80 dark:hover:bg-white/10 shrink-0"
+                  disabled={thumbBusy}
+                  onClick={() =>
+                    setInsertModalState({
+                      open: true,
+                      config: { mode: 'blank', anchorPage: currentPage, position: 'after' },
+                    })
+                  }
+                  title={language === 'bn' ? 'নতুন পৃষ্ঠা যুক্ত করুন' : 'Insert Page'}
+                  aria-label="Insert Page"
+                  className="h-6 px-1.5 rounded-[4px] hover:bg-slate-200/80 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200 flex items-center gap-0.5 disabled:opacity-40"
                 >
-                  <PanelLeftClose className="w-3.5 h-3.5" />
+                  <FilePlus2 className="w-3.5 h-3.5 text-[#4F46E5] dark:text-[#A5B4FC]" />
+                </button>
+                <button
+                  type="button"
+                  disabled={thumbBusy || doc.pageCount <= 1}
+                  onClick={() => handleThumbRequestDeletePages(controlTargetPages)}
+                  title={language === 'bn' ? 'পৃষ্ঠা মুছুন' : 'Delete Selected Page'}
+                  aria-label="Delete Page"
+                  className="h-6 w-6 rounded-[4px] hover:bg-rose-500/12 text-slate-600 dark:text-slate-300 hover:text-rose-500 flex items-center justify-center disabled:opacity-35"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={thumbBusy}
+                  onClick={() => void handleThumbRotatePages(controlTargetPages, -90)}
+                  title={language === 'bn' ? 'বামে ৯০° ঘোরান' : 'Rotate Left 90°'}
+                  aria-label="Rotate Left 90°"
+                  className="h-6 w-6 rounded-[4px] hover:bg-slate-200/80 dark:hover:bg-white/10 text-slate-600 dark:text-slate-300 flex items-center justify-center disabled:opacity-40"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={thumbBusy}
+                  onClick={() => void handleThumbRotatePages(controlTargetPages, 90)}
+                  title={language === 'bn' ? 'ডানে ৯০° ঘোরান' : 'Rotate Right 90°'}
+                  aria-label="Rotate Right 90°"
+                  className="h-6 w-6 rounded-[4px] hover:bg-slate-200/80 dark:hover:bg-white/10 text-slate-600 dark:text-slate-300 flex items-center justify-center disabled:opacity-40"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenOrganizer}
+                  title={language === 'bn' ? 'পেজ অর্গানাইজার স্টুডিও' : 'Open Page Organizer'}
+                  aria-label="More Page Tools"
+                  className="h-6 w-6 rounded-[4px] hover:bg-slate-200/80 dark:hover:bg-white/10 text-slate-600 dark:text-slate-300 flex items-center justify-center"
+                >
+                  <MoreHorizontal className="w-3.5 h-3.5" />
                 </button>
               </div>
 
@@ -3119,15 +5479,31 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
               />
             </aside>
           ) : (
-            <aside className="flex w-[40px] shrink-0 flex-col items-center py-2.5 bg-[#F5F7FA] dark:bg-[#141821] border-r border-slate-300/80 dark:border-[#252D3B] select-none">
+            <aside
+              className={`hidden sm:flex w-[40px] shrink-0 flex-col items-center py-2.5 gap-2 bg-[#F5F7FA] dark:bg-[#141924] border-slate-300/80 dark:border-[#242C3D] select-none ${
+                panelDockSide === 'right' ? 'order-3 border-l' : 'order-1 border-r'
+              }`}
+            >
               <button
                 type="button"
                 onClick={() => setShowLeftRail(true)}
-                title={language === 'bn' ? 'থাম্বনেইল চালু করুন' : 'Show Thumbnail'}
-                aria-label="Show Thumbnail"
-                className="w-8 h-8 flex items-center justify-center rounded-md bg-white dark:bg-[#1D2432] border border-slate-200 dark:border-[#2E3749] text-[#2563EB] dark:text-cyan-400 hover:bg-[#2563EB]/10 dark:hover:bg-cyan-500/15 shadow-xs transition-colors"
+                title={language === 'bn' ? 'পৃষ্ঠাসমূহ খুলুন' : 'Show Pages Panel'}
+                aria-label="Show Pages Panel"
+                className="w-8 h-8 flex items-center justify-center rounded-md bg-white dark:bg-[#1B2230] border border-slate-200 dark:border-[#2A3346] text-[#4F46E5] dark:text-[#A5B4FC] hover:bg-[#4F46E5]/10 shadow-xs transition-colors"
               >
                 <Images className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowRightPane(true);
+                  setRightPaneTab('marks');
+                }}
+                title={language === 'bn' ? 'বুকমার্কস' : 'Bookmarks'}
+                aria-label="Show Bookmarks"
+                className="w-8 h-8 flex items-center justify-center rounded-md hover:bg-black/8 dark:hover:bg-white/10 text-slate-500 dark:text-slate-400 transition-colors"
+              >
+                <Bookmark className="w-4 h-4" />
               </button>
             </aside>
           ))}
@@ -3153,7 +5529,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
             scrollBehavior: 'auto',
             WebkitOverflowScrolling: 'touch',
           }}
-          className={`flex-1 overflow-auto ${textSelectEnabled ? 'cursor-text' : 'cursor-grab'}`}
+          className={`order-2 flex-1 overflow-auto ${textSelectEnabled ? 'cursor-text' : 'cursor-grab'}`}
         >
           {viewMode === 'single' ? (
             <div
@@ -3176,6 +5552,47 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
                 isBookmarked={isCurrentBookmarked}
                 defaultDims={defaultPageDims}
                 shouldRender
+                hiddenOcgGroupIds={hiddenOcgIds}
+                pageAnnotations={(doc.editorState?.annotations || []).filter(
+                  (ov) => ov.pageNumber === currentPage
+                )}
+                pageMeasurements={(doc.measurements || []).filter(
+                  (m) => m.pageNumber === currentPage
+                )}
+                pendingRedactions={pendingRedactions.filter((r) => r.pageNumber === currentPage)}
+                activeTool={viewerTool}
+                stylusPalmRejection={localPalmRejection}
+                measureUnit={measureUnit}
+                unitsPerPdfPoint={doc.measurementCalibration?.unitsPerPdfPoint}
+                showRulers={showRulers}
+                showGrid={showGrid}
+                orthoSnap={orthoSnap}
+                markupColor={markupColor}
+                markupStrokeWidth={markupStrokeWidth}
+                markupOpacity={markupOpacity}
+                selectedAnnotationId={selectedAnnotationId}
+                onSelectAnnotation={setSelectedAnnotationId}
+                onUpdateAnnotationStyle={(id, patch) => void handleUpdateAnnotationStyle(id, patch)}
+                onDeleteAnnotation={(id) => void handleDeleteOverlayNote(id)}
+                onOpenReviewForAnnotation={() => {
+                  setShowRightPane(true);
+                  setRightPaneTab('review');
+                }}
+                onCursorMoveUnit={setCursorUnitPos}
+                onLongPressRadial={(pos) => setRadialMenu({ open: true, x: pos.x, y: pos.y })}
+                onCreateAnnotation={(ov) => void handleQuickOverlayCreate(ov)}
+                onCompleteDistanceMeasure={(pn, p1, p2, d) =>
+                  void handleCompleteDistanceMeasure(pn, p1, p2, d)
+                }
+                onAddPolyVertex={(pn, pt, d, fin) => void handleAddPolyVertex(pn, pt, d, fin)}
+                activePolyPoints={activePolyPoints}
+                activePolyPage={activePolyPage}
+                onQueueRedactionBox={(b) => {
+                  pushViewerUndo();
+                  setPendingRedactions((prev) => [...prev, b]);
+                }}
+                onLoupeInspect={setLoupeInfo}
+                onTextSelectionUp={handleTextSelectionUp}
                 registerPageRef={registerPageRef}
                 onPasswordRequired={() => setNeedsPasswordUnlock(true)}
               />
@@ -3205,6 +5622,47 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
                     isBookmarked={bookmarks.includes(pNum)}
                     defaultDims={defaultPageDims}
                     shouldRender
+                    hiddenOcgGroupIds={hiddenOcgIds}
+                    pageAnnotations={(doc.editorState?.annotations || []).filter(
+                      (ov) => ov.pageNumber === pNum
+                    )}
+                    pageMeasurements={(doc.measurements || []).filter(
+                      (m) => m.pageNumber === pNum
+                    )}
+                    pendingRedactions={pendingRedactions.filter((r) => r.pageNumber === pNum)}
+                    activeTool={viewerTool}
+                    stylusPalmRejection={localPalmRejection}
+                    measureUnit={measureUnit}
+                    unitsPerPdfPoint={doc.measurementCalibration?.unitsPerPdfPoint}
+                    showRulers={showRulers}
+                    showGrid={showGrid}
+                    orthoSnap={orthoSnap}
+                    markupColor={markupColor}
+                    markupStrokeWidth={markupStrokeWidth}
+                    markupOpacity={markupOpacity}
+                    selectedAnnotationId={selectedAnnotationId}
+                    onSelectAnnotation={setSelectedAnnotationId}
+                    onUpdateAnnotationStyle={(id, patch) => void handleUpdateAnnotationStyle(id, patch)}
+                    onDeleteAnnotation={(id) => void handleDeleteOverlayNote(id)}
+                    onOpenReviewForAnnotation={() => {
+                      setShowRightPane(true);
+                      setRightPaneTab('review');
+                    }}
+                    onCursorMoveUnit={setCursorUnitPos}
+                    onLongPressRadial={(pos) => setRadialMenu({ open: true, x: pos.x, y: pos.y })}
+                    onCreateAnnotation={(ov) => void handleQuickOverlayCreate(ov)}
+                    onCompleteDistanceMeasure={(pn, p1, p2, d) =>
+                      void handleCompleteDistanceMeasure(pn, p1, p2, d)
+                    }
+                    onAddPolyVertex={(pn, pt, d, fin) => void handleAddPolyVertex(pn, pt, d, fin)}
+                    activePolyPoints={activePolyPoints}
+                    activePolyPage={activePolyPage}
+                    onQueueRedactionBox={(b) => {
+                      pushViewerUndo();
+                      setPendingRedactions((prev) => [...prev, b]);
+                    }}
+                    onLoupeInspect={setLoupeInfo}
+                    onTextSelectionUp={handleTextSelectionUp}
                     registerPageRef={registerPageRef}
                     onPasswordRequired={() => setNeedsPasswordUnlock(true)}
                   />
@@ -3232,7 +5690,48 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
                   onFormValueChange={handleFormValueChange}
                   isBookmarked={bookmarks.includes(pNum)}
                   defaultDims={defaultPageDims}
-                  shouldRender={pNum <= 2 || visiblePages.has(pNum) || Math.abs(pNum - currentPage) <= 1}
+                  shouldRender={Math.abs(pNum - currentPage) <= 2 || visiblePages.has(pNum)}
+                  hiddenOcgGroupIds={hiddenOcgIds}
+                  pageAnnotations={(doc.editorState?.annotations || []).filter(
+                    (ov) => ov.pageNumber === pNum
+                  )}
+                  pageMeasurements={(doc.measurements || []).filter(
+                    (m) => m.pageNumber === pNum
+                  )}
+                  pendingRedactions={pendingRedactions.filter((r) => r.pageNumber === pNum)}
+                  activeTool={viewerTool}
+                  stylusPalmRejection={localPalmRejection}
+                  measureUnit={measureUnit}
+                  unitsPerPdfPoint={doc.measurementCalibration?.unitsPerPdfPoint}
+                  showRulers={showRulers}
+                  showGrid={showGrid}
+                  orthoSnap={orthoSnap}
+                  markupColor={markupColor}
+                  markupStrokeWidth={markupStrokeWidth}
+                  markupOpacity={markupOpacity}
+                  selectedAnnotationId={selectedAnnotationId}
+                  onSelectAnnotation={setSelectedAnnotationId}
+                  onUpdateAnnotationStyle={(id, patch) => void handleUpdateAnnotationStyle(id, patch)}
+                  onDeleteAnnotation={(id) => void handleDeleteOverlayNote(id)}
+                  onOpenReviewForAnnotation={() => {
+                    setShowRightPane(true);
+                    setRightPaneTab('review');
+                  }}
+                  onCursorMoveUnit={setCursorUnitPos}
+                  onLongPressRadial={(pos) => setRadialMenu({ open: true, x: pos.x, y: pos.y })}
+                  onCreateAnnotation={(ov) => void handleQuickOverlayCreate(ov)}
+                  onCompleteDistanceMeasure={(pn, p1, p2, d) =>
+                    void handleCompleteDistanceMeasure(pn, p1, p2, d)
+                  }
+                  onAddPolyVertex={(pn, pt, d, fin) => void handleAddPolyVertex(pn, pt, d, fin)}
+                  activePolyPoints={activePolyPoints}
+                  activePolyPage={activePolyPage}
+                  onQueueRedactionBox={(b) => {
+                    pushViewerUndo();
+                    setPendingRedactions((prev) => [...prev, b]);
+                  }}
+                  onLoupeInspect={setLoupeInfo}
+                  onTextSelectionUp={handleTextSelectionUp}
                   registerPageRef={registerPageRef}
                   onPasswordRequired={() => setNeedsPasswordUnlock(true)}
                 />
@@ -3241,66 +5740,295 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
           )}
         </div>
 
-        {/* Collapsible Right Control Panel (Controls / Outline / Marks across Desktop, Tablet, and Mobile) */}
-        {!isFullscreen && showRightPane && (
-          <>
-            <div
-              onClick={() => setShowRightPane(false)}
-              className="fixed inset-0 z-40 bg-black/40 sm:hidden"
-            />
-            <aside className="fixed inset-y-0 right-0 z-50 w-[260px] sm:static sm:z-auto sm:w-[244px] shrink-0 flex flex-col bg-[#F5F7FA] dark:bg-[#141821] border-l border-slate-300/80 dark:border-[#252D3B] select-none shadow-2xl sm:shadow-none">
-              <div className="px-2 py-1.5 border-b border-slate-200 dark:border-[#252D3B] flex items-center justify-between gap-1">
-                <div className="flex items-center gap-0.5 bg-slate-200/70 dark:bg-[#1B212E] p-0.5 rounded-md flex-1 min-w-0">
-                  <button
-                    type="button"
-                    onClick={() => setRightPaneTab('controls')}
-                    className={`flex-1 h-6 px-1.5 rounded-[4px] text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors ${
-                      rightPaneTab === 'controls'
-                        ? 'bg-white dark:bg-[#262F40] text-[#2563EB] dark:text-cyan-400 shadow-xs'
-                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                    }`}
-                  >
-                    <SlidersHorizontal className="w-3 h-3 shrink-0" />
-                    <span className="truncate">{language === 'bn' ? 'কন্ট্রোল' : 'Controls'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRightPaneTab('outline')}
-                    className={`flex-1 h-6 px-1.5 rounded-[4px] text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors ${
-                      rightPaneTab === 'outline'
-                        ? 'bg-white dark:bg-[#262F40] text-[#2563EB] dark:text-cyan-400 shadow-xs'
-                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                    }`}
-                  >
-                    <ListTree className="w-3 h-3 shrink-0" />
-                    <span className="truncate">{language === 'bn' ? 'সূচিপত্র' : 'Outline'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRightPaneTab('marks')}
-                    className={`flex-1 h-6 px-1.5 rounded-[4px] text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors ${
-                      rightPaneTab === 'marks'
-                        ? 'bg-white dark:bg-[#262F40] text-[#2563EB] dark:text-cyan-400 shadow-xs'
-                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                    }`}
-                  >
-                    <Bookmark className="w-3 h-3 shrink-0" />
-                    <span className="truncate">
-                      {language === 'bn' ? `চিহ্ন (${bookmarks.length})` : `Marks (${bookmarks.length})`}
-                    </span>
-                  </button>
-                </div>
+        {/* Independent Secondary Dual-Pane Split View */}
+        {!isFullscreen && splitViewEnabled && (
+          <div className="hidden md:flex order-2 flex-col w-[42%] max-w-[540px] border-l border-slate-300/80 dark:border-[#252D3B] bg-slate-100/70 dark:bg-[#0B0F17] overflow-hidden">
+            <div className="px-3 py-1.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#141821] flex items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                <SplitSquareHorizontal className="w-3.5 h-3.5 text-[#2563EB]" />
+                <span>{language === 'bn' ? 'স্প্লিট রেফারেন্স' : 'Split Reference'}</span>
+              </span>
+              <div className="flex items-center gap-1 font-mono-nums">
                 <button
                   type="button"
-                  onClick={() => setShowRightPane(false)}
-                  aria-label="Hide control panel"
-                  className="w-6 h-6 rounded-[4px] hover:bg-slate-200 dark:hover:bg-white/10 flex items-center justify-center text-slate-500 shrink-0"
+                  disabled={splitPage <= 1}
+                  onClick={() => setSplitPage((p) => Math.max(1, p - 1))}
+                  className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <span>
+                  {splitPage} / {doc.pageCount}
+                </span>
+                <button
+                  type="button"
+                  disabled={splitPage >= doc.pageCount}
+                  onClick={() => setSplitPage((p) => Math.min(doc.pageCount, p + 1))}
+                  className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSplitViewEnabled(false)}
+                  className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
+            </div>
+            <div className="flex-1 overflow-auto p-3 flex flex-col items-center">
+              <LazyPageCanvas
+                pdfBytes={effectivePdfBytes}
+                pageNumber={Math.max(1, Math.min(doc.pageCount, splitPage))}
+                scale={Math.min(1.1, scale)}
+                renderScale={Math.min(1.1, renderScale)}
+                rotation={extraRotation}
+                readingMode={readingMode}
+                textSelectEnabled={false}
+                searchQuery=""
+                formFillMode={false}
+                pageFormFields={[]}
+                formValues={{}}
+                onFormValueChange={handleFormValueChange}
+                isBookmarked={bookmarks.includes(splitPage)}
+                defaultDims={defaultPageDims}
+                shouldRender
+                hiddenOcgGroupIds={hiddenOcgIds}
+                registerPageRef={() => {}}
+              />
+            </div>
+          </div>
+        )}
 
-              {rightPaneTab === 'controls' ? (
+        {/* Collapsible Right Inspector (Document Info / Controls / Outline / Marks / Review / Layers) */}
+        {!isFullscreen && showRightPane && (
+          <>
+            <div
+              onClick={() => setShowRightPane(false)}
+              className="fixed inset-0 z-40 bg-black/45 sm:hidden"
+            />
+            <aside
+              className={`fixed inset-y-0 z-50 w-[278px] sm:static sm:z-auto sm:w-[272px] shrink-0 flex flex-col bg-[#F5F7FA] dark:bg-[#141924] border-slate-300/80 dark:border-[#242C3D] select-none shadow-2xl sm:shadow-none ${
+                panelDockSide === 'right'
+                  ? 'left-0 order-1 border-r'
+                  : 'right-0 order-3 border-l'
+              }`}
+            >
+              <div className="px-3 py-2 border-b border-slate-200 dark:border-[#242C3D] flex items-center justify-between gap-1.5">
+                <span className="text-[12.5px] font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  {rightPaneTab === 'info'
+                    ? language === 'bn'
+                      ? 'ডকুমেন্ট তথ্য'
+                      : 'Document Info'
+                    : rightPaneTab === 'controls'
+                    ? language === 'bn'
+                      ? 'কন্ট্রোলসমূহ'
+                      : 'Controls'
+                    : rightPaneTab === 'outline'
+                    ? language === 'bn'
+                      ? 'সূচিপত্র'
+                      : 'Outline'
+                    : rightPaneTab === 'marks'
+                    ? language === 'bn'
+                      ? 'বুকমার্ক'
+                      : 'Bookmarks'
+                    : rightPaneTab === 'review'
+                    ? language === 'bn'
+                      ? 'মন্তব্য'
+                      : 'Comments'
+                    : language === 'bn'
+                    ? 'লেয়ার'
+                    : 'Layers'}
+                </span>
+                <div className="flex items-center gap-0.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateSettings?.({
+                        panelDockSide: panelDockSide === 'right' ? 'left' : 'right',
+                      })
+                    }
+                    title={language === 'bn' ? 'ডক দিক পরিবর্তন' : 'Swap Dock Side'}
+                    aria-label="Swap dock side"
+                    className="w-6 h-6 rounded-[4px] hover:bg-slate-200 dark:hover:bg-white/10 flex items-center justify-center text-slate-500"
+                  >
+                    <Pin className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowRightPane(false)}
+                    aria-label="Close inspector panel"
+                    className="w-6 h-6 rounded-[4px] hover:bg-slate-200 dark:hover:bg-white/10 flex items-center justify-center text-slate-500"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="px-2 py-1.5 border-b border-slate-200 dark:border-[#242C3D] flex items-center gap-0.5 bg-white/50 dark:bg-[#111620]">
+                {(
+                  [
+                    {
+                      id: 'info',
+                      icon: <Info className="w-3 h-3 shrink-0" />,
+                      label: language === 'bn' ? 'তথ্য' : 'Info',
+                    },
+                    {
+                      id: 'controls',
+                      icon: <SlidersHorizontal className="w-3 h-3 shrink-0" />,
+                      label: language === 'bn' ? 'টুল' : 'Ctrl',
+                    },
+                    {
+                      id: 'outline',
+                      icon: <ListTree className="w-3 h-3 shrink-0" />,
+                      label: language === 'bn' ? 'সূচি' : 'Out',
+                    },
+                    {
+                      id: 'marks',
+                      icon: <Bookmark className="w-3 h-3 shrink-0" />,
+                      label: `${bookmarks.length}`,
+                    },
+                    {
+                      id: 'review',
+                      icon: <MessageSquare className="w-3 h-3 shrink-0" />,
+                      label: `${reviewComments.length}`,
+                    },
+                    {
+                      id: 'layers',
+                      icon: <Layers className="w-3 h-3 shrink-0" />,
+                      label: `${ocgLayers.length}`,
+                    },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setRightPaneTab(tab.id)}
+                    className={`flex-1 h-6 px-1 rounded-[4px] text-[10px] font-semibold flex items-center justify-center gap-0.5 transition-colors ${
+                      rightPaneTab === tab.id
+                        ? 'bg-[#4F46E5]/15 dark:bg-[#4F46E5]/30 text-[#4F46E5] dark:text-[#C7D2FE]'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {tab.icon}
+                    <span className="truncate">{tab.label}</span>
+                  </button>
+                ))}
+              </div>
+
+              {rightPaneTab === 'info' ? (
+                <div className="p-3 space-y-4 overflow-y-auto flex-1">
+                  {/* File Summary Card */}
+                  <div className="p-3 rounded-[10px] bg-white dark:bg-[#1B2230] border border-slate-200 dark:border-[#2A3346] flex items-center gap-2.5">
+                    <div className="w-9 h-9 rounded-[8px] bg-[#4F46E5]/15 text-[#4F46E5] dark:text-[#A5B4FC] flex items-center justify-center shrink-0">
+                      <FileText className="w-5 h-5" />
+                    </div>
+                    <p className="text-[12.5px] font-semibold text-slate-900 dark:text-white truncate">
+                      {doc.name}
+                    </p>
+                  </div>
+
+                  {/* Document Metadata Table */}
+                  <div className="space-y-2 text-[11.5px]">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-slate-500 dark:text-slate-400 shrink-0">
+                        {language === 'bn' ? 'নাম:' : 'Name:'}
+                      </span>
+                      <span className="font-medium text-slate-900 dark:text-slate-100 text-right truncate max-w-[165px]">
+                        {doc.name}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {language === 'bn' ? 'পৃষ্ঠা:' : 'Pages:'}
+                      </span>
+                      <span className="font-mono-nums font-semibold text-slate-900 dark:text-slate-100">
+                        {doc.pageCount}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-500 dark:text-slate-400 shrink-0">
+                        {language === 'bn' ? 'মাপ:' : 'Page Size:'}
+                      </span>
+                      <span className="font-mono-nums text-slate-900 dark:text-slate-100 text-right">
+                        {(defaultPageDims.width / 72).toFixed(2)} ×{' '}
+                        {(defaultPageDims.height / 72).toFixed(2)} in
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {language === 'bn' ? 'ফাইল সাইজ:' : 'File Size:'}
+                      </span>
+                      <span className="font-mono-nums text-slate-900 dark:text-slate-100">
+                        {formatBytes(doc.sizeBytes || effectivePdfBytes.byteLength)}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Quick Actions List */}
+                  <div className="pt-3 border-t border-slate-200 dark:border-[#242C3D] space-y-2">
+                    <h4 className="text-[12px] font-semibold text-slate-900 dark:text-slate-100">
+                      {language === 'bn' ? 'দ্রুত কাজ' : 'Quick Actions'}
+                    </h4>
+                    <div className="space-y-1.5">
+                      {[
+                        {
+                          id: 'qa-edit',
+                          label: language === 'bn' ? 'টেক্সট এডিট করুন' : 'Edit Text',
+                          icon: <Edit3 className="w-4 h-4 text-[#6366F1]" />,
+                          onClick: onOpenEditor,
+                        },
+                        {
+                          id: 'qa-extract',
+                          label: language === 'bn' ? 'পৃষ্ঠা আলাদা করুন' : 'Extract Pages',
+                          icon: <CopyPlus className="w-4 h-4 text-sky-500" />,
+                          onClick: () => setExtractModalPages(controlTargetPages),
+                        },
+                        {
+                          id: 'qa-word',
+                          label: language === 'bn' ? 'ওয়ার্ডে রূপান্তর' : 'Export to Word',
+                          icon: <FileText className="w-4 h-4 text-blue-500" />,
+                          onClick: () =>
+                            launchWorkspace({
+                              type: 'toolRunner',
+                              toolId: 'pdfToDocx',
+                              preselectedDocId: doc.id,
+                            }),
+                        },
+                        {
+                          id: 'qa-organize',
+                          label: language === 'bn' ? 'পৃষ্ঠা বিন্যাস' : 'Organize Pages',
+                          icon: <Layers className="w-4 h-4 text-emerald-500" />,
+                          onClick: onOpenOrganizer,
+                        },
+                        {
+                          id: 'qa-props',
+                          label: language === 'bn' ? 'ফাইল বৈশিষ্ট্য' : 'Document Properties',
+                          icon: <Info className="w-4 h-4 text-slate-400" />,
+                          onClick: () =>
+                            window.dispatchEvent(new CustomEvent('pm-open-properties')),
+                        },
+                      ].map((qa) => (
+                        <button
+                          key={qa.id}
+                          type="button"
+                          onClick={qa.onClick}
+                          className="w-full h-10 px-3 rounded-[8px] bg-white dark:bg-[#1B2230] hover:bg-slate-100 dark:hover:bg-[#232B3D] border border-slate-200 dark:border-[#2A3346] flex items-center justify-between gap-2 text-[12px] font-medium text-slate-800 dark:text-slate-100 transition-colors"
+                        >
+                          <span className="flex items-center gap-2.5 min-w-0">
+                            <span className="w-6 h-6 rounded-[6px] bg-slate-100 dark:bg-[#141924] flex items-center justify-center shrink-0">
+                              {qa.icon}
+                            </span>
+                            <span className="truncate">{qa.label}</span>
+                          </span>
+                          <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              ) : rightPaneTab === 'controls' ? (
                 <div className="p-2.5 space-y-3 overflow-y-auto flex-1">
                   {/* View & Display Controls */}
                   <section className="space-y-1.5">
@@ -3683,7 +6411,7 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
                     ))
                   )}
                 </div>
-              ) : (
+              ) : rightPaneTab === 'marks' ? (
                 <div className="p-2.5 overflow-y-auto flex-1 space-y-2">
                   <button
                     type="button"
@@ -3745,6 +6473,48 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
                       ))}
                     </div>
                   )}
+                </div>
+              ) : rightPaneTab === 'review' ? (
+                <div className="p-2.5 overflow-y-auto flex-1">
+                  <ViewerReviewPanelTab
+                    items={reviewComments}
+                    currentPage={currentPage}
+                    language={language}
+                    onJumpToPage={jumpToPage}
+                    onAddNote={(txt, pageNum) =>
+                      void handleQuickOverlayCreate({
+                        kind: 'sticky',
+                        pageNumber: pageNum,
+                        x: defaultPageDims.width * 0.5,
+                        y: defaultPageDims.height * 0.25,
+                        width: 24,
+                        height: 24,
+                        color: '#F59E0B',
+                        comment: txt,
+                        author: 'You',
+                        dateStr: new Date().toLocaleDateString(),
+                        status: 'open',
+                        replies: [],
+                      })
+                    }
+                    onUpdateStatus={(id, st) => void handleUpdateReviewStatus(id, st)}
+                    onAddReply={(id, txt) => void handleAddReviewReply(id, txt)}
+                    onDeleteOverlayNote={(id) => void handleDeleteOverlayNote(id)}
+                  />
+                </div>
+              ) : (
+                <div className="p-2.5 overflow-y-auto flex-1">
+                  <ViewerLayersPanelTab
+                    layers={ocgLayers}
+                    hiddenLayerIds={hiddenOcgIds}
+                    language={language}
+                    onToggleLayer={(id) =>
+                      setHiddenOcgIds((prev) =>
+                        prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+                      )
+                    }
+                    onShowAllLayers={() => setHiddenOcgIds([])}
+                  />
                 </div>
               )}
             </aside>
@@ -3946,6 +6716,18 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
             </div>
 
             <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect();
+                  setRadialMenu({ open: true, x: r.left + r.width / 2, y: r.top - 80 });
+                }}
+                aria-label="Quick Radial Tools"
+                title={language === 'bn' ? 'কুইক রেডিয়াল টুলস' : 'Quick Radial Tools'}
+                className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg bg-[#2563EB]/12 text-[#2563EB] dark:text-cyan-400"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+              </button>
               <button
                 type="button"
                 onClick={() => setScale((s) => Math.max(0.35, Number((s - 0.15).toFixed(2))))}
@@ -4581,6 +7363,333 @@ export const PdfViewerView: React.FC<PdfViewerViewProps> = ({
         onClose={() => setShowThumbSplitMbModal(false)}
         onSplit={handleThumbSplitByMb}
       />
+
+      {/* Loupe 2.5x Circular Magnifier Overlay */}
+      {viewerTool === 'loupe' && loupeInfo && (
+        <div
+          style={{
+            left: Math.min(window.innerWidth - 170, Math.max(12, loupeInfo.clientX + 22)),
+            top: Math.min(window.innerHeight - 170, Math.max(54, loupeInfo.clientY - 76)),
+          }}
+          className="fixed z-50 pointer-events-none rounded-full border-2 border-[#2563EB] shadow-2xl overflow-hidden bg-white"
+        >
+          <canvas ref={loupeCanvasRef} className="block w-[152px] h-[152px]" />
+          <span className="absolute bottom-1 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-slate-900/75 text-white text-[9px] font-mono-nums">
+            2.5x
+          </span>
+        </div>
+      )}
+
+      {/* Floating Text-Selection Action Popover */}
+      {textSelectionPopover && (
+        <div
+          style={{ left: textSelectionPopover.x, top: textSelectionPopover.y }}
+          className="fixed z-50 flex items-center gap-1 p-1 rounded-xl bg-slate-900 text-white shadow-xl border border-slate-700 text-[11px] font-semibold"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              void navigator.clipboard?.writeText(textSelectionPopover.text).catch(() => {});
+              setTextSelectionPopover(null);
+              emitAppToast({
+                message: language === 'bn' ? 'টেক্সট কপি হয়েছে।' : 'Copied selected text.',
+                variant: 'success',
+              });
+            }}
+            className="px-2 py-1 rounded-lg hover:bg-white/15"
+          >
+            Copy
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void handleQuickOverlayCreate({
+                kind: 'sticky',
+                pageNumber: textSelectionPopover.pageNumber,
+                x: defaultPageDims.width * 0.25,
+                y: defaultPageDims.height * 0.25,
+                width: 24,
+                height: 24,
+                color: '#FACC15',
+                comment: textSelectionPopover.text,
+                author: 'You',
+                dateStr: new Date().toLocaleDateString(),
+                status: 'open',
+              });
+              setTextSelectionPopover(null);
+            }}
+            className="px-2 py-1 rounded-lg hover:bg-white/15 text-amber-300"
+          >
+            Note
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setReflowInitialText(textSelectionPopover.text);
+              setShowReflowModal(true);
+              setTextSelectionPopover(null);
+            }}
+            className="px-2 py-1 rounded-lg hover:bg-white/15 text-cyan-300"
+          >
+            Speak
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowSearch(true);
+              setSearchQuery(textSelectionPopover.text.slice(0, 60));
+              setTextSelectionPopover(null);
+            }}
+            className="px-2 py-1 rounded-lg hover:bg-white/15"
+          >
+            Find
+          </button>
+          <button
+            type="button"
+            onClick={() => setTextSelectionPopover(null)}
+            className="p-1 rounded-lg hover:bg-white/15 text-slate-400"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
+
+      {/* Universal Print & Plot Preview Modal */}
+      <ViewerPrintModal
+        open={showPrintModal}
+        pdfBytes={effectivePdfBytes}
+        docTitle={doc.name}
+        totalPages={doc.pageCount}
+        currentPage={currentPage}
+        language={language}
+        annotations={doc.editorState?.annotations || []}
+        onClose={() => setShowPrintModal(false)}
+      />
+
+      {/* Mobile Text Reflow & Browser Read-Aloud Modal */}
+      <ViewerReflowTtsModal
+        open={showReflowModal}
+        pdfBytes={effectivePdfBytes}
+        totalPages={doc.pageCount}
+        initialPage={currentPage}
+        initialReadAloudText={reflowInitialText}
+        language={language}
+        onJumpToPage={jumpToPage}
+        onClose={() => {
+          setShowReflowModal(false);
+          setReflowInitialText(null);
+        }}
+      />
+
+      {/* Interactive Zoom Viewport Mini-Map */}
+      {!isFullscreen && (
+        <ZoomMiniMap
+          scrollContainerRef={containerRef}
+          scale={scale}
+          pageWidthPt={defaultPageDims.width}
+          pageHeightPt={defaultPageDims.height}
+          dockSide={panelDockSide}
+          currentPage={currentPage}
+          totalPages={doc.pageCount}
+          bottomOffsetClass={isMobileMode ? 'bottom-24' : 'bottom-8'}
+        />
+      )}
+
+      {/* Fixed Ribbon Overflow Popover (unclipped by horizontal ribbon scroll) */}
+      {showOverflowMenu && overflowAnchor && (
+        <>
+          <div
+            className="fixed inset-0 z-[78]"
+            onClick={() => setShowOverflowMenu(false)}
+          />
+          <div
+            style={{ top: overflowAnchor.top, right: overflowAnchor.right }}
+            className="fixed z-[79] w-60 rounded-xl bg-white dark:bg-[#131720] border border-slate-200 dark:border-[#2C3546] shadow-2xl p-1.5 text-xs space-y-0.5"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setShowOverflowMenu(false);
+                const next = !(showRulers || showGrid);
+                setShowRulers(next);
+                setShowGrid(next);
+                onUpdateSettings?.({ showRulers: next, showGrid: next });
+              }}
+              className="w-full px-2.5 py-2 rounded-lg text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between text-slate-700 dark:text-slate-200"
+            >
+              <span className="flex items-center gap-2">
+                <Grid3x3 className="w-3.5 h-3.5 text-[#2563EB]" />
+                <span>{language === 'bn' ? 'রুলার ও গ্রিড (G)' : 'Rulers & Grid (G)'}</span>
+              </span>
+              {(showRulers || showGrid) && <Check className="w-3.5 h-3.5 text-[#2563EB]" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowOverflowMenu(false);
+                const next = !orthoSnap;
+                setOrthoSnap(next);
+                onUpdateSettings?.({ orthoSnap: next });
+              }}
+              className="w-full px-2.5 py-2 rounded-lg text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between text-slate-700 dark:text-slate-200"
+            >
+              <span className="flex items-center gap-2">
+                <Magnet className="w-3.5 h-3.5 text-[#2563EB]" />
+                <span>{language === 'bn' ? 'অর্থো ৪৫°/৯০° স্ন্যাপ' : 'Ortho 45°/90° Snap'}</span>
+              </span>
+              {orthoSnap && <Check className="w-3.5 h-3.5 text-[#2563EB]" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowOverflowMenu(false);
+                const next = toolbarDensityState === 'compact' ? 'touch' : 'compact';
+                setToolbarDensityState(next);
+                onUpdateSettings?.({ toolbarDensity: next });
+              }}
+              className="w-full px-2.5 py-2 rounded-lg text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between text-slate-700 dark:text-slate-200"
+            >
+              <span className="flex items-center gap-2">
+                <LayoutGrid className="w-3.5 h-3.5 text-slate-500" />
+                <span>
+                  {toolbarDensityState === 'compact'
+                    ? language === 'bn'
+                      ? 'টাচ কমফোর্টেবল ডেনসিটি'
+                      : 'Switch to Touch Density'
+                    : language === 'bn'
+                    ? 'কম্প্যাক্ট ডেস্কটপ ডেনসিটি'
+                    : 'Switch to Compact Density'}
+                </span>
+              </span>
+            </button>
+
+            <div className="my-1 border-t border-slate-200 dark:border-slate-800" />
+
+            <button
+              type="button"
+              onClick={() => {
+                setShowOverflowMenu(false);
+                void handleThumbRotatePages(controlTargetPages, -90);
+              }}
+              className="w-full px-2.5 py-1.5 rounded-lg text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 text-slate-700 dark:text-slate-200"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>{language === 'bn' ? 'বামে ৯০° ঘোরান' : 'Rotate Left 90°'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowOverflowMenu(false);
+                void handleThumbRotatePages(controlTargetPages, 90);
+              }}
+              className="w-full px-2.5 py-1.5 rounded-lg text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 text-slate-700 dark:text-slate-200"
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+              <span>{language === 'bn' ? 'ডানে ৯০° ঘোরান' : 'Rotate Right 90°'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowOverflowMenu(false);
+                openCropModal();
+              }}
+              className="w-full px-2.5 py-1.5 rounded-lg text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 text-slate-700 dark:text-slate-200"
+            >
+              <Crop className="w-3.5 h-3.5" />
+              <span>{t.viewer.cropPage}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowOverflowMenu(false);
+                setSplitViewEnabled((v) => !v);
+              }}
+              className="w-full px-2.5 py-1.5 rounded-lg text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 text-slate-700 dark:text-slate-200"
+            >
+              <SplitSquareHorizontal className="w-3.5 h-3.5" />
+              <span>{language === 'bn' ? 'ডুয়াল স্প্লিট ভিউ' : 'Dual-Pane Split View'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowOverflowMenu(false);
+                handlePrintPdf();
+              }}
+              className="w-full px-2.5 py-1.5 rounded-lg text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 text-slate-700 dark:text-slate-200"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>{language === 'bn' ? 'প্রিন্ট পিডিএফ (Ctrl+P)' : 'Print PDF (Ctrl+P)'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowOverflowMenu(false);
+                void handleShare();
+              }}
+              className="w-full px-2.5 py-1.5 rounded-lg text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 text-slate-700 dark:text-slate-200"
+            >
+              <Share2 className="w-3.5 h-3.5" />
+              <span>{t.viewer.share}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowOverflowMenu(false);
+                window.dispatchEvent(new CustomEvent('pm-open-properties'));
+              }}
+              className="w-full px-2.5 py-1.5 rounded-lg text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 text-slate-700 dark:text-slate-200"
+            >
+              <Info className="w-3.5 h-3.5" />
+              <span>{language === 'bn' ? 'ডকুমেন্ট প্রোপার্টিজ' : 'Document Properties'}</span>
+            </button>
+
+            <div className="my-1 border-t border-slate-200 dark:border-slate-800" />
+
+            <button
+              type="button"
+              onClick={() => {
+                setShowOverflowMenu(false);
+                setShowCustomizeRibbon(true);
+              }}
+              className="w-full px-2.5 py-2 rounded-lg text-left hover:bg-[#2563EB]/10 text-[#2563EB] dark:text-cyan-400 font-semibold flex items-center gap-2"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>{language === 'bn' ? 'রিবন কাস্টমাইজ করুন...' : 'Customize Ribbon...'}</span>
+            </button>
+          </div>
+        </>
+      )}
+
+      {/* Stylus & Touch Radial Quick-Tool Palette */}
+      <StylusRadialPalette
+        open={Boolean(radialMenu?.open)}
+        x={radialMenu?.x || 0}
+        y={radialMenu?.y || 0}
+        actions={radialActions}
+        onClose={() => setRadialMenu(null)}
+      />
+
+      {/* Quick-Access Ribbon Customizer Modal */}
+      <CustomizeRibbonModal
+        open={showCustomizeRibbon}
+        language={language}
+        pinnedTools={pinnedTools}
+        density={toolbarDensityState}
+        onSave={(nextPinned, nextDensity) => {
+          setPinnedTools(nextPinned);
+          setToolbarDensityState(nextDensity);
+          onUpdateSettings?.({
+            pinnedViewerTools: nextPinned,
+            toolbarDensity: nextDensity,
+          });
+          announceAction('Ribbon customization saved');
+        }}
+        onClose={() => setShowCustomizeRibbon(false)}
+      />
+
+      <span className="sr-only" aria-live="polite">
+        {liveAnnouncement}
+      </span>
     </div>
   );
 };

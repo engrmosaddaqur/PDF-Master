@@ -1,27 +1,19 @@
 import React, { useMemo, useState } from 'react';
 import {
   Camera,
-  ChevronRight,
   Combine,
   Download,
   Edit3,
   FilePlus2,
   FileText,
   FileUp,
-  Folder,
-  Image as ImageIcon,
   LayoutGrid,
   List,
   Loader2,
   Minimize2,
   RefreshCw,
-  RotateCw,
   ScanText,
-  Scissors,
-  Search,
   ShieldCheck,
-  Star,
-  X,
 } from 'lucide-react';
 import type {
   ActiveWorkspace,
@@ -32,7 +24,6 @@ import type {
 import { getT } from '../i18n/translations';
 import { formatBytes, formatRelativeTime } from '../services/storageService';
 import { useUiMode } from '../hooks/useUiMode';
-import { PdfMasterLogo } from './Logo';
 
 interface HomeTabProps {
   language: AppLanguage;
@@ -61,7 +52,6 @@ export const HomeTab: React.FC<HomeTabProps> = ({
 }) => {
   const t = getT(language);
   const { isDesktopMode, isTabletMode, isMobileMode } = useUiMode();
-  const [search, setSearch] = useState('');
   const [backingUp, setBackingUp] = useState(false);
   const [recentLayout, setRecentLayout] = useState<'grid' | 'table'>('grid');
 
@@ -70,21 +60,9 @@ export const HomeTab: React.FC<HomeTabProps> = ({
     [docs]
   );
 
-  const vaultStats = useMemo(() => {
-    let totalPages = 0;
-    let totalBytes = 0;
-    for (const d of activeDocs) {
-      totalPages += d.pageCount || 0;
-      totalBytes += d.sizeBytes || 0;
-    }
-    return { count: activeDocs.length, totalPages, totalBytes };
-  }, [activeDocs]);
-
   const filteredDocs = useMemo(() => {
-    if (!search.trim()) return activeDocs.slice(0, isDesktopMode ? 10 : 8);
-    const q = search.toLowerCase();
-    return activeDocs.filter((d) => d.name.toLowerCase().includes(q)).slice(0, 12);
-  }, [activeDocs, search, isDesktopMode]);
+    return activeDocs.slice(0, isDesktopMode ? 10 : 8);
+  }, [activeDocs, isDesktopMode]);
 
   const quickActions = [
     {
@@ -145,171 +123,11 @@ export const HomeTab: React.FC<HomeTabProps> = ({
     },
   ];
 
-  const collections: Array<{
-    id: DocumentCategory;
-    label: string;
-    count: number;
-    icon: React.ReactNode;
-    iconBg: string;
-  }> = [
-    {
-      id: 'my',
-      label: language === 'bn' ? 'আমার ডকুমেন্ট' : 'My documents',
-      count: activeDocs.length,
-      icon: <Folder className="w-4 h-4 text-[#2563EB] dark:text-[#60A5FA]" />,
-      iconBg: 'bg-[#2563EB]/10',
-    },
-    {
-      id: 'scanned',
-      label: language === 'bn' ? 'স্ক্যান করা' : 'Scanned',
-      count: activeDocs.filter((d) => d.origin === 'scanned').length,
-      icon: <Camera className="w-4 h-4 text-sky-600 dark:text-sky-400" />,
-      iconBg: 'bg-sky-500/10',
-    },
-    {
-      id: 'created',
-      label: language === 'bn' ? 'তৈরি করা' : 'Created',
-      count: activeDocs.filter((d) => d.origin === 'created').length,
-      icon: <FilePlus2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />,
-      iconBg: 'bg-emerald-500/10',
-    },
-    {
-      id: 'starred',
-      label: language === 'bn' ? 'তারকাচিহ্নিত' : 'Starred',
-      count: activeDocs.filter((d) => d.isStarred).length,
-      icon: <Star className="w-4 h-4 text-amber-600 dark:text-amber-400" />,
-      iconBg: 'bg-amber-500/10',
-    },
-  ];
-
-  const featuredTools = [
-    {
-      id: 'merge',
-      name: language === 'bn' ? 'মার্জ পিডিএফ' : 'Merge PDF',
-      desc: language === 'bn' ? 'একাধিক পিডিএফ একত্রিত করুন' : 'Combine several PDFs into one',
-      icon: <Combine className="w-4 h-4 text-[#2563EB] dark:text-[#60A5FA]" />,
-      iconBg: 'bg-[#2563EB]/10',
-    },
-    {
-      id: 'split',
-      name: language === 'bn' ? 'স্প্লিট ও এক্সট্র্যাক্ট' : 'Split & Extract',
-      desc: language === 'bn' ? 'প্রয়োজনীয় পৃষ্ঠা আলাদা করুন' : 'Pick pages to keep or split every page',
-      icon: <Scissors className="w-4 h-4 text-rose-600 dark:text-rose-400" />,
-      iconBg: 'bg-rose-500/10',
-    },
-    {
-      id: 'rotate',
-      name: language === 'bn' ? 'রোটেট পিডিএফ' : 'Rotate PDF',
-      desc: language === 'bn' ? 'সব পৃষ্ঠা বামে বা ডানে ঘোরান' : 'Turn all pages left or right',
-      icon: <RotateCw className="w-4 h-4 text-sky-600 dark:text-sky-400" />,
-      iconBg: 'bg-sky-500/10',
-    },
-    {
-      id: 'imagesToPdf',
-      name: language === 'bn' ? 'ছবি থেকে পিডিএফ' : 'Images to PDF',
-      desc: language === 'bn' ? 'JPG ও PNG ছবি পিডিএফ করুন' : 'Turn JPG and PNG photos into a PDF',
-      icon: <ImageIcon className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />,
-      iconBg: 'bg-emerald-500/10',
-    },
-    {
-      id: 'extractText',
-      name: language === 'bn' ? 'পিডিএফ থেকে টেক্সট' : 'PDF to Text',
-      desc: language === 'bn' ? 'পিডিএফ থেকে সব টেক্সট বের করুন' : 'Pull out all the text in a PDF',
-      icon: <FileText className="w-4 h-4 text-[#2563EB] dark:text-[#60A5FA]" />,
-      iconBg: 'bg-[#2563EB]/10',
-    },
-  ];
-
   const showTableOption = !isMobileMode && filteredDocs.length > 0;
   const activeRecentLayout = isMobileMode ? 'grid' : recentLayout;
 
   return (
     <div className="space-y-6 pb-8">
-      {/* Executive Architectural Workspace Header */}
-      <section className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-[#1E293B] p-4 sm:p-5 shadow-xs space-y-4">
-        <div
-          className={
-            isMobileMode
-              ? 'space-y-3.5'
-              : 'flex flex-wrap items-center justify-between gap-4'
-          }
-        >
-          <div className="space-y-1.5 min-w-0">
-            {isMobileMode && (
-              <div className="pb-1">
-                <PdfMasterLogo
-                  size={34}
-                  showWordmark
-                  showTagline
-                  tagline={t.tagline}
-                />
-              </div>
-            )}
-            <h1 className="font-display text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white leading-tight">
-              {language === 'bn'
-                ? 'আপনার সব ডকুমেন্ট, এক জায়গায়'
-                : 'Your documents, all in one place'}
-            </h1>
-            <p className="text-xs font-mono-nums text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span>
-                {vaultStats.count} {language === 'bn' ? 'টি ফাইল' : 'docs'}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>
-                {vaultStats.totalPages} {language === 'bn' ? 'পৃষ্ঠা' : 'pages'}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>{formatBytes(vaultStats.totalBytes)}</span>
-            </p>
-          </div>
-
-          <div
-            className={
-              isMobileMode
-                ? 'flex items-center gap-2'
-                : 'flex items-center gap-2.5 shrink-0'
-            }
-          >
-            <div
-              className={`flex items-center gap-2 min-h-[42px] px-3 rounded-xl bg-slate-50 dark:bg-[#0B1220] border border-slate-200 dark:border-[#243045] focus-within:border-[#2563EB] transition-colors ${
-                isDesktopMode ? 'w-72' : isTabletMode ? 'w-60' : 'flex-1'
-              }`}
-            >
-              <Search className="w-4 h-4 text-slate-400 shrink-0" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder={
-                  language === 'bn' ? 'আপনার ডকুমেন্ট খুঁজুন' : 'Search your documents'
-                }
-                className="flex-1 min-w-0 bg-transparent text-xs sm:text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none"
-              />
-              {search && (
-                <button
-                  type="button"
-                  onClick={() => setSearch('')}
-                  aria-label={language === 'bn' ? 'সার্চ মুছুন' : 'Clear search'}
-                  className="min-h-[30px] min-w-[30px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-white/10"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </div>
-
-            {!isMobileMode && (
-              <button
-                type="button"
-                onClick={onImportPdf}
-                className="min-h-[42px] px-3.5 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors active:scale-[0.98]"
-              >
-                <FileUp className="w-4 h-4 shrink-0" />
-                <span>{t.home.importPdf}</span>
-              </button>
-            )}
-          </div>
-        </div>
-      </section>
 
       {backupDue && onBackupNow && (
         <section className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
@@ -439,31 +257,17 @@ export const HomeTab: React.FC<HomeTabProps> = ({
         {filteredDocs.length === 0 ? (
           <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-[#1E293B] p-6 text-center space-y-3">
             <p className="text-sm text-slate-500 dark:text-slate-400">
-              {search.trim()
-                ? language === 'bn'
-                  ? `"${search.trim()}" নামে কোনো ডকুমেন্ট পাওয়া যায়নি`
-                  : `No documents matching "${search.trim()}"`
-                : t.home.noDocs}
+              {t.home.noDocs}
             </p>
             <div className="flex flex-wrap items-center justify-center gap-2">
-              {search.trim() ? (
-                <button
-                  type="button"
-                  onClick={() => setSearch('')}
-                  className="min-h-[40px] px-4 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap"
-                >
-                  {language === 'bn' ? 'সার্চ মুছুন' : 'Clear Search'}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={onImportPdf}
-                  className="min-h-[40px] px-4 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
-                >
-                  <FileUp className="w-3.5 h-3.5" />
-                  <span>{t.home.importPdf}</span>
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={onImportPdf}
+                className="min-h-[40px] px-4 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <FileUp className="w-3.5 h-3.5" />
+                <span>{t.home.importPdf}</span>
+              </button>
             </div>
           </div>
         ) : activeRecentLayout === 'table' && !isMobileMode ? (
@@ -560,86 +364,6 @@ export const HomeTab: React.FC<HomeTabProps> = ({
             ))}
           </div>
         )}
-      </section>
-
-      {/* Collections */}
-      <section className="space-y-3">
-        <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
-          {language === 'bn' ? 'সংগ্রহ' : 'Collections'}
-        </h2>
-        <div
-          className={`grid gap-3 ${
-            isDesktopMode ? 'grid-cols-4' : isTabletMode ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-2'
-          }`}
-        >
-          {collections.map((col) => (
-            <button
-              key={col.id}
-              onClick={() => onNavigateFiles(col.id)}
-              className="flex items-center gap-3 p-3.5 min-h-[68px] rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-[#1E293B] hover:border-[#2563EB]/45 text-left transition-colors active:scale-[0.98]"
-            >
-              <div
-                className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 ${col.iconBg}`}
-              >
-                {col.icon}
-              </div>
-              <div className="min-w-0">
-                <p className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
-                  {col.label}
-                </p>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono-nums mt-0.5">
-                  {col.count} {language === 'bn' ? 'টি ফাইল' : 'files'}
-                </p>
-              </div>
-            </button>
-          ))}
-        </div>
-      </section>
-
-      {/* Featured PDF Tools */}
-      <section className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
-            {language === 'bn' ? 'সকল পিডিএফ টুলস' : 'All PDF tools'}
-          </h2>
-          <button
-            onClick={onNavigateTools}
-            className="min-h-[36px] px-2 text-xs font-semibold text-[#2563EB] dark:text-[#60A5FA] hover:underline whitespace-nowrap"
-          >
-            {language === 'bn' ? 'সব দেখুন' : 'See all'}
-          </button>
-        </div>
-
-        <div
-          className={`grid gap-2.5 ${
-            isDesktopMode ? 'grid-cols-3' : isTabletMode ? 'grid-cols-2' : 'grid-cols-1'
-          }`}
-        >
-          {featuredTools.map((tool) => (
-            <button
-              key={tool.id}
-              onClick={() => onOpenWorkspace({ type: 'toolRunner', toolId: tool.id })}
-              className="w-full flex items-center justify-between gap-3 px-3.5 py-3 min-h-[64px] rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-[#1E293B] hover:border-[#2563EB]/45 text-left transition-colors active:scale-[0.99]"
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <div
-                  className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${tool.iconBg}`}
-                >
-                  {tool.icon}
-                </div>
-                <div className="min-w-0">
-                  <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                    {tool.name}
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                    {tool.desc}
-                  </p>
-                </div>
-              </div>
-              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-            </button>
-          ))}
-        </div>
       </section>
     </div>
   );

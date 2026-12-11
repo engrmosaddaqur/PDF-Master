@@ -7,11 +7,14 @@ import {
   HardDrive,
   HardDriveDownload,
   Info,
+  KeyRound,
   Languages,
   Loader2,
   Monitor,
   MonitorSmartphone,
   Moon,
+  PenTool,
+  RefreshCw,
   Shield,
   Smartphone,
   Sun,
@@ -43,6 +46,11 @@ import {
   warmOfflineOcrPack,
   type OfflineOcrStatus,
 } from '../services/ocrService';
+import {
+  exportPortableSyncBundle,
+  importPortableSyncBundle,
+  isEncryptedSyncBundle,
+} from '../services/continuityService';
 import { useUiMode } from '../hooks/useUiMode';
 import { PdfMasterLogo } from './Logo';
 
@@ -83,12 +91,18 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const t = getT(settings.language);
   const { selectedUiMode, resolvedUiMode, isMobileMode } = useUiMode();
   const backupInputRef = useRef<HTMLInputElement | null>(null);
+  const syncBundleInputRef = useRef<HTMLInputElement | null>(null);
   const [backupNotice, setBackupNotice] = useState<string | null>(null);
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
   const [pruningVersions, setPruningVersions] = useState(false);
   const [ocrPackStatus, setOcrPackStatus] = useState<OfflineOcrStatus>(() => getOfflineOcrStatus());
   const [downloadingOcr, setDownloadingOcr] = useState(false);
   const [ocrProgress, setOcrProgress] = useState(0);
+  const [syncPassphrase, setSyncPassphrase] = useState('');
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [pendingEncryptedBundle, setPendingEncryptedBundle] = useState<ArrayBuffer | null>(null);
+  const [unlockPassphrase, setUnlockPassphrase] = useState('');
+  const [unlockError, setUnlockError] = useState<string | null>(null);
 
   const storageStats = calculateVaultStorageStats(docs);
   const trashedCount = storageStats.trashedCount;
@@ -169,6 +183,70 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       );
     }
     setTimeout(() => setBackupNotice(null), 3000);
+  };
+
+  const handleExportSyncBundle = async () => {
+    setSyncBusy(true);
+    try {
+      const signatures = await getAllSignatures().catch(() => []);
+      const res = await exportPortableSyncBundle(
+        docs,
+        folders,
+        signatures,
+        settings,
+        syncPassphrase.trim() || undefined
+      );
+      setBackupNotice(
+        isBn
+          ? `পোর্টেবল সিঙ্ক বান্ডেল (${res.docCount} ফাইল${res.encrypted ? ', পাসওয়ার্ড সুরক্ষিত' : ''}) ডাউনলোড হয়েছে।`
+          : `Exported portable sync bundle (${res.docCount} docs${res.encrypted ? ', AES-GCM encrypted' : ''}).`
+      );
+      setSyncPassphrase('');
+    } catch {
+      setBackupNotice(isBn ? 'সিঙ্ক বান্ডেল তৈরি ব্যর্থ হয়েছে।' : 'Failed to create sync bundle.');
+    } finally {
+      setSyncBusy(false);
+      setTimeout(() => setBackupNotice(null), 3200);
+    }
+  };
+
+  const applyImportedSyncBundle = async (buf: ArrayBuffer, pass?: string) => {
+    const restored = await importPortableSyncBundle(buf, pass);
+    await onRestoreBackupDocs(restored);
+    if (restored.settings) {
+      onUpdateSettings(restored.settings);
+    }
+    setBackupNotice(
+      isBn
+        ? `সিঙ্ক বান্ডেল থেকে ${restored.documents.length}টি ডকুমেন্ট সিঙ্ক হয়েছে।`
+        : `Synced ${restored.documents.length} document(s) from portable bundle.`
+    );
+    setTimeout(() => setBackupNotice(null), 3200);
+  };
+
+  const handleImportSyncBundleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setSyncBusy(true);
+    try {
+      const buf = await file.arrayBuffer();
+      const encrypted = await isEncryptedSyncBundle(buf);
+      if (encrypted) {
+        setPendingEncryptedBundle(buf);
+        setUnlockPassphrase('');
+        setUnlockError(null);
+      } else {
+        await applyImportedSyncBundle(buf);
+      }
+    } catch (err) {
+      setBackupNotice(
+        err instanceof Error ? err.message : isBn ? 'সিঙ্ক বান্ডেল পড়া যায়নি।' : 'Failed to import sync bundle.'
+      );
+      setTimeout(() => setBackupNotice(null), 3200);
+    } finally {
+      setSyncBusy(false);
+    }
   };
 
   return (
@@ -400,6 +478,148 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 className="w-4 h-4 accent-[#2563EB]"
               />
             </label>
+
+            {/* Universal Input Ergonomics & Continuity */}
+            <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3">
+              <p className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                <PenTool className="w-3.5 h-3.5 text-[#2563EB]" />
+                <span>{isBn ? 'ইউনিভার্সাল ইনপুট ও প্যানেল ডক' : 'Universal Input & Panel Ergonomics'}</span>
+              </p>
+
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                  {isBn ? 'থাম্বনেইল / টুলস প্যানেল অবস্থান (হ্যান্ডেডনেস)' : 'Panel Dock Side (Handedness)'}
+                </p>
+                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-slate-100 dark:bg-[#0B1120] border border-slate-200/80 dark:border-slate-800">
+                  {(
+                    [
+                      { id: 'left', label: isBn ? 'স্ট্যান্ডার্ড (বামে থাম্বনেইল)' : 'Standard (Left Rail)' },
+                      { id: 'right', label: isBn ? 'বাঁ-হাতি (ডানে থাম্বনেইল)' : 'Left-Handed (Right Rail)' },
+                    ] as const
+                  ).map((opt) => {
+                    const active = (settings.panelDockSide ?? 'left') === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onUpdateSettings({ panelDockSide: opt.id })}
+                        className={`min-h-[36px] px-2.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-white dark:bg-[#1E293B] text-slate-900 dark:text-white shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <label className="flex items-center justify-between gap-3 cursor-pointer min-h-[38px]">
+                <div className="min-w-0">
+                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 block">
+                    {isBn ? 'স্টাইলাস পাম রিজেকশন' : 'Stylus Palm Rejection'}
+                  </span>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {isBn
+                      ? 'আঁকার সময় হাতের স্পর্শ উপেক্ষা করে শুধু স্টাইলাস/মাউস গ্রহণ করবে'
+                      : 'Ignore touch strokes while drawing or signing with a pen/stylus'}
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.stylusPalmRejection)}
+                  onChange={(e) => onUpdateSettings({ stylusPalmRejection: e.target.checked })}
+                  className="w-4 h-4 accent-[#2563EB] shrink-0"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-3 cursor-pointer min-h-[38px]">
+                <div className="min-w-0">
+                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 block">
+                    {isBn ? 'সর্বশেষ সেশন ও ট্যাব পুনরুদ্ধার' : 'Restore Last Session & Open Tabs'}
+                  </span>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {isBn
+                      ? 'অ্যাপ খুললে আগের খোলা ভল্ট ট্যাব ও পৃষ্ঠা স্বয়ংক্রিয়ভাবে চালু করবে'
+                      : 'Automatically reopen previous Vault workspace tabs on launch'}
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.restoreLastSession !== false}
+                  onChange={(e) => onUpdateSettings({ restoreLastSession: e.target.checked })}
+                  className="w-4 h-4 accent-[#2563EB] shrink-0"
+                />
+              </label>
+
+              <div className="space-y-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                  {isBn ? 'রিবন ও কন্ট্রোল টুল ডেনসিটি' : 'Toolbar Control Density'}
+                </p>
+                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-slate-100 dark:bg-[#0B1120] border border-slate-200/80 dark:border-slate-800">
+                  {(
+                    [
+                      { id: 'compact', label: isBn ? 'কম্প্যাক্ট আইকন (ডেস্কটপ)' : 'Compact Icons' },
+                      { id: 'touch', label: isBn ? 'টাচ কমফোর্টেবল (বড়)' : 'Touch Comfortable' },
+                    ] as const
+                  ).map((opt) => {
+                    const active = (settings.toolbarDensity ?? 'compact') === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onUpdateSettings({ toolbarDensity: opt.id })}
+                        className={`min-h-[36px] px-2.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-white dark:bg-[#1E293B] text-slate-900 dark:text-white shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 pt-1">
+                <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-[#0B1120] border border-slate-200/80 dark:border-slate-800 cursor-pointer">
+                  <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200 truncate">
+                    {isBn ? 'রুলার' : 'Rulers'}
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(settings.showRulers)}
+                    onChange={(e) => onUpdateSettings({ showRulers: e.target.checked })}
+                    className="w-3.5 h-3.5 accent-[#2563EB] shrink-0"
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-[#0B1120] border border-slate-200/80 dark:border-slate-800 cursor-pointer">
+                  <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200 truncate">
+                    {isBn ? 'গ্রিড' : 'Grid'}
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(settings.showGrid)}
+                    onChange={(e) => onUpdateSettings({ showGrid: e.target.checked })}
+                    className="w-3.5 h-3.5 accent-[#2563EB] shrink-0"
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-[#0B1120] border border-slate-200/80 dark:border-slate-800 cursor-pointer">
+                  <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200 truncate">
+                    {isBn ? 'অর্থো স্ন্যাপ' : 'Ortho Snap'}
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(settings.orthoSnap)}
+                    onChange={(e) => onUpdateSettings({ orthoSnap: e.target.checked })}
+                    className="w-3.5 h-3.5 accent-[#2563EB] shrink-0"
+                  />
+                </label>
+              </div>
+            </div>
           </section>
         </div>
 
@@ -479,6 +699,60 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               onChange={handleImportBackup}
               className="hidden"
             />
+
+            {/* Local-First Portable Cross-Device Sync Bundle (.pmbundle) */}
+            <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                    <RefreshCw className="w-3.5 h-3.5 text-[#2563EB]" />
+                    <span>{isBn ? 'পোর্টেবল ক্রস-ডিভাইস সিঙ্ক (.pmbundle)' : 'Portable Cross-Device Sync (.pmbundle)'}</span>
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {isBn
+                      ? 'ডকুমেন্ট, বুকমার্ক, মাপ ও স্বাক্ষর অন্য ডিভাইসে অফলাইনে স্থানান্তর করুন'
+                      : 'Transfer documents, bookmarks, measurements & signatures offline with optional AES-256 encryption'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[160px]">
+                  <KeyRound className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="password"
+                    value={syncPassphrase}
+                    onChange={(e) => setSyncPassphrase(e.target.value)}
+                    placeholder={isBn ? 'ঐচ্ছিক এনক্রিপশন পাসওয়ার্ড...' : 'Optional bundle passphrase...'}
+                    className="w-full min-h-[38px] pl-8 pr-3 rounded-lg bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-slate-800 text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-[#2563EB]"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={syncBusy}
+                  onClick={handleExportSyncBundle}
+                  className="min-h-[38px] px-3 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {syncBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                  <span>{isBn ? 'বান্ডেল এক্সপোর্ট' : 'Export Bundle'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={syncBusy}
+                  onClick={() => syncBundleInputRef.current?.click()}
+                  className="min-h-[38px] px-3 rounded-lg bg-slate-50 dark:bg-[#0B1120] hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <Upload className="w-3.5 h-3.5 text-[#2563EB]" />
+                  <span>{isBn ? 'বান্ডেল ইমপোর্ট' : 'Import Bundle'}</span>
+                </button>
+              </div>
+              <input
+                ref={syncBundleInputRef}
+                type="file"
+                accept=".pmbundle,.zip,application/octet-stream,application/zip"
+                onChange={handleImportSyncBundleFile}
+                className="hidden"
+              />
+            </div>
 
             {/* Auto-Backup Reminder Cadence */}
             <div className="space-y-2">
@@ -723,6 +997,75 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 className="min-h-[44px] rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold"
               >
                 {isBn ? 'সব মুছুন' : 'Delete all'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Encrypted Sync Bundle Passphrase Modal */}
+      {pendingEncryptedBundle && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+          <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 shadow-2xl space-y-4">
+            <h3 className="font-display text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-[#2563EB]" />
+              <span>{isBn ? 'এনক্রিপ্টেড সিঙ্ক বান্ডেল আনলক করুন' : 'Unlock Encrypted Sync Bundle'}</span>
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {isBn
+                ? 'এই .pmbundle ফাইলটি AES-GCM এনক্রিপ্টেড। ভল্ট ইমপোর্ট করতে পাসওয়ার্ড দিন।'
+                : 'This .pmbundle file is encrypted with AES-GCM. Enter its passphrase to import.'}
+            </p>
+            <input
+              type="password"
+              value={unlockPassphrase}
+              onChange={(e) => {
+                setUnlockPassphrase(e.target.value);
+                setUnlockError(null);
+              }}
+              placeholder={isBn ? 'পাসওয়ার্ড লিখুন...' : 'Enter passphrase...'}
+              autoFocus
+              className="w-full min-h-[42px] px-3 rounded-xl bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#2563EB]"
+            />
+            {unlockError && (
+              <p className="text-xs text-rose-600 dark:text-rose-400 font-semibold">{unlockError}</p>
+            )}
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingEncryptedBundle(null);
+                  setUnlockPassphrase('');
+                  setUnlockError(null);
+                }}
+                className="min-h-[42px] rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200"
+              >
+                {isBn ? 'বাতিল' : 'Cancel'}
+              </button>
+              <button
+                type="button"
+                disabled={syncBusy || !unlockPassphrase.trim()}
+                onClick={async () => {
+                  if (!pendingEncryptedBundle) return;
+                  setSyncBusy(true);
+                  try {
+                    await applyImportedSyncBundle(pendingEncryptedBundle, unlockPassphrase);
+                    setPendingEncryptedBundle(null);
+                    setUnlockPassphrase('');
+                  } catch (err) {
+                    setUnlockError(
+                      err instanceof Error
+                        ? err.message
+                        : isBn
+                        ? 'পাসওয়ার্ড ভুল হয়েছে।'
+                        : 'Incorrect passphrase.'
+                    );
+                  } finally {
+                    setSyncBusy(false);
+                  }
+                }}
+                className="min-h-[42px] rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold disabled:opacity-50"
+              >
+                {syncBusy ? (isBn ? 'আনলক হচ্ছে...' : 'Unlocking...') : isBn ? 'আনলক ও সিঙ্ক' : 'Unlock & Sync'}
               </button>
             </div>
           </div>

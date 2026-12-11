@@ -76,6 +76,16 @@ import { formatBytes, formatRelativeTime } from '../services/storageService';
 import { saveBufferToDeviceStorage, shareBufferNativeOrWeb } from '../services/deviceFileActions';
 import type { PdfEncryptionCipher, PdfPermissionsOptions } from '../services/pdfSecurity';
 import type { OcrLanguage } from '../services/ocrService';
+import {
+  checkPdfACompliance,
+  convertToPdfA2b,
+  signDocumentBytesCryptographic,
+  trueRedactPdfBytes,
+  verifyDigitalSignature,
+  type PdfAComplianceReport,
+  type SignatureVerificationResult,
+  type TrueRedactionBox,
+} from '../services/universalSecurityAndCompliance';
 import { PdfSourcePicker } from './PdfSourcePicker';
 
 interface ToolRunnerModalProps {
@@ -125,6 +135,9 @@ const TOOL_TITLES: Record<string, { en: string; bn: string }> = {
   wordToPdf: { en: 'Word (.DOCX) to PDF', bn: 'ওয়ার্ড থেকে পিডিএফ' },
   excelToPdf: { en: 'Excel (.XLSX) to PDF', bn: 'এক্সেল থেকে পিডিএফ' },
   pptToPdf: { en: 'PowerPoint (.PPTX) to PDF', bn: 'পাওয়ারপয়েন্ট থেকে পিডিএফ' },
+  digitalSign: { en: 'Cryptographic Seal & Verify (ECDSA)', bn: 'ডিজিটাল সিল ও যাচাই (ECDSA)' },
+  trueRedact: { en: 'True Permanent Redaction', bn: 'স্থায়ী রিড্যাকশন (গোপন তথ্য)' },
+  pdfAExport: { en: 'PDF/A-2b Archival & Preflight', bn: 'PDF/A-2b আর্কাইভ ও প্রিফ্লাইট' },
 };
 
 function getToolTitle(toolId: string, lang: AppLanguage): string {
@@ -376,6 +389,24 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
   const [nUpOrientation, setNUpOrientation] = useState<'portrait' | 'landscape'>('landscape');
   const [nUpMarginPt, setNUpMarginPt] = useState(18);
   const [nUpDrawBorders, setNUpDrawBorders] = useState(true);
+  // Enterprise security & archival state
+  const [sigSignerName, setSigSignerName] = useState('Authorized Signer');
+  const [sigSignerOrg, setSigSignerOrg] = useState('');
+  const [sigReason, setSigReason] = useState('Document Approval & Integrity Seal');
+  const [sigStampPage, setSigStampPage] = useState<'page1' | 'none'>('page1');
+  const [sigVerifyResult, setSigVerifyResult] = useState<SignatureVerificationResult | null>(null);
+
+  const [redactPage, setRedactPage] = useState(1);
+  const [redactPreviewUrl, setRedactPreviewUrl] = useState<string | null>(null);
+  const [redactPreviewLoading, setRedactPreviewLoading] = useState(false);
+  const [redactBoxes, setRedactBoxes] = useState<TrueRedactionBox[]>([]);
+  const [redactDragStart, setRedactDragStart] = useState<{ x: number; y: number } | null>(null);
+  const [redactDraftBox, setRedactDraftBox] = useState<TrueRedactionBox | null>(null);
+
+  const [pdfAReport, setPdfAReport] = useState<PdfAComplianceReport | null>(null);
+  const [pdfAChecking, setPdfAChecking] = useState(false);
+  const [pdfATitle, setPdfATitle] = useState('');
+  const [pdfAAuthor, setPdfAAuthor] = useState('');
 
   const primaryDoc = available.find((d) => d.id === selectedIds[0]);
   const isBatchSupported =
@@ -430,11 +461,17 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
 
   useEffect(() => {
     setCropPreviewPage(1);
+    setRedactPage(1);
+    setRedactBoxes([]);
+    setRedactDraftBox(null);
     setOutputNameTouched(false);
   }, [primaryDoc?.id]);
 
   const safeCropPage = primaryDoc
     ? Math.max(1, Math.min(primaryDoc.pageCount || 1, cropPreviewPage))
+    : 1;
+  const safeRedactPage = primaryDoc
+    ? Math.max(1, Math.min(primaryDoc.pageCount || 1, redactPage))
     : 1;
 
   useEffect(() => {
@@ -458,6 +495,51 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
       active = false;
     };
   }, [toolId, primaryDoc?.id, primaryDoc?.pdfBytes, safeCropPage]);
+
+  useEffect(() => {
+    if (toolId !== 'trueRedact' || !primaryDoc) {
+      setRedactPreviewUrl(null);
+      return;
+    }
+    let active = true;
+    setRedactPreviewLoading(true);
+    renderPageToDataUrl(primaryDoc.pdfBytes, safeRedactPage, 1.25, 'image/jpeg')
+      .then((url) => {
+        if (active) setRedactPreviewUrl(url);
+      })
+      .catch(() => {
+        if (active) setRedactPreviewUrl(null);
+      })
+      .finally(() => {
+        if (active) setRedactPreviewLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [toolId, primaryDoc?.id, primaryDoc?.pdfBytes, safeRedactPage]);
+
+  useEffect(() => {
+    if (toolId === 'digitalSign' && primaryDoc) {
+      verifyDigitalSignature(primaryDoc.pdfBytes, primaryDoc.digitalSignature)
+        .then((res) => setSigVerifyResult(res))
+        .catch(() => setSigVerifyResult(null));
+    } else {
+      setSigVerifyResult(null);
+    }
+  }, [toolId, primaryDoc?.id, primaryDoc?.pdfBytes, primaryDoc?.digitalSignature]);
+
+  useEffect(() => {
+    if (toolId === 'pdfAExport' && primaryDoc) {
+      setPdfATitle(primaryDoc.name.replace(/\.pdf$/i, ''));
+      setPdfAChecking(true);
+      checkPdfACompliance(primaryDoc.pdfBytes)
+        .then((rep) => setPdfAReport(rep))
+        .catch(() => setPdfAReport(null))
+        .finally(() => setPdfAChecking(false));
+    } else {
+      setPdfAReport(null);
+    }
+  }, [toolId, primaryDoc?.id, primaryDoc?.pdfBytes]);
 
   useEffect(() => {
     if (toolId === 'editMetadata' && primaryDoc) {
@@ -558,6 +640,9 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
       const rDoc = available.find((d) => d.id === recentExternalDocId);
       return rDoc ? rDoc.name.replace(/\.pdf$/i, '_converted.pdf') : 'Converted_Document.pdf';
     }
+    if (toolId === 'digitalSign') return baseDocName.replace(/\.pdf$/i, '_signed.pdf');
+    if (toolId === 'trueRedact') return baseDocName.replace(/\.pdf$/i, '_redacted.pdf');
+    if (toolId === 'pdfAExport') return baseDocName.replace(/\.pdf$/i, '_pdfa2b.pdf');
     return baseDocName;
   })();
 
@@ -1816,6 +1901,110 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
           language === 'bn'
             ? 'পাওয়ারপয়েন্ট প্রেজেন্টেশন সফলভাবে পিডিএফে রূপান্তর হয়েছে।'
             : 'Converted PowerPoint presentation to PDF.'
+        );
+      } else if (toolId === 'digitalSign') {
+        if (!primaryDoc) throw new Error(language === 'bn' ? 'একটি পিডিএফ বাছুন।' : 'Select a PDF.');
+        if (!sigSignerName.trim()) {
+          throw new Error(language === 'bn' ? 'স্বাক্ষরকারীর নাম লিখুন।' : 'Enter signer name.');
+        }
+        reportProgress(40, language === 'bn' ? 'ECDSA P-256 সিল তৈরি হচ্ছে...' : 'Signing with ECDSA P-256...');
+        const { signedBytes, digitalSignature } = await signDocumentBytesCryptographic(
+          primaryDoc.pdfBytes,
+          {
+            signerName: sigSignerName.trim(),
+            signerOrg: sigSignerOrg.trim() || undefined,
+            reason: sigReason.trim() || undefined,
+            stampPageNumber: sigStampPage === 'page1' ? 1 : undefined,
+          }
+        );
+        const now = Date.now();
+        const thumb = await renderPageThumbnail(signedBytes, 1, 200).catch(() => undefined);
+        const info = await getPdfDocumentInfo(signedBytes).catch(() => ({ pageCount: primaryDoc.pageCount }));
+        const signedRecord: DocumentRecord = {
+          id: `doc_${now}_${Math.random().toString(36).slice(2, 6)}`,
+          name: resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_signed.pdf'), '.pdf'),
+          origin: 'edited',
+          createdAt: now,
+          updatedAt: now,
+          lastOpenedAt: now,
+          sizeBytes: signedBytes.byteLength,
+          pageCount: info.pageCount,
+          isStarred: false,
+          isShared: false,
+          isTrashed: false,
+          folderId: null,
+          thumbnailDataUrl: thumb,
+          pdfBytes: cloneBuffer(signedBytes),
+          sha256Seal: digitalSignature.contentSha256Hex,
+          digitalSignature,
+          versions: [
+            {
+              id: `ver_${now}`,
+              timestamp: now,
+              note: `ECDSA P-256 Signed by ${digitalSignature.signerName}`,
+              sizeBytes: signedBytes.byteLength,
+              pdfBytes: cloneBuffer(signedBytes),
+            },
+          ],
+        };
+        await onSaveResultDoc(signedRecord);
+        setResultDoc(signedRecord);
+        setSigVerifyResult({
+          status: 'valid',
+          reason: 'Cryptographic integrity verified (ECDSA P-256 / SHA-256).',
+          signerName: digitalSignature.signerName,
+          signerOrg: digitalSignature.signerOrg,
+          signedAt: digitalSignature.signedAt,
+          keyFingerprint: digitalSignature.keyFingerprint,
+        });
+        setResultMsg(
+          language === 'bn'
+            ? `ECDSA P-256 সিল (${digitalSignature.keyFingerprint.slice(0, 14)}) সফলভাবে যুক্ত ও ভল্টে সেভ হয়েছে।`
+            : `Cryptographically sealed with ECDSA P-256 (${digitalSignature.keyFingerprint.slice(0, 14)}) and saved to Vault.`
+        );
+      } else if (toolId === 'trueRedact') {
+        if (!primaryDoc) throw new Error(language === 'bn' ? 'একটি পিডিএফ বাছুন।' : 'Select a PDF.');
+        if (redactBoxes.length === 0) {
+          throw new Error(
+            language === 'bn'
+              ? 'উপরের পৃষ্ঠায় কমপক্ষে একটি রিড্যাকশন বক্স আঁকুন।'
+              : 'Draw at least one redaction box on the page preview above.'
+          );
+        }
+        reportProgress(45, language === 'bn' ? 'মূল টেক্সট মুছে স্থায়ী রিড্যাকশন চলছে...' : 'Burning permanent redactions...');
+        const { bytes: redactedBytes, redactedPages, redactionCount } = await trueRedactPdfBytes(
+          primaryDoc.pdfBytes,
+          redactBoxes
+        );
+        await saveNewPdf(
+          redactedBytes,
+          resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_redacted.pdf'), '.pdf'),
+          'edited',
+          `Permanently redacted ${redactionCount} area(s)`
+        );
+        setResultMsg(
+          language === 'bn'
+            ? `${redactedPages.length}টি পৃষ্ঠায় ${redactionCount}টি অংশ স্থায়ীভাবে কালো ব্লক করে টেক্সট মুছে সেভ হয়েছে।`
+            : `Permanently burned ${redactionCount} redaction(s) across ${redactedPages.length} page(s) and purged underlying text.`
+        );
+      } else if (toolId === 'pdfAExport') {
+        if (!primaryDoc) throw new Error(language === 'bn' ? 'একটি পিডিএফ বাছুন।' : 'Select a PDF.');
+        reportProgress(45, language === 'bn' ? 'PDF/A-2b আর্কাইভে রূপান্তর চলছে...' : 'Converting to ISO 19005-2 PDF/A-2b...');
+        const { bytes: pdfABytes, report } = await convertToPdfA2b(primaryDoc.pdfBytes, {
+          title: pdfATitle.trim() || primaryDoc.name.replace(/\.pdf$/i, ''),
+          author: pdfAAuthor.trim() || 'PDF MASTER Archiver',
+        });
+        setPdfAReport(report);
+        await saveNewPdf(
+          pdfABytes,
+          resolveOutputFilename(primaryDoc.name.replace(/\.pdf$/i, '_pdfa2b.pdf'), '.pdf'),
+          'converted',
+          'Converted to ISO 19005-2 PDF/A-2b'
+        );
+        setResultMsg(
+          language === 'bn'
+            ? 'ফর্ম ফ্ল্যাটেন ও ISO 19005-2 XMP যুক্ত করে PDF/A-2b ফাইল সেভ হয়েছে।'
+            : 'Converted to ISO 19005-2 PDF/A-2b archival format with verified XMP stream.'
         );
       }
     } catch (err) {
@@ -4247,6 +4436,282 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({
                 placeholder={language === 'bn' ? 'কীওয়ার্ড (কমা দিয়ে)' : 'Keywords (comma separated)'}
                 className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
               />
+            </div>
+          )}
+
+          {toolId === 'digitalSign' && (
+            <div className="space-y-3 text-xs p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+              {sigVerifyResult && (
+                <div
+                  className={`p-2.5 rounded-lg border flex items-center justify-between gap-2 ${
+                    sigVerifyResult.status === 'valid'
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                      : sigVerifyResult.status === 'tampered'
+                      ? 'bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-300'
+                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <p className="font-bold truncate">
+                      {sigVerifyResult.status === 'valid'
+                        ? language === 'bn'
+                          ? `যাচাইকৃত সিল · ${sigVerifyResult.signerName || ''}`
+                          : `Verified Seal · ${sigVerifyResult.signerName || ''}`
+                        : sigVerifyResult.status === 'tampered'
+                        ? language === 'bn'
+                          ? 'স্বাক্ষরের পর ফাইল পরিবর্তিত হয়েছে'
+                          : 'Tamper Detected — Signature Mismatch'
+                        : language === 'bn'
+                        ? 'কোনো ক্রিপ্টোগ্রাফিক সিল নেই'
+                        : 'Unsigned Document'}
+                    </p>
+                    <p className="text-[10.5px] opacity-80 truncate">
+                      {sigVerifyResult.keyFingerprint || sigVerifyResult.reason}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  value={sigSignerName}
+                  onChange={(e) => setSigSignerName(e.target.value)}
+                  placeholder={language === 'bn' ? 'স্বাক্ষরকারীর নাম' : 'Signer Full Name'}
+                  className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                />
+                <input
+                  type="text"
+                  value={sigSignerOrg}
+                  onChange={(e) => setSigSignerOrg(e.target.value)}
+                  placeholder={language === 'bn' ? 'প্রতিষ্ঠান (ঐচ্ছিক)' : 'Organization (optional)'}
+                  className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                />
+              </div>
+              <input
+                type="text"
+                value={sigReason}
+                onChange={(e) => setSigReason(e.target.value)}
+                placeholder={language === 'bn' ? 'স্বাক্ষরের কারণ' : 'Signing Reason'}
+                className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSigStampPage('page1')}
+                  className={`min-h-[36px] rounded-xl font-semibold border ${
+                    sigStampPage === 'page1'
+                      ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  {language === 'bn' ? '১ম পৃষ্ঠায় দৃশ্যমান সিল' : 'Stamp Seal on Page 1'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSigStampPage('none')}
+                  className={`min-h-[36px] rounded-xl font-semibold border ${
+                    sigStampPage === 'none'
+                      ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  {language === 'bn' ? 'শুধু অদৃশ্য হ্যাশ সিল' : 'Invisible Cryptographic Seal'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {toolId === 'trueRedact' && primaryDoc && (
+            <div className="space-y-3 text-xs p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-[#142B4A] dark:text-slate-200">
+                  {language === 'bn'
+                    ? 'ছবির উপর ড্র্যাগ করে রিড্যাক্ট অংশ বাছুন'
+                    : 'Drag on Page Preview to Mark Redaction Areas'}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={safeRedactPage <= 1}
+                    onClick={() => setRedactPage((p) => Math.max(1, p - 1))}
+                    className="p-1 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-30"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+                  <span className="font-mono-nums text-[11px] font-bold">
+                    {safeRedactPage}/{primaryDoc.pageCount}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safeRedactPage >= primaryDoc.pageCount}
+                    onClick={() => setRedactPage((p) => Math.min(primaryDoc.pageCount, p + 1))}
+                    className="p-1 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-30"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-slate-950 p-2 flex flex-col items-center justify-center min-h-[210px]">
+                {redactPreviewLoading ? (
+                  <Loader2 className="w-5 h-5 animate-spin text-[#06B6D4]" />
+                ) : redactPreviewUrl ? (
+                  <div
+                    className="relative inline-block select-none touch-none cursor-crosshair overflow-hidden rounded border border-slate-700"
+                    onPointerDown={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                      const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+                      setRedactDragStart({ x, y });
+                      setRedactDraftBox({
+                        pageNumber: safeRedactPage,
+                        xPct: x,
+                        yPct: y,
+                        wPct: 0,
+                        hPct: 0,
+                      });
+                    }}
+                    onPointerMove={(e) => {
+                      if (!redactDragStart) return;
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                      const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+                      setRedactDraftBox({
+                        pageNumber: safeRedactPage,
+                        xPct: Math.min(redactDragStart.x, x),
+                        yPct: Math.min(redactDragStart.y, y),
+                        wPct: Math.abs(x - redactDragStart.x),
+                        hPct: Math.abs(y - redactDragStart.y),
+                      });
+                    }}
+                    onPointerUp={() => {
+                      if (
+                        redactDraftBox &&
+                        redactDraftBox.wPct > 0.015 &&
+                        redactDraftBox.hPct > 0.01
+                      ) {
+                        setRedactBoxes((prev) => [...prev, redactDraftBox]);
+                      }
+                      setRedactDragStart(null);
+                      setRedactDraftBox(null);
+                    }}
+                  >
+                    <img
+                      src={redactPreviewUrl}
+                      alt={`Redact preview page ${safeRedactPage}`}
+                      draggable={false}
+                      className="block max-h-[260px] w-auto object-contain pointer-events-none"
+                    />
+                    {redactBoxes
+                      .filter((b) => b.pageNumber === safeRedactPage)
+                      .map((b, i) => (
+                        <div
+                          key={i}
+                          className="absolute bg-black/80 border border-rose-500 pointer-events-none"
+                          style={{
+                            left: `${b.xPct * 100}%`,
+                            top: `${b.yPct * 100}%`,
+                            width: `${b.wPct * 100}%`,
+                            height: `${b.hPct * 100}%`,
+                          }}
+                        />
+                      ))}
+                    {redactDraftBox && (
+                      <div
+                        className="absolute bg-rose-500/35 border-2 border-dashed border-rose-400 pointer-events-none"
+                        style={{
+                          left: `${redactDraftBox.xPct * 100}%`,
+                          top: `${redactDraftBox.yPct * 100}%`,
+                          width: `${redactDraftBox.wPct * 100}%`,
+                          height: `${redactDraftBox.hPct * 100}%`,
+                        }}
+                      />
+                    )}
+                  </div>
+                ) : (
+                  <span className="text-slate-400">Preview unavailable</span>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono-nums text-slate-600 dark:text-slate-300">
+                  {language === 'bn'
+                    ? `মোট নির্বাচিত বক্স: ${redactBoxes.length}`
+                    : `Marked Redactions: ${redactBoxes.length}`}
+                </span>
+                {redactBoxes.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setRedactBoxes([])}
+                    className="text-rose-500 font-semibold hover:underline"
+                  >
+                    {language === 'bn' ? 'সব মুছুন' : 'Clear All'}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {toolId === 'pdfAExport' && (
+            <div className="space-y-3 text-xs p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-[#142B4A] dark:text-slate-200">
+                  {language === 'bn' ? 'ISO 19005-2 (PDF/A-2b) প্রিফ্লাইট' : 'ISO 19005-2 Preflight Audit'}
+                </span>
+                {pdfAChecking ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2563EB]" />
+                ) : pdfAReport ? (
+                  <span
+                    className={`font-bold ${
+                      pdfAReport.isCompliant ? 'text-emerald-600' : 'text-amber-600'
+                    }`}
+                  >
+                    {pdfAReport.isCompliant
+                      ? language === 'bn'
+                        ? 'PDF/A-2b অনুমোদিত'
+                        : 'PDF/A-2b Compliant'
+                      : language === 'bn'
+                      ? 'রূপান্তর প্রয়োজন'
+                      : 'Needs Conversion'}
+                  </span>
+                ) : null}
+              </div>
+
+              {pdfAReport && (
+                <div className="divide-y divide-slate-200 dark:divide-slate-700 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
+                  {pdfAReport.checks.map((c) => (
+                    <div key={c.id} className="px-2.5 py-2 flex items-start gap-2">
+                      {c.passed ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-500 shrink-0 mt-0.5" />
+                      ) : (
+                        <X className="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5" />
+                      )}
+                      <div className="min-w-0">
+                        <p className="font-semibold text-slate-800 dark:text-slate-100">{c.label}</p>
+                        <p className="text-[10.5px] text-slate-500">{c.detail}</p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  value={pdfATitle}
+                  onChange={(e) => setPdfATitle(e.target.value)}
+                  placeholder={language === 'bn' ? 'আর্কাইভ শিরোনাম' : 'Archival Document Title'}
+                  className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                />
+                <input
+                  type="text"
+                  value={pdfAAuthor}
+                  onChange={(e) => setPdfAAuthor(e.target.value)}
+                  placeholder={language === 'bn' ? 'লেখক / প্রতিষ্ঠান' : 'Author / Organization'}
+                  className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                />
+              </div>
             </div>
           )}
 

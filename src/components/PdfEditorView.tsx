@@ -3,11 +3,8 @@ import {
   AlignCenter,
   AlignLeft,
   AlignRight,
-  ArrowDown,
   ArrowDownToLine,
   ArrowLeft,
-  ArrowRight,
-  ArrowUp,
   ArrowUpRight,
   ArrowUpToLine,
   Bold,
@@ -16,6 +13,8 @@ import {
   CheckCheck,
   CheckSquare,
   ChevronDown,
+  ChevronFirst,
+  ChevronLast,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
@@ -23,7 +22,6 @@ import {
   ClipboardPaste,
   Copy,
   Crop,
-  Download,
   Droplet,
   Eraser,
   Eye,
@@ -47,9 +45,12 @@ import {
   Move,
   PaintBucket,
   Paintbrush,
+  PanelLeft,
+  PanelRight,
   Pen,
   Pencil,
   PenTool,
+  Pin,
   Redo2,
   RotateCcw,
   RotateCw,
@@ -58,6 +59,7 @@ import {
   Search,
   ShieldAlert,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Strikethrough,
   Trash2,
@@ -75,10 +77,13 @@ import type {
   AddedTextBox,
   AnnotationOverlay,
   AppLanguage,
+  AppSettings,
   DocumentRecord,
   ExtractedTextRun,
+  MeasurementUnit,
   PdfEditorState,
   PdfFontFamily,
+  TextReplacementEdit,
 } from '../types';
 import { getT } from '../i18n/translations';
 import { cloneEditorState } from '../services/storageService';
@@ -104,16 +109,34 @@ import {
   type SelectedElementRef,
   type UnifiedOverlayItem,
 } from './EditorLayerPanel';
+import {
+  handleToolbarArrowKeyDown,
+  PageRulersAndGridOverlay,
+  pdfPointsToUnit,
+  snapPointToGrid,
+  snapPointToOrtho,
+  StylusRadialPalette,
+  ZoomMiniMap,
+  type RadialToolAction,
+} from './UniversalControlWidgets';
 import { usePdfPinchZoom } from '../hooks/usePdfPinchZoom';
 import { createEmptyEditorState, useEditorHistory } from '../hooks/useEditorHistory';
+import { useUiMode } from '../hooks/useUiMode';
 import {
   emitWorkspaceTelemetry,
+  type WorkspaceCommandPayload,
   type WorkspaceCommandType,
 } from '../services/desktopBridge';
 
 interface PdfEditorViewProps {
   doc: DocumentRecord;
   language: AppLanguage;
+  stylusPalmRejectionDefault?: boolean;
+  panelDockSide?: 'left' | 'right';
+  showRulersDefault?: boolean;
+  showGridDefault?: boolean;
+  orthoSnapDefault?: boolean;
+  onUpdateSettings?: (patch: Partial<AppSettings>) => void;
   onClose: () => void;
   onSaveNewVersion: (updatedDoc: DocumentRecord) => Promise<void>;
   onSaveAsCopy: (newDoc: DocumentRecord) => Promise<void>;
@@ -714,12 +737,27 @@ const EditTextRunsLayer = React.memo<EditTextRunsLayerProps>(
 export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
   doc,
   language,
+  stylusPalmRejectionDefault = false,
+  panelDockSide = 'right',
+  showRulersDefault = false,
+  showGridDefault = false,
+  orthoSnapDefault = false,
+  onUpdateSettings,
   onClose,
   onSaveNewVersion,
   onSaveAsCopy,
 }) => {
   const t = getT(language);
+  const { isDesktopMode } = useUiMode();
   const [pageNumber, setPageNumber] = useState(1);
+  const [showPagesPanel, setShowPagesPanel] = useState<boolean>(() =>
+    typeof window === 'undefined' || window.innerWidth >= 900
+  );
+  const [showPropertiesPanel, setShowPropertiesPanel] = useState<boolean>(() =>
+    typeof window === 'undefined' || window.innerWidth >= 1024
+  );
+  const [propertiesTab, setPropertiesTab] = useState<'text' | 'objects'>('text');
+  const [pageThumbs, setPageThumbs] = useState<Record<number, string>>({});
   const [scale, setScale] = useState<number>(() => {
     const w = typeof window !== 'undefined' ? window.innerWidth : 1024;
     return w < 640 ? Math.max(0.55, Math.min(1.0, (w - 28) / 595)) : 1.05;
@@ -738,6 +776,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
   const [strokeWidth, setStrokeWidth] = useState(3);
   const [drawMode, setDrawMode] = useState<'pen' | 'marker'>('pen');
   const [penOpacity, setPenOpacity] = useState(1);
+  const [stylusPalmRejection, setStylusPalmRejection] = useState(stylusPalmRejectionDefault);
   const [shapeFilled, setShapeFilled] = useState(false);
   const [lineStyle, setLineStyle] = useState<'solid' | 'dashed'>('solid');
   const [arrowStyle, setArrowStyle] = useState<'single' | 'double' | 'line'>('single');
@@ -755,6 +794,32 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
   const [pageJumpInput, setPageJumpInput] = useState('1');
   const [keepToolActive, setKeepToolActive] = useState(false);
   const [snapGuides, setSnapGuides] = useState<{ x?: number; y?: number } | null>(null);
+  const [showRulers, setShowRulers] = useState(showRulersDefault);
+  const [showGrid, setShowGrid] = useState(showGridDefault);
+  const [orthoSnap, setOrthoSnap] = useState(orthoSnapDefault);
+  const [gridSnap] = useState(false);
+  const measureUnit: MeasurementUnit = doc.measurementCalibration?.unit || 'mm';
+  const [cursorUnitPos, setCursorUnitPos] = useState<{
+    x: number;
+    y: number;
+    unit: MeasurementUnit;
+  } | null>(null);
+  const lastCursorKeyRef = useRef('');
+  const [radialMenu, setRadialMenu] = useState<{ open: boolean; x: number; y: number } | null>(null);
+  const radialHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const radialHoldOriginRef = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    setShowRulers(showRulersDefault);
+  }, [showRulersDefault]);
+
+  useEffect(() => {
+    setShowGrid(showGridDefault);
+  }, [showGridDefault]);
+
+  useEffect(() => {
+    setOrthoSnap(orthoSnapDefault);
+  }, [orthoSnapDefault]);
 
   // Preserve original unbaked base PDF buffer & persisted edit layer across saves and re-opens
   const basePdfRef = useRef<{ docId: string; bytes: ArrayBuffer }>({
@@ -798,7 +863,6 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     idSeqRef.current += 1;
     return `${prefix}_${Date.now()}_${idSeqRef.current}`;
   }, []);
-  const textSubmitLockRef = useRef(false);
   const isMountedRef = useRef(true);
   useEffect(() => {
     isMountedRef.current = true;
@@ -807,7 +871,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     };
   }, []);
 
-  // Active modals/popovers
+  // In-place canvas editing states (no blocking dialog boxes)
   const [editingRun, setEditingRun] = useState<ExtractedTextRun | null>(null);
   const [runDraft, setRunDraft] = useState({
     text: '',
@@ -825,8 +889,11 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
   });
   const [showExitConfirm, setShowExitConfirm] = useState(false);
 
-  const [addingBoxPos, setAddingBoxPos] = useState<{ x: number; y: number } | null>(null);
-  const [editingBoxId, setEditingBoxId] = useState<string | null>(null);
+  const [inlineEditTarget, setInlineEditTarget] = useState<{
+    kind: 'textBox' | 'sticky' | 'stamp' | 'formField';
+    id: string;
+    isNew?: boolean;
+  } | null>(null);
   const [newBoxDraft, setNewBoxDraft] = useState({
     text: '',
     fontSize: 14,
@@ -842,39 +909,8 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     letterSpacing: 0,
   });
 
-  const [stickyPos, setStickyPos] = useState<{ x: number; y: number } | null>(null);
-  const [editingStickyId, setEditingStickyId] = useState<string | null>(null);
-  const [stickyText, setStickyText] = useState('');
-  const [stickyArrow, setStickyArrow] = useState<StickyArrowSide>('top-left');
-  const [stickyArrowLength, setStickyArrowLength] = useState(44);
-  const [stickyBgColor, setStickyBgColor] = useState('#FEF3C7');
-  const [stickyAccentColor, setStickyAccentColor] = useState('#D97706');
-  const [stickyFontSize, setStickyFontSize] = useState(10);
-
-  const [editingStampId, setEditingStampId] = useState<string | null>(null);
-  const [stampEditDraft, setStampEditDraft] = useState({
-    text: '',
-    color: '#2563EB',
-    fontSize: 10,
-    solidFill: false,
-  });
-
   // AcroForm interactive field builder state
   const [formFieldType, setFormFieldType] = useState<'text' | 'checkbox' | 'dropdown'>('text');
-  const [editingFormFieldId, setEditingFormFieldId] = useState<string | null>(null);
-  const [formFieldDraft, setFormFieldDraft] = useState<{
-    fieldType: 'text' | 'checkbox' | 'dropdown';
-    fieldName: string;
-    fieldDefault: string;
-    fieldOptionsText: string;
-    fontSize: number;
-  }>({
-    fieldType: 'text',
-    fieldName: '',
-    fieldDefault: '',
-    fieldOptionsText: 'Option 1\nOption 2',
-    fontSize: 11,
-  });
 
   // Cross-page Clipboard state
   const [copiedElements, setCopiedElements] = useState<
@@ -943,10 +979,17 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     [selectedElements]
   );
 
-  const [cropModalImg, setCropModalImg] = useState<AddedImageOverlay | null>(null);
+  const [croppingImageId, setCroppingImageId] = useState<string | null>(null);
   const [cropInsets, setCropInsets] = useState({ top: 0, right: 0, bottom: 0, left: 0 });
-  const [cropNaturalSize, setCropNaturalSize] = useState<{ w: number; h: number } | null>(null);
-  const [showImageAdjustModal, setShowImageAdjustModal] = useState(false);
+  const [cropDragHandle, setCropDragHandle] = useState<{
+    imageId: string;
+    side: 'top' | 'right' | 'bottom' | 'left';
+    startClientX: number;
+    startClientY: number;
+    origInsets: { top: number; right: number; bottom: number; left: number };
+    imgW: number;
+    imgH: number;
+  } | null>(null);
   const [draggingItem, setDraggingItem] = useState<{
     kind: 'image' | 'textBox' | 'annotation';
     id: string;
@@ -1047,8 +1090,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const runTextareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const boxTextareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const stickyTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const inlineInputRef = useRef<HTMLTextAreaElement | HTMLInputElement | HTMLSelectElement | null>(null);
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
   const liveFreehandRef = useRef<Array<{ x: number; y: number }>>([]);
   const [liveFreehand, setLiveFreehand] = useState<Array<{ x: number; y: number }>>([]);
@@ -1058,7 +1100,10 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
   useEffect(() => {
     setSelectedElements([]);
     setSelectedRepId(null);
-    setShowImageAdjustModal(false);
+    setInlineEditTarget(null);
+    setEditingRun(null);
+    setCroppingImageId(null);
+    setCropDragHandle(null);
     setSnapGuides(null);
     setEraserCursor(null);
     setEyedropperActive(false);
@@ -1070,21 +1115,40 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     setPageJumpInput(String(pageNumber));
   }, [pageNumber]);
 
+  // Lazy-render thumbnails for Left Pages Rail
+  useEffect(() => {
+    if (!showPagesPanel) return;
+    let active = true;
+    const maxThumbs = Math.min(doc.pageCount, 50);
+    const loadThumbs = async () => {
+      for (let p = 1; p <= maxThumbs; p++) {
+        if (!active) return;
+        if (pageThumbs[p]) continue;
+        try {
+          const url = await renderPageThumbnail(basePdfRef.current.bytes, p, 128);
+          if (active && url) {
+            setPageThumbs((prev) => (prev[p] ? prev : { ...prev, [p]: url }));
+          }
+        } catch {
+          // ignore thumbnail error
+        }
+      }
+    };
+    void loadThumbs();
+    return () => {
+      active = false;
+    };
+  }, [doc.id, doc.pageCount, showPagesPanel]);
+
   const closeActiveModals = useCallback(() => {
     setEditingRun(null);
-    setAddingBoxPos(null);
-    setEditingBoxId(null);
-    setStickyPos(null);
-    setEditingStickyId(null);
-    setEditingStampId(null);
-    setEditingFormFieldId(null);
+    setInlineEditTarget(null);
+    setCroppingImageId(null);
+    setCropDragHandle(null);
     setShowFindModal(false);
-    setCropModalImg(null);
-    setShowImageAdjustModal(false);
     setShowSigModal(false);
     setShowToolGrid(false);
     setShowPageJump(false);
-    textSubmitLockRef.current = false;
   }, []);
 
   const openImagePicker = useCallback(() => {
@@ -1192,7 +1256,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
   // Keyboard arrow / PageUp / PageDown / Delete / Escape / Ctrl+Z navigation & nudging
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (editingRun || addingBoxPos || stickyPos || showSigModal || cropModalImg || showImageAdjustModal || editingStampId || editingFormFieldId) return;
+      if (showSigModal) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -1201,11 +1265,22 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
           target.tagName === 'SELECT' ||
           target.isContentEditable)
       ) {
-        if (e.key === 'Escape' && showFindModal) {
-          setShowFindModal(false);
+        if (e.key === 'Escape') {
+          if (showFindModal) setShowFindModal(false);
+          if (editingRun) setEditingRun(null);
+          if (inlineEditTarget) commitInlineEdit(true);
         }
         return;
       }
+      if (e.key === 'Escape' && (editingRun || inlineEditTarget || croppingImageId)) {
+        e.preventDefault();
+        setEditingRun(null);
+        if (inlineEditTarget) commitInlineEdit(true);
+        setCroppingImageId(null);
+        setCropDragHandle(null);
+        return;
+      }
+      if (editingRun || inlineEditTarget || croppingImageId) return;
 
       if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'h' || e.key.toLowerCase() === 'f')) {
         e.preventDefault();
@@ -1250,13 +1325,31 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         return;
       }
 
-      if (e.key === 'Escape' && (selectedElements.length > 0 || multiSelectMode || showLayerPanel || formatPainterActive || showFindModal)) {
+      if (
+        e.key === 'Escape' &&
+        (selectedElements.length > 0 ||
+          multiSelectMode ||
+          showLayerPanel ||
+          formatPainterActive ||
+          showFindModal ||
+          Boolean(radialMenu?.open))
+      ) {
         e.preventDefault();
         setSelectedElements([]);
         setMultiSelectMode(false);
         setShowLayerPanel(false);
         setFormatPainterActive(false);
         setShowFindModal(false);
+        setRadialMenu(null);
+        return;
+      }
+
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        const next = !(showRulers || showGrid);
+        setShowRulers(next);
+        setShowGrid(next);
+        onUpdateSettings?.({ showRulers: next, showGrid: next });
         return;
       }
 
@@ -1367,15 +1460,17 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     editingRun,
-    addingBoxPos,
-    stickyPos,
+    inlineEditTarget,
+    croppingImageId,
     showSigModal,
-    cropModalImg,
-    showImageAdjustModal,
-    editingStampId,
+    showFindModal,
     selectedElements,
     multiSelectMode,
     showLayerPanel,
+    radialMenu,
+    showRulers,
+    showGrid,
+    onUpdateSettings,
     doc.pageCount,
     pageSize.width,
     pageSize.height,
@@ -1474,60 +1569,184 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     };
   };
 
+  const commitInlineEdit = useCallback(
+    (cancelIfEmpty = true) => {
+      if (!inlineEditTarget) return;
+      const tgt = inlineEditTarget;
+      let discardEmpty = false;
+      if (tgt.kind === 'textBox') {
+        const tb = stateRef.current.addedTexts.find((x) => x.id === tgt.id);
+        if (tb && cancelIfEmpty && !tb.text.trim()) {
+          discardEmpty = true;
+          updateStateLive((prev) => ({
+            ...prev,
+            addedTexts: prev.addedTexts.filter((x) => x.id !== tgt.id),
+          }));
+          setSelectedElements([]);
+        } else if (tb) {
+          lastBoxPrefsRef.current = { fontSize: tb.fontSize, fontFamily: tb.fontFamily };
+        }
+      } else if (tgt.kind === 'sticky') {
+        const an = stateRef.current.annotations.find((x) => x.id === tgt.id);
+        if (an && cancelIfEmpty && !(an.comment || '').trim()) {
+          discardEmpty = true;
+          updateStateLive((prev) => ({
+            ...prev,
+            annotations: prev.annotations.filter((x) => x.id !== tgt.id),
+          }));
+          setSelectedElements([]);
+        }
+      }
+      if (discardEmpty && tgt.isNew) {
+        cancelTransaction();
+      } else {
+        commitTransaction(
+          tgt.kind === 'textBox'
+            ? tgt.isNew
+              ? 'Add text box'
+              : 'Edit text box'
+            : tgt.kind === 'sticky'
+            ? tgt.isNew
+              ? 'Add sticky note'
+              : 'Edit sticky note'
+            : tgt.kind === 'stamp'
+            ? 'Edit stamp'
+            : 'Edit form field'
+        );
+      }
+      setInlineEditTarget(null);
+      if (tgt.isNew && !keepToolActive) {
+        setActiveTool('select');
+      }
+    },
+    [cancelTransaction, commitTransaction, inlineEditTarget, keepToolActive, stateRef, updateStateLive]
+  );
+
   const openEditAddedTextBox = (tb: AddedTextBox) => {
-    closeActiveModals();
-    setEditingBoxId(tb.id);
-    setAddingBoxPos({ x: tb.x, y: tb.y });
-    setNewBoxDraft({
-      text: tb.text,
-      fontSize: tb.fontSize,
-      fontFamily: tb.fontFamily,
-      color: tb.color,
-      backgroundColor: tb.backgroundColor || 'transparent',
-      border: Boolean(tb.borderColor),
-      rotation: tb.rotation || 0,
-      bold: tb.bold,
-      italic: tb.italic,
-      underline: tb.underline,
-      align: tb.align,
-      letterSpacing: tb.letterSpacing,
-    });
+    setEditingRun(null);
+    setCroppingImageId(null);
+    beginTransaction('Edit text box');
+    setSelectedElement({ kind: 'textBox', id: tb.id });
+    setPropertiesTab('text');
+    setInlineEditTarget({ kind: 'textBox', id: tb.id });
+    setTimeout(() => inlineInputRef.current?.focus(), 0);
   };
 
   const openEditStickyNote = (ann: AnnotationOverlay) => {
-    closeActiveModals();
-    const geo = computeStickyArrowGeometry(ann);
-    setEditingStickyId(ann.id);
-    setStickyPos({ x: ann.x, y: ann.y });
-    setStickyText(ann.comment || '');
-    setStickyArrow(ann.stickyArrow || 'top-left');
-    setStickyArrowLength(geo.hasArrow ? Math.round(Math.max(16, Math.min(220, geo.length))) : 44);
-    setStickyBgColor(ann.fillColor || '#FEF3C7');
-    setStickyAccentColor(ann.color && ann.color !== '#FACC15' ? ann.color : '#D97706');
-    setStickyFontSize(ann.fontSize || 10);
+    setEditingRun(null);
+    setCroppingImageId(null);
+    beginTransaction('Edit sticky note');
+    setSelectedElement({ kind: 'annotation', id: ann.id });
+    setPropertiesTab('objects');
+    setInlineEditTarget({ kind: 'sticky', id: ann.id });
+    setTimeout(() => inlineInputRef.current?.focus(), 0);
   };
 
   const openEditStamp = (ann: AnnotationOverlay) => {
-    closeActiveModals();
-    setEditingStampId(ann.id);
-    setStampEditDraft({
-      text: ann.comment || ann.dateStr || 'APPROVED',
-      color: ann.color || '#2563EB',
-      fontSize: Math.round(ann.fontSize || 10),
-      solidFill: Boolean(ann.fillColor),
-    });
+    setEditingRun(null);
+    setCroppingImageId(null);
+    beginTransaction('Edit stamp');
+    setSelectedElement({ kind: 'annotation', id: ann.id });
+    setPropertiesTab('objects');
+    setInlineEditTarget({ kind: 'stamp', id: ann.id });
+    setTimeout(() => inlineInputRef.current?.focus(), 0);
   };
 
   const openEditFormField = (ann: AnnotationOverlay) => {
-    closeActiveModals();
-    setEditingFormFieldId(ann.id);
-    setFormFieldDraft({
-      fieldType: ann.fieldType || 'text',
-      fieldName: ann.fieldName || `field_${ann.id.slice(-4)}`,
-      fieldDefault: ann.fieldDefault || '',
-      fieldOptionsText: (ann.fieldOptions && ann.fieldOptions.length > 0 ? ann.fieldOptions : ['Option 1', 'Option 2']).join('\n'),
-      fontSize: Math.round(ann.fontSize || 11),
-    });
+    setEditingRun(null);
+    setCroppingImageId(null);
+    setSelectedElement({ kind: 'annotation', id: ann.id });
+    setPropertiesTab('objects');
+    if (ann.fieldType === 'checkbox') {
+      commitState((prev) => ({
+        ...prev,
+        annotations: prev.annotations.map((a) =>
+          a.id === ann.id ? { ...a, fieldDefault: a.fieldDefault === 'true' ? 'false' : 'true' } : a
+        ),
+      }), 'Toggle checkbox');
+      return;
+    }
+    beginTransaction('Edit form field');
+    setInlineEditTarget({ kind: 'formField', id: ann.id });
+    setTimeout(() => inlineInputRef.current?.focus(), 0);
+  };
+
+  const startInPlaceImageCrop = (img: AddedImageOverlay) => {
+    setEditingRun(null);
+    setInlineEditTarget(null);
+    setSelectedElement({ kind: 'image', id: img.id });
+    setPropertiesTab('objects');
+    setCropInsets({ top: 0, right: 0, bottom: 0, left: 0 });
+    setCroppingImageId(img.id);
+  };
+
+  const applyInPlaceImageCrop = () => {
+    const imgItem = stateRef.current.addedImages.find((im) => im.id === croppingImageId);
+    if (!imgItem) {
+      setCroppingImageId(null);
+      return;
+    }
+    if (
+      cropInsets.top === 0 &&
+      cropInsets.right === 0 &&
+      cropInsets.bottom === 0 &&
+      cropInsets.left === 0
+    ) {
+      setCroppingImageId(null);
+      return;
+    }
+    const img = new Image();
+    img.onerror = () => flashStatus('Unable to load image for cropping.', 2800);
+    img.onload = () => {
+      const sx = Math.round((cropInsets.left / 100) * img.naturalWidth);
+      const sy = Math.round((cropInsets.top / 100) * img.naturalHeight);
+      const sw = Math.max(
+        20,
+        Math.round(((100 - cropInsets.left - cropInsets.right) / 100) * img.naturalWidth)
+      );
+      const sh = Math.max(
+        20,
+        Math.round(((100 - cropInsets.top - cropInsets.bottom) / 100) * img.naturalHeight)
+      );
+      const c = document.createElement('canvas');
+      c.width = sw;
+      c.height = sh;
+      let croppedUrl = '';
+      try {
+        const ctx = c.getContext('2d');
+        if (!ctx) {
+          flashStatus('Unable to crop image on this device.', 2800);
+          return;
+        }
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+        croppedUrl = c.toDataURL('image/png');
+      } finally {
+        c.width = 0;
+        c.height = 0;
+      }
+      const nextX = imgItem.x + (cropInsets.left / 100) * imgItem.width;
+      const nextY = imgItem.y + (cropInsets.top / 100) * imgItem.height;
+      const nextW = Math.max(20, ((100 - cropInsets.left - cropInsets.right) / 100) * imgItem.width);
+      const nextH = Math.max(20, ((100 - cropInsets.top - cropInsets.bottom) / 100) * imgItem.height);
+      commitState((prev) => ({
+        ...prev,
+        addedImages: prev.addedImages.map((im) =>
+          im.id === imgItem.id
+            ? {
+                ...im,
+                dataUrl: croppedUrl,
+                x: Math.round(nextX),
+                y: Math.round(nextY),
+                width: Math.round(nextW),
+                height: Math.round(nextH),
+              }
+            : im
+        ),
+      }), 'Crop image');
+      setCroppingImageId(null);
+      setCropDragHandle(null);
+    };
+    img.src = imgItem.dataUrl;
   };
 
   const isDragStrokeTool =
@@ -1637,39 +1856,110 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       return;
     }
 
+    if (inlineEditTarget) {
+      commitInlineEdit(true);
+      return;
+    }
+
+    if (editingRun) {
+      const origStr = editingRun.str;
+      if (runDraft.text !== origStr || runDraft.dx !== 0 || runDraft.dy !== 0) {
+        handleApplyRunReplacement(runDraft.text.trim().length === 0 && origStr.trim().length > 0);
+      } else {
+        setEditingRun(null);
+      }
+      return;
+    }
+
+    if (croppingImageId) {
+      setCroppingImageId(null);
+      setCropDragHandle(null);
+      return;
+    }
+
     if (activeTool === 'addText') {
-      if (addingBoxPos) return;
-      closeActiveModals();
-      setEditingBoxId(null);
-      setAddingBoxPos(pt);
-      setNewBoxDraft({
-        text: '',
-        fontSize: lastBoxPrefsRef.current.fontSize,
-        fontFamily: lastBoxPrefsRef.current.fontFamily,
-        color: activeColor,
-        backgroundColor: 'transparent',
-        border: false,
-        rotation: 0,
-        bold: false,
-        italic: false,
-        underline: false,
-        align: 'left',
-        letterSpacing: 0,
-      });
+      const boxW = 240;
+      const placedX = Math.max(8, Math.min(pageSize.width - 80, pt.x));
+      const placedY = Math.max(8, Math.min(pageSize.height - 28, pt.y - 8));
+      const newId = nextElementId('tb');
+      const prefs = lastBoxPrefsRef.current;
+      beginTransaction('Add text box');
+      updateStateLive((prev) => ({
+        ...prev,
+        addedTexts: [
+          ...prev.addedTexts,
+          {
+            id: newId,
+            pageNumber,
+            text: '',
+            x: placedX,
+            y: placedY,
+            width: Math.min(boxW, Math.max(120, pageSize.width - placedX - 12)),
+            fontSize: prefs.fontSize,
+            fontFamily: prefs.fontFamily,
+            color: activeColor,
+            backgroundColor: 'transparent',
+            rotation: 0,
+            bold: false,
+            italic: false,
+            underline: false,
+            align: 'left',
+            letterSpacing: 0,
+            zIndex: getNextTopZIndex(prev, pageNumber),
+          },
+        ],
+      }));
+      setSelectedElement({ kind: 'textBox', id: newId });
+      setPropertiesTab('text');
+      setInlineEditTarget({ kind: 'textBox', id: newId, isNew: true });
+      setTimeout(() => inlineInputRef.current?.focus(), 0);
       return;
     }
 
     if (activeTool === 'sticky') {
-      if (stickyPos) return;
-      closeActiveModals();
-      setEditingStickyId(null);
-      setStickyPos(pt);
-      setStickyText('');
-      setStickyArrow('top-left');
-      setStickyArrowLength(44);
-      setStickyBgColor('#FEF3C7');
-      setStickyAccentColor('#D97706');
-      setStickyFontSize(10);
+      const boxW = 165;
+      const boxH = 76;
+      const placedX = Math.max(12, Math.min(pageSize.width - boxW - 12, pt.x));
+      const placedY = Math.max(12, Math.min(pageSize.height - boxH - 12, pt.y));
+      const tip = computeDefaultStickyTip(
+        placedX,
+        placedY,
+        boxW,
+        boxH,
+        'top-left',
+        44,
+        pageSize.width,
+        pageSize.height
+      );
+      const newId = nextElementId('sticky');
+      beginTransaction('Add sticky note');
+      updateStateLive((prev) => ({
+        ...prev,
+        annotations: [
+          ...prev.annotations,
+          {
+            id: newId,
+            pageNumber,
+            kind: 'sticky',
+            x: placedX,
+            y: placedY,
+            width: boxW,
+            height: boxH,
+            color: '#D97706',
+            fillColor: '#FEF3C7',
+            fontSize: 10,
+            comment: '',
+            stickyArrow: 'top-left',
+            stickyTipX: tip.tipX,
+            stickyTipY: tip.tipY,
+            zIndex: getNextTopZIndex(prev, pageNumber),
+          },
+        ],
+      }));
+      setSelectedElement({ kind: 'annotation', id: newId });
+      setPropertiesTab('objects');
+      setInlineEditTarget({ kind: 'sticky', id: newId, isNew: true });
+      setTimeout(() => inlineInputRef.current?.focus(), 0);
       return;
     }
 
@@ -1748,6 +2038,39 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       return;
     }
 
+    // Stylus barrel button opens quick radial palette immediately
+    if (
+      e.pointerType === 'pen' &&
+      ((e.buttons & 32) === 32 || e.button === 5 || e.button === 2)
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      setRadialMenu({ open: true, x: e.clientX, y: e.clientY });
+      return;
+    }
+
+    // Long-press on touch/stylus when tapping empty background opens radial palette
+    if (radialHoldTimerRef.current) {
+      clearTimeout(radialHoldTimerRef.current);
+      radialHoldTimerRef.current = null;
+    }
+    if (
+      e.target === overlayRef.current &&
+      (e.pointerType === 'touch' || e.pointerType === 'pen') &&
+      (activeTool === 'select' || activeTool === 'editText')
+    ) {
+      const cx = e.clientX;
+      const cy = e.clientY;
+      radialHoldOriginRef.current = { x: cx, y: cy };
+      radialHoldTimerRef.current = setTimeout(() => {
+        radialHoldTimerRef.current = null;
+        setMarqueeBox(null);
+        marqueeBoxRef.current = null;
+        dragStartRef.current = null;
+        setRadialMenu({ open: true, x: cx, y: cy });
+      }, 520);
+    }
+
     if (activeTool === 'whiteout' && eyedropperActive) {
       e.preventDefault();
       e.stopPropagation();
@@ -1780,7 +2103,8 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       e.preventDefault();
       e.stopPropagation();
       setSelectedElements([]);
-      const pt = toUnscaledCoords(e.clientX, e.clientY);
+      const rawPt = toUnscaledCoords(e.clientX, e.clientY);
+      const pt = gridSnap ? snapPointToGrid(rawPt, 14.1732) : rawPt;
       tryCapturePointer(e.currentTarget, e.pointerId);
       dragStartRef.current = pt;
       const initialBox = { x: pt.x, y: pt.y, w: 0, h: 0 };
@@ -1802,10 +2126,19 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     }
 
     if (!isDragStrokeTool) return;
+    if (
+      stylusPalmRejection &&
+      (activeTool === 'draw' || activeTool === 'highlight' || activeTool === 'underline' || activeTool === 'strike') &&
+      e.pointerType === 'touch'
+    ) {
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
     setSelectedElements([]);
-    const pt = toUnscaledCoords(e.clientX, e.clientY);
+    const rawPt = toUnscaledCoords(e.clientX, e.clientY);
+    const pt =
+      gridSnap && activeTool !== 'draw' ? snapPointToGrid(rawPt, 14.1732) : rawPt;
 
     tryCapturePointer(e.currentTarget, e.pointerId);
     dragStartRef.current = pt;
@@ -1821,6 +2154,52 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
   };
 
   const handleOverlayPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (radialHoldTimerRef.current && radialHoldOriginRef.current) {
+      const dist = Math.hypot(
+        e.clientX - radialHoldOriginRef.current.x,
+        e.clientY - radialHoldOriginRef.current.y
+      );
+      if (dist > 8) {
+        clearTimeout(radialHoldTimerRef.current);
+        radialHoldTimerRef.current = null;
+      }
+    }
+
+    if (overlayRef.current) {
+      const hoverPt = toUnscaledCoords(e.clientX, e.clientY);
+      const cal = doc.measurementCalibration?.unitsPerPdfPoint;
+      const ux = pdfPointsToUnit(hoverPt.x, measureUnit, cal);
+      const uy = pdfPointsToUnit(hoverPt.y, measureUnit, cal);
+      const key = `${ux.toFixed(1)},${uy.toFixed(1)},${measureUnit}`;
+      if (key !== lastCursorKeyRef.current) {
+        lastCursorKeyRef.current = key;
+        setCursorUnitPos({ x: ux, y: uy, unit: measureUnit });
+      }
+    }
+    if (cropDragHandle) {
+      pointerMovedRef.current = true;
+      const dxPt = (e.clientX - cropDragHandle.startClientX) / scale;
+      const dyPt = (e.clientY - cropDragHandle.startClientY) / scale;
+      const { side, origInsets, imgW, imgH } = cropDragHandle;
+      setCropInsets(() => {
+        const next = { ...origInsets };
+        if (side === 'left') {
+          const maxLeft = Math.max(0, 88 - origInsets.right);
+          next.left = Math.round(Math.max(0, Math.min(maxLeft, origInsets.left + (dxPt / Math.max(1, imgW)) * 100)));
+        } else if (side === 'right') {
+          const maxRight = Math.max(0, 88 - origInsets.left);
+          next.right = Math.round(Math.max(0, Math.min(maxRight, origInsets.right - (dxPt / Math.max(1, imgW)) * 100)));
+        } else if (side === 'top') {
+          const maxTop = Math.max(0, 88 - origInsets.bottom);
+          next.top = Math.round(Math.max(0, Math.min(maxTop, origInsets.top + (dyPt / Math.max(1, imgH)) * 100)));
+        } else if (side === 'bottom') {
+          const maxBottom = Math.max(0, 88 - origInsets.top);
+          next.bottom = Math.round(Math.max(0, Math.min(maxBottom, origInsets.bottom - (dyPt / Math.max(1, imgH)) * 100)));
+        }
+        return next;
+      });
+      return;
+    }
     if (draggingStickyTip) {
       pointerMovedRef.current = true;
       const pt = toUnscaledCoords(e.clientX, e.clientY);
@@ -2155,6 +2534,11 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       let gx: number | undefined;
       let gy: number | undefined;
       if (canSnap && itemW > 0 && pointerMovedRef.current) {
+        if (gridSnap) {
+          const snapped = snapPointToGrid({ x: nx, y: ny }, 14.1732);
+          nx = snapped.x;
+          ny = snapped.y;
+        }
         const cx = nx + itemW / 2;
         const pageCx = pageSize.width / 2;
         if (Math.abs(cx - pageCx) <= 4.5) {
@@ -2285,6 +2669,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       return;
     }
     if (activeTool === 'draw') {
+      if (stylusPalmRejection && e.pointerType === 'touch') return;
       const nativeEvt = e.nativeEvent as PointerEvent & { getCoalescedEvents?: () => PointerEvent[] };
       const coalesced = typeof nativeEvt.getCoalescedEvents === 'function' ? nativeEvt.getCoalescedEvents() : null;
       const events = coalesced && coalesced.length > 0 ? coalesced : [e.nativeEvent];
@@ -2303,9 +2688,13 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         setLiveFreehand(nextPts);
       }
     } else {
-      const pt = toUnscaledCoords(e.clientX, e.clientY);
+      const rawPt = toUnscaledCoords(e.clientX, e.clientY);
       const sx = dragStartRef.current.x;
       const sy = dragStartRef.current.y;
+      let pt = gridSnap ? snapPointToGrid(rawPt, 14.1732) : rawPt;
+      if (activeTool === 'arrow' && (orthoSnap || e.shiftKey)) {
+        pt = snapPointToOrtho({ x: sx, y: sy }, pt);
+      }
       let box: { x: number; y: number; w: number; h: number };
       if (activeTool === 'arrow') {
         box = { x: sx, y: sy, w: pt.x - sx, h: pt.y - sy };
@@ -2338,6 +2727,11 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
   };
 
   const handleOverlayPointerCancel = () => {
+    if (radialHoldTimerRef.current) {
+      clearTimeout(radialHoldTimerRef.current);
+      radialHoldTimerRef.current = null;
+    }
+    setCropDragHandle(null);
     setDraggingStickyTip(null);
     setResizingTextBox(null);
     setResizingImage(null);
@@ -2360,6 +2754,10 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
   };
 
   const handleOverlayPointerUp = (e?: React.PointerEvent<HTMLDivElement>) => {
+    if (radialHoldTimerRef.current) {
+      clearTimeout(radialHoldTimerRef.current);
+      radialHoldTimerRef.current = null;
+    }
     setSnapGuides(null);
     if (pendingRunDragRef.current) {
       const pending = pendingRunDragRef.current;
@@ -2389,6 +2787,11 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
           setSelectedRepId(dr.repId);
         }
       }
+      return;
+    }
+    if (cropDragHandle) {
+      lastGestureEndTsRef.current = performance.now();
+      setCropDragHandle(null);
       return;
     }
     if (draggingStickyTip) {
@@ -2465,11 +2868,11 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
             return;
           }
           setSelectedElement({ kind: item.kind, id: item.id });
-          // Tap once to select & reveal resize/editing controls; tap again (already selected) to open quick editor
+          // Tap once to select & reveal resize/editing controls; tap again (already selected) to edit in place
           if (item.wasSelectedBeforeDown) {
             if (item.kind === 'image') {
-              beginTransaction('Adjust image');
-              setShowImageAdjustModal(true);
+              setPropertiesTab('objects');
+              setShowPropertiesPanel(true);
             } else if (item.kind === 'textBox') {
               const tb = stateRef.current.addedTexts.find((x) => x.id === item.id);
               if (tb) openEditAddedTextBox(tb);
@@ -2478,6 +2881,10 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
               if (ann?.kind === 'sticky') openEditStickyNote(ann);
               else if (ann?.kind === 'stamp') openEditStamp(ann);
               else if (ann?.kind === 'formField') openEditFormField(ann);
+              else if (ann) {
+                setPropertiesTab('objects');
+                setShowPropertiesPanel(true);
+              }
             }
           }
         }
@@ -2563,10 +2970,22 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
 
     if (activeTool === 'draw' && finalPts.length >= 1) {
       lastGestureEndTsRef.current = performance.now();
-      const strokePts =
+      const rawPts =
         finalPts.length === 1
           ? [finalPts[0], { x: finalPts[0].x + 0.5, y: finalPts[0].y + 0.5 }]
           : finalPts;
+      // Midpoint smoothing pass for crisp stylus/mouse curves
+      const strokePts =
+        rawPts.length >= 3
+          ? rawPts.map((p, idx, arr) =>
+              idx === 0 || idx === arr.length - 1
+                ? p
+                : {
+                    x: (arr[idx - 1].x + p.x * 2 + arr[idx + 1].x) / 4,
+                    y: (arr[idx - 1].y + p.y * 2 + arr[idx + 1].y) / 4,
+                  }
+            )
+          : rawPts;
       commitState((prev) => ({
         ...prev,
         annotations: [
@@ -2744,6 +3163,9 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     const existing = stateRef.current.replacements.find((r) => r.runId === run.id);
     const originX = existing?.maskX ?? run.x;
     const originY = existing?.maskY ?? run.y;
+    setInlineEditTarget(null);
+    setCroppingImageId(null);
+    setPropertiesTab('text');
     setEditingRun(run);
     setRunDraft({
       text: existing ? existing.newText : run.str,
@@ -2759,6 +3181,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       dx: existing ? Math.round(existing.x - originX) : 0,
       dy: existing ? Math.round(existing.y - originY) : 0,
     });
+    setTimeout(() => runTextareaRef.current?.focus(), 0);
   };
 
   const handleOpenTextRunEditorWithPainter = (run: ExtractedTextRun) => {
@@ -3196,6 +3619,9 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     selectedElement?.kind === 'annotation'
       ? pageAnnotations.find((an) => an.id === selectedElement.id)
       : undefined;
+  const selectedRep = selectedRepId
+    ? pageReplacements.find((r) => r.id === selectedRepId)
+    : undefined;
 
   const toolsList: Array<{ id: EditorTool; label: string; category: 'core' | 'draw' | 'markup' | 'shapes' | 'insert'; icon: React.ReactNode }> = [
     { id: 'select', label: t.editor.tools.select, category: 'core', icon: <MousePointer2 className="w-4 h-4" /> },
@@ -3226,7 +3652,29 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     setScale(next);
   };
 
+  const handleFitPage = () => {
+    const sc = canvasScrollRef.current;
+    const availW = sc ? Math.max(240, sc.clientWidth - 36) : 595;
+    const availH = sc ? Math.max(240, sc.clientHeight - 36) : 842;
+    const sW = availW / Math.max(100, pageSize.width);
+    const sH = availH / Math.max(100, pageSize.height);
+    const next = Math.max(0.4, Math.min(2.5, Number(Math.min(sW, sH).toFixed(2))));
+    setScale(next);
+  };
+
   useEffect(() => {
+    if (selectedElement?.kind === 'textBox') {
+      setPropertiesTab('text');
+    } else if (selectedElement?.kind === 'image' || selectedElement?.kind === 'annotation') {
+      setPropertiesTab('objects');
+    }
+  }, [selectedElement?.id, selectedElement?.kind]);
+
+  useEffect(() => {
+    const cadScaleLabel = doc.measurementCalibration?.unitsPerPdfPoint
+      ? `Cal · ${doc.measurementCalibration.unit}`
+      : `1:1 · ${measureUnit}`;
+    const reportedTool = activeTool === 'editText' ? 'selectText' : activeTool;
     emitWorkspaceTelemetry({
       currentPage: pageNumber,
       pageCount: doc.pageCount,
@@ -3235,19 +3683,48 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       readingMode: 'normal',
       pageWidthPt: pageSize.width,
       pageHeightPt: pageSize.height,
+      fileSizeBytes: doc.sizeBytes,
       hasUnsavedChanges,
+      canUndo,
+      canRedo,
+      activeTool: reportedTool,
+      selectionCount: selectedElements.length,
+      leftRailOpen: showPagesPanel,
+      rightPaneOpen: showPropertiesPanel,
+      showRulers,
+      showGrid,
+      orthoSnap,
+      cadScaleLabel,
+      cursorUnitPos,
     });
   }, [
     pageNumber,
     doc.pageCount,
+    doc.sizeBytes,
+    doc.measurementCalibration,
+    measureUnit,
     scale,
     pageSize.width,
     pageSize.height,
     hasUnsavedChanges,
+    canUndo,
+    canRedo,
+    activeTool,
+    selectedElements.length,
+    showPagesPanel,
+    showPropertiesPanel,
+    showRulers,
+    showGrid,
+    orthoSnap,
+    cursorUnitPos,
   ]);
 
+  const alignSelectedElementsRef = useRef<
+    (dir: 'left' | 'center' | 'right' | 'top' | 'middle' | 'bottom') => void
+  >(() => {});
+
   const editorCommandRef = useRef<
-    (cmd: WorkspaceCommandType, payload?: { scale?: number }) => void
+    (cmd: WorkspaceCommandType, payload?: WorkspaceCommandPayload) => void
   >(() => {});
   editorCommandRef.current = (cmd, payload) => {
     switch (cmd) {
@@ -3265,6 +3742,22 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       case 'fitWidth':
         handleFitWidth();
         break;
+      case 'fitPage':
+        handleFitPage();
+        break;
+      case 'prevPage':
+        setPageNumber((p) => Math.max(1, p - 1));
+        break;
+      case 'nextPage':
+        setPageNumber((p) => Math.min(doc.pageCount, p + 1));
+        break;
+      case 'jumpPage': {
+        const targetPage = payload?.page ?? payload?.pageNumber;
+        if (typeof targetPage === 'number' && !Number.isNaN(targetPage)) {
+          setPageNumber(Math.max(1, Math.min(doc.pageCount, Math.round(targetPage))));
+        }
+        break;
+      }
       case 'saveVersion':
         void handleSave('version');
         break;
@@ -3277,9 +3770,118 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       case 'redo':
         handleRedo();
         break;
+      case 'search':
+      case 'findReplace':
+        setShowFindModal(true);
+        break;
+      case 'toggleLeftRail':
+        setShowPagesPanel((v) => !v);
+        break;
+      case 'toggleRightRail':
+        setShowPropertiesPanel((v) => !v);
+        break;
+      case 'openInfoTab':
+        setShowPropertiesPanel(true);
+        break;
+      case 'toggleRulers': {
+        const nextR = !showRulers;
+        setShowRulers(nextR);
+        onUpdateSettings?.({ showRulers: nextR });
+        break;
+      }
+      case 'toggleGrid': {
+        const nextG = !showGrid;
+        setShowGrid(nextG);
+        onUpdateSettings?.({ showGrid: nextG });
+        break;
+      }
+      case 'toggleOrthoSnap': {
+        const nextO = !orthoSnap;
+        setOrthoSnap(nextO);
+        onUpdateSettings?.({ orthoSnap: nextO });
+        break;
+      }
+      case 'openLayersTab':
+        setShowToolGrid(false);
+        setShowLayerPanel(true);
+        break;
       case 'openProperties':
         window.dispatchEvent(new CustomEvent('pm-open-properties'));
         break;
+      case 'openImagePicker':
+        openImagePicker();
+        break;
+      case 'openSignatureModal':
+        setActiveTool('signature');
+        setShowSigModal(true);
+        break;
+      case 'ocrCurrentPage':
+        void handleScanMissingTextOcr();
+        break;
+      case 'toggleMultiSelect':
+        setMultiSelectMode((v) => !v);
+        setActiveTool('select');
+        break;
+      case 'selectAllOnPage':
+        selectAllOnCurrentPage();
+        break;
+      case 'alignSelected':
+        alignSelectedElementsRef.current(payload?.align || 'left');
+        break;
+      case 'arrangeSelected':
+        applyLayerAction(payload?.arrange || 'front');
+        break;
+      case 'groupSelected':
+        groupSelectedElements();
+        break;
+      case 'ungroupSelected':
+        ungroupSelectedElements();
+        break;
+      case 'setEditorTool': {
+        const rawTool = payload?.tool || 'select';
+        setEyedropperActive(false);
+        if (rawTool === 'addImage') {
+          openImagePicker();
+          break;
+        }
+        if (rawTool === 'line') {
+          setArrowStyle('line');
+          setActiveTool('arrow');
+          setPropertiesTab('objects');
+          break;
+        }
+        if (rawTool === 'arrow') {
+          setArrowStyle('single');
+          setActiveTool('arrow');
+          setPropertiesTab('objects');
+          break;
+        }
+        if (rawTool === 'formField') {
+          if (payload?.formFieldType) setFormFieldType(payload.formFieldType);
+          setActiveTool('formField');
+          setPropertiesTab('objects');
+          break;
+        }
+        if (rawTool === 'signature') {
+          setActiveTool('signature');
+          if (!pendingSig) setShowSigModal(true);
+          else flashStatus(t.editor.tapToPlaceSig, 2200);
+          break;
+        }
+        if (rawTool === 'highlight' && activeColor === '#2563EB') {
+          setActiveColor('#FACC15');
+        }
+        if (rawTool === 'editText' || rawTool === 'addText') {
+          setPropertiesTab('text');
+        } else if (rawTool !== 'select' && rawTool !== 'pan') {
+          setPropertiesTab('objects');
+        }
+        if (rawTool === 'addText') flashStatus(t.editor.tapToPlaceText, 2000);
+        else if (rawTool === 'sticky') flashStatus(t.editor.tapToPlaceSticky, 2000);
+        else if (rawTool === 'stamp') flashStatus(t.editor.tapToPlaceStamp, 2000);
+        setActiveTool(rawTool as EditorTool);
+        break;
+      }
     }
   };
 
@@ -4140,6 +4742,101 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
     }
   };
 
+  const alignSelectedElements = (dir: 'left' | 'center' | 'right' | 'top' | 'middle' | 'bottom') => {
+    const cur = stateRef.current;
+    const targets: Array<{
+      kind: SelectedElementRef['kind'];
+      id: string;
+      bounds: { x: number; y: number; w: number; h: number };
+    }> = [];
+    for (const s of selectedElements) {
+      const item =
+        s.kind === 'image'
+          ? cur.addedImages.find((x) => x.id === s.id)
+          : s.kind === 'textBox'
+          ? cur.addedTexts.find((x) => x.id === s.id)
+          : cur.annotations.find((x) => x.id === s.id);
+      if (!item || item.locked || item.visible === false || item.pageNumber !== pageNumber) continue;
+      targets.push({ kind: s.kind, id: s.id, bounds: getElementBounds(s.kind, item) });
+    }
+    if (targets.length === 0) {
+      flashStatus(
+        language === 'bn' ? 'অ্যালাইন করতে অবজেক্ট নির্বাচন করুন' : 'Select object(s) first to align',
+        2000
+      );
+      return;
+    }
+
+    let refX = 0;
+    let refY = 0;
+    let refW = pageSize.width;
+    let refH = pageSize.height;
+    if (targets.length > 1) {
+      const minX = Math.min(...targets.map((t) => t.bounds.x));
+      const minY = Math.min(...targets.map((t) => t.bounds.y));
+      const maxX = Math.max(...targets.map((t) => t.bounds.x + t.bounds.w));
+      const maxY = Math.max(...targets.map((t) => t.bounds.y + t.bounds.h));
+      refX = minX;
+      refY = minY;
+      refW = Math.max(1, maxX - minX);
+      refH = Math.max(1, maxY - minY);
+    }
+
+    const deltas = new Map<string, { dx: number; dy: number }>();
+    for (const item of targets) {
+      let dx = 0;
+      let dy = 0;
+      if (dir === 'left') dx = refX - item.bounds.x;
+      else if (dir === 'center') dx = refX + (refW - item.bounds.w) / 2 - item.bounds.x;
+      else if (dir === 'right') dx = refX + refW - item.bounds.w - item.bounds.x;
+      else if (dir === 'top') dy = refY - item.bounds.y;
+      else if (dir === 'middle') dy = refY + (refH - item.bounds.h) / 2 - item.bounds.y;
+      else if (dir === 'bottom') dy = refY + refH - item.bounds.h - item.bounds.y;
+      deltas.set(`${item.kind}:${item.id}`, { dx, dy });
+    }
+
+    commitState((prev) => ({
+      ...prev,
+      addedImages: prev.addedImages.map((im) => {
+        const d = deltas.get(`image:${im.id}`);
+        if (!d) return im;
+        return {
+          ...im,
+          x: Math.max(0, Math.min(pageSize.width - 10, Math.round((im.x + d.dx) * 10) / 10)),
+          y: Math.max(0, Math.min(pageSize.height - 10, Math.round((im.y + d.dy) * 10) / 10)),
+        };
+      }),
+      addedTexts: prev.addedTexts.map((tb) => {
+        const d = deltas.get(`textBox:${tb.id}`);
+        if (!d) return tb;
+        return {
+          ...tb,
+          x: Math.max(0, Math.min(pageSize.width - 10, Math.round((tb.x + d.dx) * 10) / 10)),
+          y: Math.max(0, Math.min(pageSize.height - 10, Math.round((tb.y + d.dy) * 10) / 10)),
+        };
+      }),
+      annotations: prev.annotations.map((an) => {
+        const d = deltas.get(`annotation:${an.id}`);
+        if (!d) return an;
+        if (an.kind === 'freehand' && an.points) {
+          return {
+            ...an,
+            points: an.points.map((pt) => ({ x: pt.x + d.dx, y: pt.y + d.dy })),
+          };
+        }
+        return {
+          ...an,
+          x: Math.max(0, Math.min(pageSize.width - 8, an.x + d.dx)),
+          y: Math.max(0, Math.min(pageSize.height - 8, an.y + d.dy)),
+          ...(an.kind === 'sticky' && an.stickyTipX !== undefined && an.stickyTipY !== undefined
+            ? { stickyTipX: an.stickyTipX + d.dx, stickyTipY: an.stickyTipY + d.dy }
+            : {}),
+        };
+      }),
+    }), `Align ${dir}`);
+  };
+  alignSelectedElementsRef.current = alignSelectedElements;
+
   const batchChangeColor = (color: string) => {
     if (selectedElements.length === 0) return;
     const tbIds = new Set(selectedElements.filter((s) => s.kind === 'textBox').map((s) => s.id));
@@ -4284,20 +4981,29 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
       style={{ touchAction: 'pan-x pan-y' }}
       className="fixed inset-x-0 bottom-[var(--pm-desktop-bottom,0px)] top-[var(--pm-desktop-top,0px)] z-40 flex flex-col bg-[#E2E8F0] dark:bg-[#0D1118]"
     >
-      {/* Header */}
-      <header className="flex items-center justify-between gap-2 px-3 py-2 md:py-1 md:h-[40px] bg-white dark:bg-[#171B24] border-b border-slate-200 dark:border-[#272F3D] shrink-0">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <button
-            onClick={handleRequestClose}
-            aria-label="Back"
-            className="min-h-[44px] min-w-[44px] md:min-h-[32px] md:min-w-[32px] flex items-center justify-center rounded-xl md:rounded-[5px] hover:bg-slate-100 dark:hover:bg-white/10"
-          >
-            <ArrowLeft className="w-5 h-5 md:w-4 md:h-4" />
-          </button>
-          <div className="min-w-0 md:flex md:items-center md:gap-2.5">
-            <h1 className="text-sm md:text-[13px] font-bold text-[#142B4A] dark:text-white truncate">
-              {t.editor.title}
-            </h1>
+      {/* Mobile & Tablet Slim Header (hidden in Windows Desktop Mode where 10-Tab Ribbon owns actions) */}
+      {!isDesktopMode && (
+        <header className="flex items-center justify-between gap-2 px-2.5 h-[40px] bg-white dark:bg-[#141A24] border-b border-slate-200 dark:border-[#242C3D] shrink-0">
+          <div className="flex items-center gap-1 min-w-0">
+            <button
+              onClick={handleRequestClose}
+              aria-label="Back"
+              className="h-8 w-8 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-white/10"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowPagesPanel((v) => !v)}
+              aria-label="Toggle Pages"
+              className={`h-8 w-8 flex items-center justify-center rounded-lg ${
+                showPagesPanel
+                  ? 'bg-[#4F46E5] text-white'
+                  : 'hover:bg-slate-100 dark:hover:bg-white/10 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <PanelLeft className="w-4 h-4" />
+            </button>
             <div className="relative">
               <button
                 type="button"
@@ -4305,9 +5011,9 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                   setPageJumpInput(String(pageNumber));
                   setShowPageJump((v) => !v);
                 }}
-                className="text-[11px] font-mono-nums text-slate-600 dark:text-slate-300 hover:text-[#2563EB] flex items-center gap-1 px-1.5 py-0.5 rounded-md md:rounded-[4px] bg-slate-100 dark:bg-[#10141C] border border-transparent md:border-slate-200 md:dark:border-[#2C3546]"
+                className="text-[11px] font-mono-nums text-slate-600 dark:text-slate-300 px-2 py-0.5 rounded bg-slate-100 dark:bg-[#10141C] border border-slate-200 dark:border-[#2C3546]"
               >
-                <span>{t.viewer.page} {pageNumber}/{doc.pageCount}</span>
+                {pageNumber}/{doc.pageCount}
               </button>
               {showPageJump && (
                 <form
@@ -4333,7 +5039,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                   <button
                     type="submit"
                     aria-label="Go to page"
-                    className="h-8 px-2.5 rounded-lg bg-[#2563EB] text-white text-xs font-semibold flex items-center justify-center"
+                    className="h-8 px-2.5 rounded-lg bg-[#4F46E5] text-white text-xs font-semibold flex items-center justify-center"
                   >
                     <Check className="w-3.5 h-3.5" />
                   </button>
@@ -4341,73 +5047,50 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
               )}
             </div>
           </div>
-        </div>
 
-        <div className="flex items-center gap-1 shrink-0">
-          <button
-            onClick={handleUndo}
-            disabled={!canUndo}
-            aria-label={`${t.editor.undo} (${undoCount})`}
-            title={`${t.editor.undo}${undoCount > 0 ? ` (${undoCount})` : ''}`}
-            className="min-h-[42px] md:min-h-[30px] px-2 flex items-center justify-center gap-0.5 rounded-xl md:rounded-[5px] disabled:opacity-30 hover:bg-slate-100 dark:hover:bg-white/10"
-          >
-            <Undo2 className="w-4 h-4" />
-            {undoCount > 0 && (
-              <span className="text-[10px] font-mono-nums font-bold text-slate-500 dark:text-slate-400">
-                {undoCount}
-              </span>
-            )}
-          </button>
-          <button
-            onClick={handleRedo}
-            disabled={!canRedo}
-            aria-label={`${t.editor.redo} (${redoCount})`}
-            title={`${t.editor.redo}${redoCount > 0 ? ` (${redoCount})` : ''}`}
-            className="min-h-[42px] md:min-h-[30px] px-2 flex items-center justify-center gap-0.5 rounded-xl md:rounded-[5px] disabled:opacity-30 hover:bg-slate-100 dark:hover:bg-white/10"
-          >
-            <Redo2 className="w-4 h-4" />
-            {redoCount > 0 && (
-              <span className="text-[10px] font-mono-nums font-bold text-slate-500 dark:text-slate-400">
-                {redoCount}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowFindModal(true)}
-            title={language === 'bn' ? 'খুঁজুন, বদলান ও গোপন করুন (Ctrl+H)' : 'Find, Replace & Pattern Redact (Ctrl+H)'}
-            aria-label={language === 'bn' ? 'খুঁজুন ও বদলান' : 'Find and Replace'}
-            className={`min-h-[42px] md:min-h-[30px] px-2.5 rounded-xl md:rounded-[5px] border text-xs font-semibold flex items-center gap-1 ${
-              showFindModal
-                ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                : 'bg-slate-100 dark:bg-[#1E2430] border-transparent md:border-slate-200 md:dark:border-[#2C3546] text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-white/10'
-            }`}
-          >
-            <Search className="w-3.5 h-3.5" />
-            <span className="hidden lg:inline">{language === 'bn' ? 'খুঁজুন' : 'Find'}</span>
-          </button>
-          <button
-            onClick={() => handleSave('download')}
-            disabled={saving}
-            aria-label={t.editor.exportPdf}
-            className="min-h-[42px] md:min-h-[30px] px-3 rounded-xl md:rounded-[5px] bg-slate-100 dark:bg-[#1E2430] border border-transparent md:border-slate-200 md:dark:border-[#2C3546] text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">{t.editor.exportPdf}</span>
-          </button>
-          <button
-            onClick={() => handleSave('version')}
-            disabled={saving}
-            className="min-h-[42px] md:min-h-[30px] px-3.5 rounded-xl md:rounded-[5px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold flex items-center gap-1.5"
-          >
-            <Save className="w-3.5 h-3.5" />
-            <span>{saving ? t.editor.saving : t.editor.save}</span>
-          </button>
-        </div>
-      </header>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              onClick={handleUndo}
+              disabled={!canUndo}
+              aria-label={`${t.editor.undo} (${undoCount})`}
+              className="h-8 px-1.5 flex items-center justify-center gap-0.5 rounded-lg disabled:opacity-30 hover:bg-slate-100 dark:hover:bg-white/10"
+            >
+              <Undo2 className="w-4 h-4" />
+            </button>
+            <button
+              onClick={handleRedo}
+              disabled={!canRedo}
+              aria-label={`${t.editor.redo} (${redoCount})`}
+              className="h-8 px-1.5 flex items-center justify-center gap-0.5 rounded-lg disabled:opacity-30 hover:bg-slate-100 dark:hover:bg-white/10"
+            >
+              <Redo2 className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowPropertiesPanel((v) => !v)}
+              aria-label="Toggle Properties"
+              className={`h-8 w-8 flex items-center justify-center rounded-lg ${
+                showPropertiesPanel
+                  ? 'bg-[#4F46E5] text-white'
+                  : 'hover:bg-slate-100 dark:hover:bg-white/10 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <PanelRight className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => handleSave('version')}
+              disabled={saving}
+              className="h-8 px-2.5 rounded-lg bg-[#4F46E5] text-white text-xs font-semibold flex items-center gap-1"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>{saving ? t.editor.saving : t.editor.save}</span>
+            </button>
+          </div>
+        </header>
+      )}
 
-      {/* Diagnostic Banner & Zoom */}
-      <div className="px-3 py-1.5 md:py-1 bg-[#F8FAFC] dark:bg-[#141821] border-b border-slate-200 dark:border-[#272F3D] flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+      {/* Compact Diagnostic & Precision Notice Strip */}
+      <div className="px-3 py-1 bg-[#F8FAFC] dark:bg-[#121722] border-b border-slate-200 dark:border-[#242C3D] flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300 shrink-0">
         <span className="truncate font-medium flex items-center gap-2">
           {formatPainterActive && copiedTextFormat ? (
             <>
@@ -4426,11 +5109,11 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
               </button>
             </>
           ) : statusMessage ? (
-            <span className="font-semibold text-[#2563EB]">{statusMessage}</span>
+            <span className="font-semibold text-[#4F46E5] dark:text-indigo-400">{statusMessage}</span>
           ) : eyedropperActive ? (
-            <span className="font-semibold text-[#2563EB]">{t.editor.pickFromPageHint}</span>
+            <span className="font-semibold text-[#4F46E5] dark:text-indigo-400">{t.editor.pickFromPageHint}</span>
           ) : hasMultiSelection ? (
-            <span className="font-semibold text-[#2563EB]">
+            <span className="font-semibold text-[#4F46E5] dark:text-indigo-400">
               {selectedElements.length} {t.editor.selectedCount}
             </span>
           ) : selectedElement ? (
@@ -4444,36 +5127,179 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            onClick={handleFitWidth}
-            title={t.editor.fitWidth}
-            className="h-7 px-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-semibold"
+            onClick={() => setShowPagesPanel((v) => !v)}
+            className={`hidden md:inline-flex h-6 px-2 rounded border text-[10px] font-semibold items-center gap-1 ${
+              showPagesPanel
+                ? 'bg-[#4F46E5]/15 text-indigo-700 dark:text-indigo-300 border-[#4F46E5]/40'
+                : 'border-slate-300 dark:border-[#2C3546] hover:bg-slate-200/60 dark:hover:bg-white/10'
+            }`}
           >
-            {t.editor.fitWidth}
+            <PanelLeft className="w-3 h-3" />
+            <span>{language === 'bn' ? 'পৃষ্ঠা' : 'Pages'}</span>
           </button>
           <button
             type="button"
-            onClick={() => setScale((s) => Math.max(0.4, Number((s - 0.15).toFixed(2))))}
-            aria-label="Zoom out PDF"
-            className="h-7 w-7 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center"
+            onClick={() => setShowPropertiesPanel((v) => !v)}
+            className={`hidden md:inline-flex h-6 px-2 rounded border text-[10px] font-semibold items-center gap-1 ${
+              showPropertiesPanel
+                ? 'bg-[#4F46E5]/15 text-indigo-700 dark:text-indigo-300 border-[#4F46E5]/40'
+                : 'border-slate-300 dark:border-[#2C3546] hover:bg-slate-200/60 dark:hover:bg-white/10'
+            }`}
           >
-            <ZoomOut className="w-3.5 h-3.5" />
+            <PanelRight className="w-3 h-3" />
+            <span>{language === 'bn' ? 'প্রোপার্টিজ' : 'Properties'}</span>
           </button>
-          <span className="font-mono-nums text-[11px] min-w-[36px] text-center">
-            {Math.round(scale * 100)}%
-          </span>
-          <button
-            type="button"
-            onClick={() => setScale((s) => Math.min(4.0, Number((s + 0.15).toFixed(2))))}
-            aria-label="Zoom in PDF"
-            className="h-7 w-7 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center"
-          >
-            <ZoomIn className="w-3.5 h-3.5" />
-          </button>
+          {!isDesktopMode && (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setScale((s) => Math.max(0.4, Number((s - 0.15).toFixed(2))))}
+                aria-label="Zoom out PDF"
+                className="h-6 w-6 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center"
+              >
+                <ZoomOut className="w-3 h-3" />
+              </button>
+              <span className="font-mono-nums text-[10px] min-w-[32px] text-center">
+                {Math.round(scale * 100)}%
+              </span>
+              <button
+                type="button"
+                onClick={() => setScale((s) => Math.min(4.0, Number((s + 0.15).toFixed(2))))}
+                aria-label="Zoom in PDF"
+                className="h-6 w-6 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center"
+              >
+                <ZoomIn className="w-3 h-3" />
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
+      {/* 3-Column Studio Body: Left Pages Panel | Center Editable Canvas | Right Properties Inspector */}
+      <div className="flex-1 flex min-h-0 overflow-hidden relative">
+        {/* Left Column: Pages Thumbnail Panel */}
+        {showPagesPanel && (
+          <aside
+            className={`${
+              isDesktopMode
+                ? 'w-[172px] shrink-0 relative border-r'
+                : 'fixed left-0 top-[calc(var(--pm-desktop-top,0px)+40px)] bottom-[var(--pm-desktop-bottom,0px)] w-[210px] z-40 shadow-2xl border-r'
+            } flex flex-col bg-[#F1F5F9] dark:bg-[#141A24] border-slate-300 dark:border-[#242C3D]`}
+          >
+            <div className="h-[34px] px-2.5 flex items-center justify-between border-b border-slate-300/80 dark:border-[#242C3D] shrink-0">
+              <span className="text-[12px] font-semibold text-slate-800 dark:text-slate-100">
+                {language === 'bn' ? 'পৃষ্ঠাসমূহ' : 'Pages'}
+              </span>
+              <div className="flex items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateSettings?.({ panelDockSide: panelDockSide === 'left' ? 'right' : 'left' })
+                  }
+                  title={language === 'bn' ? 'ডক পজিশন' : 'Toggle Dock Pin'}
+                  className="p-1 rounded hover:bg-slate-200 dark:hover:bg-white/10 text-slate-500 dark:text-slate-400"
+                >
+                  <Pin className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowPagesPanel(false)}
+                  aria-label="Close pages panel"
+                  className="p-1 rounded hover:bg-slate-200 dark:hover:bg-white/10 text-slate-500 dark:text-slate-400"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="h-[30px] px-1.5 flex items-center justify-between gap-0.5 border-b border-slate-200 dark:border-[#222A3A] text-slate-600 dark:text-slate-300 shrink-0">
+              <button
+                type="button"
+                onClick={() => setPageNumber(1)}
+                disabled={pageNumber <= 1}
+                className="p-1 rounded hover:bg-slate-200 dark:hover:bg-white/10 disabled:opacity-30"
+                aria-label="First page"
+              >
+                <ChevronFirst className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setPageNumber((p) => Math.max(1, p - 1))}
+                disabled={pageNumber <= 1}
+                className="p-1 rounded hover:bg-slate-200 dark:hover:bg-white/10 disabled:opacity-30"
+                aria-label="Previous page"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <span className="text-[10px] font-mono-nums font-semibold">
+                {pageNumber}/{doc.pageCount}
+              </span>
+              <button
+                type="button"
+                onClick={() => setPageNumber((p) => Math.min(doc.pageCount, p + 1))}
+                disabled={pageNumber >= doc.pageCount}
+                className="p-1 rounded hover:bg-slate-200 dark:hover:bg-white/10 disabled:opacity-30"
+                aria-label="Next page"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setPageNumber(doc.pageCount)}
+                disabled={pageNumber >= doc.pageCount}
+                className="p-1 rounded hover:bg-slate-200 dark:hover:bg-white/10 disabled:opacity-30"
+                aria-label="Last page"
+              >
+                <ChevronLast className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-2.5 space-y-2.5">
+              {Array.from({ length: doc.pageCount }, (_, idx) => idx + 1).map((pNum) => {
+                const isActive = pNum === pageNumber;
+                const thumbUrl = pageThumbs[pNum];
+                return (
+                  <button
+                    key={pNum}
+                    type="button"
+                    onClick={() => setPageNumber(pNum)}
+                    className="w-full flex flex-col items-center gap-1 group text-center"
+                  >
+                    <div
+                      className={`w-[116px] min-h-[148px] rounded-md overflow-hidden border transition-all bg-white dark:bg-[#0D1118] flex items-center justify-center ${
+                        isActive
+                          ? 'border-[#4F46E5] ring-2 ring-[#4F46E5]/50 shadow-md'
+                          : 'border-slate-300 dark:border-[#2C3546] group-hover:border-[#4F46E5]/60'
+                      }`}
+                    >
+                      {thumbUrl ? (
+                        <img
+                          src={thumbUrl}
+                          alt={`Page ${pNum}`}
+                          className="w-full h-auto object-contain block"
+                        />
+                      ) : (
+                        <span className="text-[11px] font-mono-nums text-slate-400">{pNum}</span>
+                      )}
+                    </div>
+                    <span
+                      className={`text-[11px] font-mono-nums px-2 py-0.5 rounded ${
+                        isActive
+                          ? 'bg-[#4F46E5] text-white font-bold'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      {pNum}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </aside>
+        )}
+
       {/* Main Editable Page Canvas Area */}
-      <div className="relative flex-1 flex flex-col overflow-hidden">
+      <div className="relative flex-1 flex flex-col min-w-0 overflow-hidden">
         {zoomHud.active && (
           <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-50 px-3 py-1 rounded-xl bg-slate-900/85 text-white text-xs font-mono-nums font-bold shadow-lg backdrop-blur">
             {zoomHud.pct}%
@@ -4497,6 +5323,15 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
               className="relative bg-white shadow-xl rounded-md overflow-visible select-none shrink-0"
               style={{ width: pageSize.width * scale, height: pageSize.height * scale }}
             >
+              <PageRulersAndGridOverlay
+                pageWidthPt={pageSize.width}
+                pageHeightPt={pageSize.height}
+                scale={scale}
+                unit={measureUnit}
+                unitsPerPdfPoint={doc.measurementCalibration?.unitsPerPdfPoint}
+                showRulers={showRulers}
+                showGrid={showGrid}
+              />
               {/* Elements positioned BEHIND original PDF page content */}
               {visibleBehindPageItems.length > 0 && (
                 <div className="absolute inset-0 rounded-md overflow-hidden pointer-events-none z-[1]">
@@ -4943,6 +5778,11 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                 onPointerUp={handleOverlayPointerUp}
                 onPointerCancel={handleOverlayPointerCancel}
                 onPointerLeave={() => {
+                  setCursorUnitPos(null);
+                  if (radialHoldTimerRef.current) {
+                    clearTimeout(radialHoldTimerRef.current);
+                    radialHoldTimerRef.current = null;
+                  }
                   if (activeTool === 'eraser' && !erasingActiveRef.current) setEraserCursor(null);
                 }}
                 style={{
@@ -5144,6 +5984,143 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                     onPointerDownRun={handleRunPointerDown}
                   />
                 )}
+
+                {/* In-Place Canvas Editor for Native/OCR PDF Text Runs */}
+                {editingRun && (() => {
+                  const existingRep = pageReplacements.find((r) => r.runId === editingRun.id);
+                  const maskX = existingRep?.maskX ?? editingRun.x;
+                  const maskY = existingRep?.maskY ?? editingRun.y;
+                  const maskW = existingRep?.maskWidth ?? editingRun.width;
+                  const maskH = existingRep?.maskHeight ?? editingRun.height;
+                  const editLeft = Math.max(0, maskX + runDraft.dx) * scale;
+                  const editTop = Math.max(0, maskY + runDraft.dy) * scale;
+                  const placeAbove = editTop > 44;
+                  const lineCount = Math.max(1, runDraft.text.split('\n').length);
+                  return (
+                    <div
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => e.stopPropagation()}
+                      style={{
+                        left: editLeft,
+                        top: editTop,
+                        minWidth: Math.max(88, maskW * scale + 16),
+                        minHeight: Math.max(20, maskH * scale),
+                        zIndex: 4500,
+                      }}
+                      className="absolute"
+                    >
+                      {(runDraft.dx !== 0 || runDraft.dy !== 0) && (
+                        <div
+                          style={{
+                            left: (maskX - Math.max(0, maskX + runDraft.dx)) * scale,
+                            top: (maskY - Math.max(0, maskY + runDraft.dy)) * scale,
+                            width: Math.max(16, maskW * scale),
+                            height: Math.max(14, maskH * scale),
+                            backgroundColor: runDraft.backgroundColor || '#FFFFFF',
+                          }}
+                          className="pointer-events-none absolute rounded border border-dashed border-slate-400/70"
+                        />
+                      )}
+                      <textarea
+                        ref={runTextareaRef}
+                        rows={lineCount}
+                        lang={/[\u0980-\u09FF]/.test(runDraft.text) ? 'bn' : undefined}
+                        value={runDraft.text}
+                        onChange={(e) => setRunDraft((d) => ({ ...d, text: e.target.value }))}
+                        onKeyDown={(e) => {
+                          if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                            e.preventDefault();
+                            handleApplyRunReplacement(
+                              runDraft.text.trim().length === 0 && editingRun.str.trim().length > 0
+                            );
+                          }
+                        }}
+                        placeholder={t.editor.textPlaceholder}
+                        autoFocus
+                        style={{
+                          width: Math.max(96, maskW * scale + 28),
+                          minHeight: Math.max(22, maskH * scale + 4),
+                          fontSize: runDraft.fontSize * scale,
+                          fontFamily: getFontCssStack(runDraft.fontFamily),
+                          color: runDraft.color,
+                          backgroundColor: runDraft.backgroundColor || '#FFFFFF',
+                          fontWeight: runDraft.bold ? 700 : 400,
+                          fontStyle: runDraft.italic ? 'italic' : 'normal',
+                          textDecoration: runDraft.underline ? 'underline' : 'none',
+                          letterSpacing: `${(runDraft.letterSpacing || 0) * scale}px`,
+                          textAlign: runDraft.align,
+                          lineHeight: 1.35,
+                        }}
+                        className="block rounded px-1 py-0.5 ring-2 ring-[#4F46E5] shadow-lg outline-none resize overflow-hidden"
+                      />
+                      <div
+                        className={`absolute left-0 flex items-center gap-1 px-1.5 py-1 rounded-lg bg-[#142B4A] text-white text-[10px] font-semibold shadow-xl border border-white/15 whitespace-nowrap z-50 ${
+                          placeAbove ? '-top-8' : 'top-full mt-1.5'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleApplyRunReplacement(
+                              runDraft.text.trim().length === 0 && editingRun.str.trim().length > 0
+                            )
+                          }
+                          className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-0.5"
+                        >
+                          <Check className="w-3 h-3" />
+                          <span>{language === 'bn' ? 'সম্পন্ন' : 'Done'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPropertiesTab('text');
+                            setShowPropertiesPanel(true);
+                          }}
+                          className="px-1.5 py-0.5 rounded bg-white/15 hover:bg-white/25"
+                          title={language === 'bn' ? 'ফন্ট ও স্টাইল' : 'Style & Properties'}
+                        >
+                          {language === 'bn' ? 'স্টাইল' : 'Style'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRunDraft((d) => ({ ...d, backgroundColor: sampleCanvasBgHex(editingRun) }))
+                          }
+                          className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20"
+                          title={t.editor.autoSampleBg}
+                        >
+                          {language === 'bn' ? 'BG' : 'BG'}
+                        </button>
+                        {replacedRunIds.has(editingRun.id) && (
+                          <button
+                            type="button"
+                            onClick={handleRestoreRunOriginal}
+                            className="px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 hover:bg-amber-500/40"
+                            title={t.editor.restoreOriginal}
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleApplyRunReplacement(true)}
+                          className="px-1.5 py-0.5 rounded bg-rose-500/30 text-rose-200 hover:bg-rose-500/50"
+                          title={t.editor.deleteText}
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingRun(null)}
+                          className="px-1 py-0.5 rounded hover:bg-white/15 text-slate-300"
+                          title={t.files.cancel}
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Search Match Highlights for Current Page */}
                 {showFindModal &&
@@ -5470,14 +6447,28 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                       const tb = entry.item;
                       const isSel = isElementSelected('textBox', tb.id);
                       const isSingleSel = selectedElement?.kind === 'textBox' && selectedElement.id === tb.id;
+                      const isEditingInline =
+                        inlineEditTarget?.kind === 'textBox' && inlineEditTarget.id === tb.id;
                       const bgStyle =
                         tb.backgroundColor && tb.backgroundColor !== 'transparent'
                           ? tb.backgroundColor
+                          : isEditingInline
+                          ? 'rgba(255,255,255,0.92)'
                           : 'rgba(255,255,255,0.12)';
+                      const placeAbove = tb.y * scale > 40;
                       nodes.push(
                         <div
                           key={tb.id}
-                          onPointerDown={(e) => startElementPointerDown(e, 'textBox', tb.id, tb.x, tb.y)}
+                          onPointerDown={(e) => {
+                            if (isEditingInline) {
+                              e.stopPropagation();
+                              return;
+                            }
+                            startElementPointerDown(e, 'textBox', tb.id, tb.x, tb.y);
+                          }}
+                          onClick={(e) => {
+                            if (isEditingInline) e.stopPropagation();
+                          }}
                           style={{
                             left: tb.x * scale,
                             top: tb.y * scale,
@@ -5488,9 +6479,13 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                             fontFamily: getFontCssStack(tb.fontFamily),
                             color: tb.color,
                             backgroundColor: bgStyle,
-                            borderColor: isSel ? '#2563EB' : tb.borderColor || 'rgba(37,99,235,0.55)',
-                            borderStyle: tb.borderColor || isSel ? 'solid' : 'dashed',
-                            borderWidth: isSel ? 2 : 1,
+                            borderColor: isEditingInline
+                              ? '#4F46E5'
+                              : isSel
+                              ? '#2563EB'
+                              : tb.borderColor || 'rgba(37,99,235,0.55)',
+                            borderStyle: tb.borderColor || isSel || isEditingInline ? 'solid' : 'dashed',
+                            borderWidth: isSel || isEditingInline ? 2 : 1,
                             transform: tb.rotation ? `rotate(${tb.rotation}deg)` : undefined,
                             transformOrigin: 'center center',
                             fontWeight: tb.bold ? 700 : 400,
@@ -5498,17 +6493,109 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                             textDecoration: tb.underline ? 'underline' : 'none',
                             textAlign: tb.align,
                             letterSpacing: `${tb.letterSpacing * scale}px`,
-                            touchAction: 'none',
+                            touchAction: isEditingInline ? 'auto' : 'none',
                             pointerEvents: lockExistingElements || eyedropperActive || tb.locked ? 'none' : 'auto',
-                            zIndex: cssZ,
+                            zIndex: isEditingInline ? 4500 : cssZ,
                           }}
                           title="Drag to move · Tap again to edit text"
-                          className={`group absolute rounded whitespace-pre-wrap cursor-move ${
-                            isSel ? 'ring-2 ring-[#2563EB]/30' : ''
+                          className={`group absolute rounded whitespace-pre-wrap ${
+                            isEditingInline
+                              ? 'cursor-text ring-2 ring-[#4F46E5]/35 shadow-lg'
+                              : isSel
+                              ? 'cursor-move ring-2 ring-[#2563EB]/30'
+                              : 'cursor-move'
                           }`}
                         >
-                          {tb.text}
-                          {isSingleSel && !lockExistingElements && !tb.locked && (
+                          {isEditingInline ? (
+                            <>
+                              <textarea
+                                ref={(el) => {
+                                  if (el) inlineInputRef.current = el;
+                                }}
+                                rows={Math.max(2, tb.text.split('\n').length)}
+                                value={tb.text}
+                                lang={/[\u0980-\u09FF]/.test(tb.text) ? 'bn' : undefined}
+                                onChange={(e) => {
+                                  const nextVal = e.target.value;
+                                  updateStateLive((prev) => ({
+                                    ...prev,
+                                    addedTexts: prev.addedTexts.map((x) =>
+                                      x.id === tb.id ? { ...x, text: nextVal } : x
+                                    ),
+                                  }));
+                                }}
+                                onKeyDown={(e) => {
+                                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                                    e.preventDefault();
+                                    commitInlineEdit(true);
+                                  }
+                                }}
+                                placeholder={t.editor.textPlaceholder}
+                                autoFocus
+                                style={{
+                                  fontSize: tb.fontSize * scale,
+                                  fontFamily: getFontCssStack(tb.fontFamily),
+                                  color: tb.color,
+                                  fontWeight: tb.bold ? 700 : 400,
+                                  fontStyle: tb.italic ? 'italic' : 'normal',
+                                  textDecoration: tb.underline ? 'underline' : 'none',
+                                  textAlign: tb.align,
+                                  letterSpacing: `${tb.letterSpacing * scale}px`,
+                                  lineHeight: 1.32,
+                                }}
+                                className="w-full bg-transparent outline-none resize-none overflow-hidden block"
+                              />
+                              <div
+                                onPointerDown={(e) => e.stopPropagation()}
+                                className={`absolute left-0 flex items-center gap-1 px-1.5 py-1 rounded-lg bg-[#142B4A] text-white text-[10px] font-semibold shadow-xl border border-white/15 whitespace-nowrap z-50 ${
+                                  placeAbove ? '-top-8' : 'top-full mt-1.5'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    commitInlineEdit(true);
+                                  }}
+                                  className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-0.5"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  <span>{language === 'bn' ? 'সম্পন্ন' : 'Done'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setPropertiesTab('text');
+                                    setShowPropertiesPanel(true);
+                                  }}
+                                  className="px-1.5 py-0.5 rounded bg-white/15 hover:bg-white/25"
+                                >
+                                  {language === 'bn' ? 'স্টাইল' : 'Style'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    cancelTransaction();
+                                    setInlineEditTarget(null);
+                                    commitState((prev) => ({
+                                      ...prev,
+                                      addedTexts: prev.addedTexts.filter((x) => x.id !== tb.id),
+                                    }), 'Delete text box');
+                                    setSelectedElements([]);
+                                  }}
+                                  className="px-1.5 py-0.5 rounded bg-rose-500/30 text-rose-200 hover:bg-rose-500/50"
+                                  title={t.editor.deleteText}
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              </div>
+                            </>
+                          ) : (
+                            tb.text || (isSel ? '' : ' ')
+                          )}
+                          {isSingleSel && !isEditingInline && !lockExistingElements && !tb.locked && (
                             <>
                               <button
                                 type="button"
@@ -5569,6 +6656,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                       const im = entry.item;
                       const isSel = isElementSelected('image', im.id);
                       const isSingleSel = selectedImageId === im.id;
+                      const isCroppingThis = croppingImageId === im.id;
                       const radiusPx =
                         Math.min(im.width, im.height) * ((im.borderRadius || 0) / 100) * scale;
                       const filters: string[] = [];
@@ -5591,7 +6679,16 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                       nodes.push(
                         <div
                           key={im.id}
-                          onPointerDown={(e) => startElementPointerDown(e, 'image', im.id, im.x, im.y)}
+                          onPointerDown={(e) => {
+                            if (isCroppingThis) {
+                              e.stopPropagation();
+                              return;
+                            }
+                            startElementPointerDown(e, 'image', im.id, im.x, im.y);
+                          }}
+                          onClick={(e) => {
+                            if (isCroppingThis) e.stopPropagation();
+                          }}
                           style={{
                             left: im.x * scale,
                             top: im.y * scale,
@@ -5599,10 +6696,14 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                             height: im.height * scale,
                             touchAction: 'none',
                             pointerEvents: lockExistingElements || eyedropperActive || im.locked ? 'none' : 'auto',
-                            zIndex: cssZ,
+                            zIndex: isCroppingThis ? 4500 : cssZ,
                           }}
-                          className={`group absolute cursor-move select-none ${
-                            isSel ? 'ring-2 ring-[#2563EB]' : 'hover:ring-1 hover:ring-[#2563EB]/60'
+                          className={`group absolute select-none ${
+                            isCroppingThis
+                              ? 'cursor-default ring-2 ring-[#4F46E5]'
+                              : isSel
+                              ? 'cursor-move ring-2 ring-[#2563EB]'
+                              : 'cursor-move hover:ring-1 hover:ring-[#2563EB]/60'
                           }`}
                         >
                           <div
@@ -5630,7 +6731,155 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                             />
                           </div>
 
-                          {isSingleSel && !lockExistingElements && !im.locked && (
+                          {/* In-Place On-Canvas Image Cropping Frame & 4 Edge Handles */}
+                          {isCroppingThis && (
+                            <>
+                              <div
+                                style={{ height: `${cropInsets.top}%` }}
+                                className="pointer-events-none absolute inset-x-0 top-0 bg-slate-950/55"
+                              />
+                              <div
+                                style={{ height: `${cropInsets.bottom}%` }}
+                                className="pointer-events-none absolute inset-x-0 bottom-0 bg-slate-950/55"
+                              />
+                              <div
+                                style={{
+                                  top: `${cropInsets.top}%`,
+                                  bottom: `${cropInsets.bottom}%`,
+                                  width: `${cropInsets.left}%`,
+                                }}
+                                className="pointer-events-none absolute left-0 bg-slate-950/55"
+                              />
+                              <div
+                                style={{
+                                  top: `${cropInsets.top}%`,
+                                  bottom: `${cropInsets.bottom}%`,
+                                  width: `${cropInsets.right}%`,
+                                }}
+                                className="pointer-events-none absolute right-0 bg-slate-950/55"
+                              />
+                              <div
+                                style={{
+                                  top: `${cropInsets.top}%`,
+                                  bottom: `${cropInsets.bottom}%`,
+                                  left: `${cropInsets.left}%`,
+                                  right: `${cropInsets.right}%`,
+                                }}
+                                className="pointer-events-none absolute border-2 border-dashed border-white shadow-[0_0_0_1px_rgba(79,70,229,0.9)]"
+                              />
+                              {(['top', 'right', 'bottom', 'left'] as const).map((side) => {
+                                const posStyle: React.CSSProperties =
+                                  side === 'top'
+                                    ? {
+                                        top: `${cropInsets.top}%`,
+                                        left: `${cropInsets.left + (100 - cropInsets.left - cropInsets.right) / 2}%`,
+                                        transform: 'translate(-50%, -50%)',
+                                      }
+                                    : side === 'bottom'
+                                    ? {
+                                        bottom: `${cropInsets.bottom}%`,
+                                        left: `${cropInsets.left + (100 - cropInsets.left - cropInsets.right) / 2}%`,
+                                        transform: 'translate(-50%, 50%)',
+                                      }
+                                    : side === 'left'
+                                    ? {
+                                        left: `${cropInsets.left}%`,
+                                        top: `${cropInsets.top + (100 - cropInsets.top - cropInsets.bottom) / 2}%`,
+                                        transform: 'translate(-50%, -50%)',
+                                      }
+                                    : {
+                                        right: `${cropInsets.right}%`,
+                                        top: `${cropInsets.top + (100 - cropInsets.top - cropInsets.bottom) / 2}%`,
+                                        transform: 'translate(50%, -50%)',
+                                      };
+                                const isHoriz = side === 'top' || side === 'bottom';
+                                return (
+                                  <div
+                                    key={`crop_${side}`}
+                                    style={{ ...posStyle, touchAction: 'none' }}
+                                    onPointerDown={(e) => {
+                                      e.stopPropagation();
+                                      pointerMovedRef.current = false;
+                                      tryCapturePointer(overlayRef.current, e.pointerId);
+                                      setCropDragHandle({
+                                        imageId: im.id,
+                                        side,
+                                        startClientX: e.clientX,
+                                        startClientY: e.clientY,
+                                        origInsets: { ...cropInsets },
+                                        imgW: im.width,
+                                        imgH: im.height,
+                                      });
+                                    }}
+                                    title={`Drag ${side} crop edge`}
+                                    className={`absolute z-40 bg-white border-2 border-[#4F46E5] shadow-md rounded-full ${
+                                      isHoriz ? 'w-7 h-3 cursor-ns-resize' : 'w-3 h-7 cursor-ew-resize'
+                                    }`}
+                                  />
+                                );
+                              })}
+
+                              <div
+                                onPointerDown={(e) => e.stopPropagation()}
+                                className={`absolute left-0 flex items-center gap-1 px-1.5 py-1 rounded-lg bg-[#142B4A] text-white text-[10px] font-semibold shadow-xl border border-white/15 whitespace-nowrap z-50 ${
+                                  im.y * scale > 44 ? '-top-9' : 'top-full mt-2'
+                                }`}
+                              >
+                                {[
+                                  { id: 'free', label: 'Free', ratio: null },
+                                  { id: '1:1', label: '1:1', ratio: 1 },
+                                  { id: '3:4', label: '3:4', ratio: 3 / 4 },
+                                  { id: '4:3', label: '4:3', ratio: 4 / 3 },
+                                  { id: '16:9', label: '16:9', ratio: 16 / 9 },
+                                ].map((preset) => (
+                                  <button
+                                    key={preset.id}
+                                    type="button"
+                                    onClick={() => {
+                                      if (!preset.ratio) {
+                                        setCropInsets({ top: 0, right: 0, bottom: 0, left: 0 });
+                                        return;
+                                      }
+                                      const curRatio = im.width / Math.max(1, im.height);
+                                      if (curRatio > preset.ratio) {
+                                        const keepW = preset.ratio / curRatio;
+                                        const insetPct = Math.min(40, Math.max(0, Math.round(((1 - keepW) / 2) * 100)));
+                                        setCropInsets({ top: 0, bottom: 0, left: insetPct, right: insetPct });
+                                      } else {
+                                        const keepH = curRatio / preset.ratio;
+                                        const insetPct = Math.min(40, Math.max(0, Math.round(((1 - keepH) / 2) * 100)));
+                                        setCropInsets({ left: 0, right: 0, top: insetPct, bottom: insetPct });
+                                      }
+                                    }}
+                                    className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/25"
+                                  >
+                                    {preset.label}
+                                  </button>
+                                ))}
+                                <button
+                                  type="button"
+                                  onClick={applyInPlaceImageCrop}
+                                  className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-0.5"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  <span>{t.editor.applyCrop}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setCroppingImageId(null);
+                                    setCropDragHandle(null);
+                                  }}
+                                  className="px-1 py-0.5 rounded hover:bg-white/15 text-slate-300"
+                                  title={t.files.cancel}
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
+                            </>
+                          )}
+
+                          {isSingleSel && !isCroppingThis && !lockExistingElements && !im.locked && (
                             <>
                               <button
                                 type="button"
@@ -5638,10 +6887,26 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                                 onPointerDown={(e) => e.stopPropagation()}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  beginTransaction('Adjust image');
-                                  setShowImageAdjustModal(true);
+                                  startInPlaceImageCrop(im);
+                                }}
+                                aria-label="Crop image"
+                                title={language === 'bn' ? 'ক্রপ' : 'Crop'}
+                                className="absolute -top-3 right-12 z-30 w-6 h-6 rounded-full bg-[#142B4A] text-white flex items-center justify-center shadow-md"
+                              >
+                                <Crop className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                style={{ touchAction: 'none' }}
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedElement({ kind: 'image', id: im.id });
+                                  setPropertiesTab('objects');
+                                  setShowPropertiesPanel(true);
                                 }}
                                 aria-label="Adjust image"
+                                title={t.editor.adjustImage}
                                 className="absolute -top-3 right-5 z-30 w-6 h-6 rounded-full bg-[#2563EB] text-white flex items-center justify-center shadow-md"
                               >
                                 <SlidersHorizontal className="w-3 h-3" />
@@ -5738,30 +7003,136 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                         const noteAccent = ann.color && ann.color !== '#FACC15' ? ann.color : '#D97706';
                         const fontSize = Math.max(7, Math.min(24, ann.fontSize || 10));
                         const geo = computeStickyArrowGeometry(ann);
+                        const isEditingInline =
+                          inlineEditTarget?.kind === 'sticky' && inlineEditTarget.id === ann.id;
                         nodes.push(
                           <React.Fragment key={ann.id}>
                             <div
-                              onPointerDown={startDrag}
+                              onPointerDown={(e) => {
+                                if (isEditingInline) {
+                                  e.stopPropagation();
+                                  return;
+                                }
+                                startDrag(e);
+                              }}
+                              onClick={(e) => {
+                                if (isEditingInline) e.stopPropagation();
+                              }}
                               style={{
                                 left: ann.x * scale,
                                 top: ann.y * scale,
                                 width: boxW * scale,
                                 height: boxH * scale,
                                 backgroundColor: noteBg,
-                                borderColor: isSel ? '#2563EB' : noteAccent,
+                                borderColor: isEditingInline ? '#4F46E5' : isSel ? '#2563EB' : noteAccent,
                                 fontSize: fontSize * scale,
-                                touchAction: 'none',
+                                touchAction: isEditingInline ? 'auto' : 'none',
                                 pointerEvents: lockExistingElements || eyedropperActive || ann.locked ? 'none' : 'auto',
-                                zIndex: cssZ + 1,
+                                zIndex: isEditingInline ? 4500 : cssZ + 1,
                               }}
                               title="Drag to move · Tap again to edit note · Pull corners to resize"
-                              className={`absolute p-2 rounded-lg border-2 text-slate-900 shadow-md cursor-move overflow-visible ${
-                                isSel ? 'ring-2 ring-[#2563EB]/30' : ''
+                              className={`absolute p-2 rounded-lg border-2 text-slate-900 shadow-md overflow-visible ${
+                                isEditingInline
+                                  ? 'cursor-text ring-2 ring-[#4F46E5]/35'
+                                  : isSel
+                                  ? 'cursor-move ring-2 ring-[#2563EB]/30'
+                                  : 'cursor-move'
                               }`}
                             >
-                              <div className="w-full h-full overflow-hidden leading-snug break-words whitespace-pre-wrap">
-                                {ann.comment}
-                              </div>
+                              {isEditingInline ? (
+                                <>
+                                  <textarea
+                                    ref={(el) => {
+                                      if (el) inlineInputRef.current = el;
+                                    }}
+                                    value={ann.comment || ''}
+                                    lang={/[\u0980-\u09FF]/.test(ann.comment || '') ? 'bn' : undefined}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      updateStateLive((prev) => ({
+                                        ...prev,
+                                        annotations: prev.annotations.map((x) =>
+                                          x.id === ann.id ? { ...x, comment: val } : x
+                                        ),
+                                      }));
+                                    }}
+                                    onKeyDown={(e) => {
+                                      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                                        e.preventDefault();
+                                        commitInlineEdit(true);
+                                      }
+                                    }}
+                                    placeholder={t.editor.stickyPlaceholder}
+                                    autoFocus
+                                    style={{ fontSize: fontSize * scale }}
+                                    className="w-full h-full bg-transparent outline-none resize-none leading-snug text-slate-900 block"
+                                  />
+                                  <div
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    className={`absolute left-0 flex items-center gap-1 px-1.5 py-1 rounded-lg bg-[#142B4A] text-white text-[10px] font-semibold shadow-xl border border-white/15 whitespace-nowrap z-50 ${
+                                      ann.y * scale > 40 ? '-top-8' : 'top-full mt-1.5'
+                                    }`}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        commitInlineEdit(true);
+                                      }}
+                                      className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-0.5"
+                                    >
+                                      <Check className="w-3 h-3" />
+                                      <span>{language === 'bn' ? 'সম্পন্ন' : 'Done'}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setPropertiesTab('objects');
+                                        setShowPropertiesPanel(true);
+                                      }}
+                                      className="px-1.5 py-0.5 rounded bg-white/15 hover:bg-white/25"
+                                    >
+                                      {language === 'bn' ? 'থিম / তীর' : 'Theme'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        cancelTransaction();
+                                        setInlineEditTarget(null);
+                                        commitState((prev) => ({
+                                          ...prev,
+                                          annotations: prev.annotations.filter((x) => x.id !== ann.id),
+                                        }), 'Delete sticky note');
+                                        setSelectedElements([]);
+                                      }}
+                                      className="px-1.5 py-0.5 rounded bg-rose-500/30 text-rose-200 hover:bg-rose-500/50"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                </>
+                              ) : (
+                                <div className="w-full h-full overflow-hidden leading-snug break-words whitespace-pre-wrap">
+                                  {ann.comment}
+                                </div>
+                              )}
+                              {isSingleSel && !isEditingInline && !lockExistingElements && !ann.locked && (
+                                <button
+                                  type="button"
+                                  style={{ touchAction: 'none' }}
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openEditStickyNote(ann);
+                                  }}
+                                  aria-label="Edit sticky note"
+                                  className="absolute -top-3 right-5 w-6 h-6 rounded-full bg-[#2563EB] text-white flex items-center justify-center shadow-md z-30"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                </button>
+                              )}
                               {isSingleSel &&
                                 !lockExistingElements &&
                                 !ann.locked &&
@@ -5799,7 +7170,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                                     />
                                   );
                                 })}
-                              {removeBtn}
+                              {!isEditingInline && removeBtn}
                             </div>
 
                             {isSingleSel && !lockExistingElements && !ann.locked && geo.hasArrow && (
@@ -5842,73 +7213,281 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                         const label = ann.comment || ann.dateStr || '';
                         const stampFont = Math.max(8, Math.min(26, ann.fontSize || 10));
                         const isSolid = Boolean(ann.fillColor);
+                        const isEditingInline =
+                          inlineEditTarget?.kind === 'stamp' && inlineEditTarget.id === ann.id;
                         nodes.push(
                           <div
                             key={ann.id}
-                            onPointerDown={startDrag}
+                            onPointerDown={(e) => {
+                              if (isEditingInline) {
+                                e.stopPropagation();
+                                return;
+                              }
+                              startDrag(e);
+                            }}
+                            onClick={(e) => {
+                              if (isEditingInline) e.stopPropagation();
+                            }}
                             style={{
                               left: ann.x * scale,
                               top: ann.y * scale,
                               minWidth: (ann.width || 96) * scale,
                               height: (ann.height || 28) * scale,
-                              borderColor: ann.color,
+                              borderColor: isEditingInline ? '#4F46E5' : ann.color,
                               backgroundColor: isSolid ? ann.fillColor : 'rgba(255,255,255,0.95)',
                               color: isSolid ? '#FFFFFF' : ann.color,
                               fontSize: stampFont * scale,
                               transform: ann.rotation ? `rotate(${ann.rotation}deg)` : undefined,
                               transformOrigin: 'center center',
-                              touchAction: 'none',
+                              touchAction: isEditingInline ? 'auto' : 'none',
                               pointerEvents: lockExistingElements || eyedropperActive || ann.locked ? 'none' : 'auto',
-                              zIndex: cssZ,
+                              zIndex: isEditingInline ? 4500 : cssZ,
                             }}
-                            className={`absolute px-2.5 rounded border-2 font-extrabold tracking-wide flex items-center justify-center cursor-move whitespace-nowrap ${
-                              isSel ? 'ring-2 ring-[#2563EB]' : ''
-                            }`}
+                            className={`absolute px-2.5 rounded border-2 font-extrabold tracking-wide flex items-center justify-center whitespace-nowrap ${
+                              isEditingInline ? 'cursor-text ring-2 ring-[#4F46E5]/40' : 'cursor-move'
+                            } ${isSel && !isEditingInline ? 'ring-2 ring-[#2563EB]' : ''}`}
                           >
-                            {label}
-                            {removeBtn}
+                            {isEditingInline ? (
+                              <>
+                                <input
+                                  ref={(el) => {
+                                    if (el) inlineInputRef.current = el;
+                                  }}
+                                  type="text"
+                                  value={ann.comment ?? label}
+                                  onChange={(e) => {
+                                    const txt = e.target.value;
+                                    const nextW = Math.max(84, (txt.trim().length || 4) * (stampFont * 0.72) + 24);
+                                    updateStateLive((prev) => ({
+                                      ...prev,
+                                      annotations: prev.annotations.map((x) =>
+                                        x.id === ann.id
+                                          ? { ...x, comment: txt, width: Math.round(nextW) }
+                                          : x
+                                      ),
+                                    }));
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      if (!ann.comment?.trim()) {
+                                        updateStateLive((prev) => ({
+                                          ...prev,
+                                          annotations: prev.annotations.map((x) =>
+                                            x.id === ann.id ? { ...x, comment: 'APPROVED', width: 96 } : x
+                                          ),
+                                        }));
+                                      }
+                                      commitInlineEdit(false);
+                                    }
+                                  }}
+                                  autoFocus
+                                  style={{ fontSize: stampFont * scale, color: isSolid ? '#FFFFFF' : ann.color }}
+                                  className="bg-transparent outline-none text-center font-extrabold tracking-wide w-full min-w-[70px]"
+                                />
+                                <div
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  className="absolute -top-8 left-0 flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-[#142B4A] text-white text-[10px] font-semibold shadow-xl border border-white/15 whitespace-nowrap z-50"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      commitInlineEdit(false);
+                                    }}
+                                    className="px-2 py-0.5 rounded bg-emerald-600 text-white flex items-center gap-0.5"
+                                  >
+                                    <Check className="w-3 h-3" />
+                                    <span>{language === 'bn' ? 'সম্পন্ন' : 'Done'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setPropertiesTab('objects');
+                                      setShowPropertiesPanel(true);
+                                    }}
+                                    className="px-1.5 py-0.5 rounded bg-white/15 hover:bg-white/25"
+                                  >
+                                    {language === 'bn' ? 'স্টাইল' : 'Style'}
+                                  </button>
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                {label}
+                                {isSingleSel && !lockExistingElements && !ann.locked && (
+                                  <button
+                                    type="button"
+                                    style={{ touchAction: 'none' }}
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openEditStamp(ann);
+                                    }}
+                                    aria-label="Edit stamp"
+                                    className="absolute -top-3 right-5 w-6 h-6 rounded-full bg-[#2563EB] text-white flex items-center justify-center shadow-md z-30"
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                  </button>
+                                )}
+                                {removeBtn}
+                              </>
+                            )}
                           </div>
                         );
                       } else if (ann.kind === 'formField') {
                         const fType = ann.fieldType || 'text';
                         const fw = Math.max(18, ann.width || 140);
                         const fh = Math.max(16, ann.height || 24);
+                        const isEditingInline =
+                          inlineEditTarget?.kind === 'formField' && inlineEditTarget.id === ann.id;
                         nodes.push(
                           <div
                             key={ann.id}
-                            onPointerDown={startDrag}
+                            onPointerDown={(e) => {
+                              if (isEditingInline) {
+                                e.stopPropagation();
+                                return;
+                              }
+                              startDrag(e);
+                            }}
+                            onClick={(e) => {
+                              if (isEditingInline) e.stopPropagation();
+                            }}
                             style={{
                               left: ann.x * scale,
                               top: ann.y * scale,
                               width: fw * scale,
                               height: fh * scale,
-                              borderColor: isSel ? '#2563EB' : ann.color || '#4F46E5',
+                              borderColor: isEditingInline ? '#4F46E5' : isSel ? '#2563EB' : ann.color || '#4F46E5',
                               fontSize: Math.max(8, Math.min(18, ann.fontSize || 11)) * scale,
-                              touchAction: 'none',
+                              touchAction: isEditingInline ? 'auto' : 'none',
                               pointerEvents: lockExistingElements || eyedropperActive || ann.locked ? 'none' : 'auto',
-                              zIndex: cssZ,
+                              zIndex: isEditingInline ? 4500 : cssZ,
                             }}
-                            title="Interactive AcroForm field · Tap again to configure · Pull corners to resize"
-                            className={`absolute rounded border-2 bg-indigo-50/85 text-slate-800 px-1.5 flex items-center justify-between cursor-move overflow-visible shadow-sm ${
-                              isSel ? 'ring-2 ring-[#2563EB]/35' : ''
-                            }`}
+                            title="Interactive AcroForm field · Tap again to edit · Pull corners to resize"
+                            className={`absolute rounded border-2 bg-indigo-50/90 text-slate-800 px-1.5 flex items-center justify-between overflow-visible shadow-sm ${
+                              isEditingInline ? 'cursor-text ring-2 ring-[#4F46E5]/35' : 'cursor-move'
+                            } ${isSel && !isEditingInline ? 'ring-2 ring-[#2563EB]/35' : ''}`}
                           >
-                            <span className="truncate font-mono-nums text-[0.95em] pointer-events-none">
-                              {fType === 'checkbox'
-                                ? ann.fieldDefault === 'true'
-                                  ? '☑'
-                                  : '☐'
-                                : ann.fieldDefault || `[${ann.fieldName || fType}]`}
-                            </span>
-                            {fType === 'dropdown' && (
-                              <ChevronDown className="w-3.5 h-3.5 shrink-0 text-indigo-700 pointer-events-none" />
+                            {isEditingInline ? (
+                              <>
+                                {fType === 'dropdown' ? (
+                                  <select
+                                    ref={(el) => {
+                                      if (el) inlineInputRef.current = el;
+                                    }}
+                                    value={ann.fieldDefault || ''}
+                                    onChange={(e) => {
+                                      const v = e.target.value;
+                                      updateStateLive((prev) => ({
+                                        ...prev,
+                                        annotations: prev.annotations.map((x) =>
+                                          x.id === ann.id ? { ...x, fieldDefault: v } : x
+                                        ),
+                                      }));
+                                    }}
+                                    className="w-full bg-transparent outline-none font-mono-nums text-[0.95em] text-slate-900"
+                                  >
+                                    <option value="">{`[${ann.fieldName || 'Select'}]`}</option>
+                                    {(ann.fieldOptions || ['Option 1', 'Option 2']).map((opt, oi) => (
+                                      <option key={`${opt}_${oi}`} value={opt}>
+                                        {opt}
+                                      </option>
+                                    ))}
+                                  </select>
+                                ) : (
+                                  <input
+                                    ref={(el) => {
+                                      if (el) inlineInputRef.current = el;
+                                    }}
+                                    type="text"
+                                    value={ann.fieldDefault || ''}
+                                    onChange={(e) => {
+                                      const v = e.target.value;
+                                      updateStateLive((prev) => ({
+                                        ...prev,
+                                        annotations: prev.annotations.map((x) =>
+                                          x.id === ann.id ? { ...x, fieldDefault: v } : x
+                                        ),
+                                      }));
+                                    }}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        commitInlineEdit(false);
+                                      }
+                                    }}
+                                    placeholder={ann.fieldName || 'Default value'}
+                                    autoFocus
+                                    className="w-full bg-transparent outline-none font-mono-nums text-[0.95em] text-slate-900"
+                                  />
+                                )}
+                                <div
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  className="absolute -top-8 left-0 flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-[#142B4A] text-white text-[10px] font-semibold shadow-xl border border-white/15 whitespace-nowrap z-50"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      commitInlineEdit(false);
+                                    }}
+                                    className="px-2 py-0.5 rounded bg-emerald-600 text-white flex items-center gap-0.5"
+                                  >
+                                    <Check className="w-3 h-3" />
+                                    <span>{language === 'bn' ? 'সম্পন্ন' : 'Done'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setPropertiesTab('objects');
+                                      setShowPropertiesPanel(true);
+                                    }}
+                                    className="px-1.5 py-0.5 rounded bg-white/15 hover:bg-white/25"
+                                  >
+                                    {language === 'bn' ? 'অপশন' : 'Field Props'}
+                                  </button>
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                <span className="truncate font-mono-nums text-[0.95em] pointer-events-none">
+                                  {fType === 'checkbox'
+                                    ? ann.fieldDefault === 'true'
+                                      ? '☑'
+                                      : '☐'
+                                    : ann.fieldDefault || `[${ann.fieldName || fType}]`}
+                                </span>
+                                {fType === 'dropdown' && (
+                                  <ChevronDown className="w-3.5 h-3.5 shrink-0 text-indigo-700 pointer-events-none" />
+                                )}
+                              </>
                             )}
-                            {isSel && (
+                            {isSel && !isEditingInline && (
                               <span className="pointer-events-none -top-4 left-0 absolute px-1 py-0.5 rounded bg-indigo-700 text-white text-[8px] font-bold uppercase tracking-wider whitespace-nowrap">
                                 {ann.fieldName || fType}
                               </span>
                             )}
+                            {isSingleSel && !isEditingInline && !lockExistingElements && !ann.locked && (
+                              <button
+                                type="button"
+                                style={{ touchAction: 'none' }}
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openEditFormField(ann);
+                                }}
+                                aria-label="Edit form field"
+                                className="absolute -top-3 right-5 w-6 h-6 rounded-full bg-[#2563EB] text-white flex items-center justify-center shadow-md z-30"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                            )}
                             {isSingleSel &&
+                              !isEditingInline &&
                               !lockExistingElements &&
                               !ann.locked &&
                               (['nw', 'ne', 'sw', 'se'] as const).map((corner) => {
@@ -5945,7 +7524,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                                   />
                                 );
                               })}
-                            {removeBtn}
+                            {!isEditingInline && removeBtn}
                           </div>
                         );
                       } else {
@@ -6013,6 +7592,276 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                   });
 
                   flushFrontSvg('tail');
+
+                  // If an item currently in "behind PDF" layer is actively edited inline or cropped, render its interactive editor on top
+                  const behindActiveText =
+                    inlineEditTarget?.kind === 'textBox'
+                      ? visibleBehindPageItems.find(
+                          (u) => u.kind === 'textBox' && u.id === inlineEditTarget.id
+                        )?.item as AddedTextBox | undefined
+                      : undefined;
+                  if (behindActiveText) {
+                    nodes.push(
+                      <div
+                        key={`behind_inline_tb_${behindActiveText.id}`}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => e.stopPropagation()}
+                        style={{
+                          left: behindActiveText.x * scale,
+                          top: behindActiveText.y * scale,
+                          width: behindActiveText.width * scale,
+                          padding: `${2 * scale}px ${4 * scale}px`,
+                          backgroundColor:
+                            behindActiveText.backgroundColor && behindActiveText.backgroundColor !== 'transparent'
+                              ? behindActiveText.backgroundColor
+                              : 'rgba(255,255,255,0.94)',
+                          borderColor: '#4F46E5',
+                          borderWidth: 2,
+                          borderStyle: 'solid',
+                          zIndex: 4500,
+                        }}
+                        className="absolute rounded shadow-lg ring-2 ring-[#4F46E5]/35"
+                      >
+                        <textarea
+                          ref={(el) => {
+                            if (el) inlineInputRef.current = el;
+                          }}
+                          rows={Math.max(2, behindActiveText.text.split('\n').length)}
+                          value={behindActiveText.text}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            updateStateLive((prev) => ({
+                              ...prev,
+                              addedTexts: prev.addedTexts.map((x) =>
+                                x.id === behindActiveText.id ? { ...x, text: v } : x
+                              ),
+                            }));
+                          }}
+                          onKeyDown={(e) => {
+                            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                              e.preventDefault();
+                              commitInlineEdit(true);
+                            }
+                          }}
+                          placeholder={t.editor.textPlaceholder}
+                          autoFocus
+                          style={{
+                            fontSize: behindActiveText.fontSize * scale,
+                            fontFamily: getFontCssStack(behindActiveText.fontFamily),
+                            color: behindActiveText.color,
+                            fontWeight: behindActiveText.bold ? 700 : 400,
+                            fontStyle: behindActiveText.italic ? 'italic' : 'normal',
+                            textDecoration: behindActiveText.underline ? 'underline' : 'none',
+                            textAlign: behindActiveText.align,
+                            letterSpacing: `${behindActiveText.letterSpacing * scale}px`,
+                            lineHeight: 1.32,
+                          }}
+                          className="w-full bg-transparent outline-none resize-none overflow-hidden block"
+                        />
+                        <div className="absolute -top-8 left-0 flex items-center gap-1 px-1.5 py-1 rounded-lg bg-[#142B4A] text-white text-[10px] font-semibold shadow-xl border border-white/15 whitespace-nowrap z-50">
+                          <button
+                            type="button"
+                            onClick={() => commitInlineEdit(true)}
+                            className="px-2 py-0.5 rounded bg-emerald-600 text-white flex items-center gap-0.5"
+                          >
+                            <Check className="w-3 h-3" />
+                            <span>{language === 'bn' ? 'সম্পন্ন' : 'Done'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  const behindActiveCropImg = croppingImageId
+                    ? (visibleBehindPageItems.find(
+                        (u) => u.kind === 'image' && u.id === croppingImageId
+                      )?.item as AddedImageOverlay | undefined)
+                    : undefined;
+                  if (behindActiveCropImg) {
+                    nodes.push(
+                      <div
+                        key={`behind_crop_${behindActiveCropImg.id}`}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => e.stopPropagation()}
+                        style={{
+                          left: behindActiveCropImg.x * scale,
+                          top: behindActiveCropImg.y * scale,
+                          width: behindActiveCropImg.width * scale,
+                          height: behindActiveCropImg.height * scale,
+                          zIndex: 4500,
+                        }}
+                        className="absolute ring-2 ring-[#4F46E5]"
+                      >
+                        <div
+                          style={{
+                            top: `${cropInsets.top}%`,
+                            bottom: `${cropInsets.bottom}%`,
+                            left: `${cropInsets.left}%`,
+                            right: `${cropInsets.right}%`,
+                          }}
+                          className="pointer-events-none absolute border-2 border-dashed border-white shadow-[0_0_0_9999px_rgba(15,23,42,0.45)]"
+                        />
+                        {(['top', 'right', 'bottom', 'left'] as const).map((side) => {
+                          const posStyle: React.CSSProperties =
+                            side === 'top'
+                              ? {
+                                  top: `${cropInsets.top}%`,
+                                  left: `${cropInsets.left + (100 - cropInsets.left - cropInsets.right) / 2}%`,
+                                  transform: 'translate(-50%, -50%)',
+                                }
+                              : side === 'bottom'
+                              ? {
+                                  bottom: `${cropInsets.bottom}%`,
+                                  left: `${cropInsets.left + (100 - cropInsets.left - cropInsets.right) / 2}%`,
+                                  transform: 'translate(-50%, 50%)',
+                                }
+                              : side === 'left'
+                              ? {
+                                  left: `${cropInsets.left}%`,
+                                  top: `${cropInsets.top + (100 - cropInsets.top - cropInsets.bottom) / 2}%`,
+                                  transform: 'translate(-50%, -50%)',
+                                }
+                              : {
+                                  right: `${cropInsets.right}%`,
+                                  top: `${cropInsets.top + (100 - cropInsets.top - cropInsets.bottom) / 2}%`,
+                                  transform: 'translate(50%, -50%)',
+                                };
+                          const isHoriz = side === 'top' || side === 'bottom';
+                          return (
+                            <div
+                              key={`behind_crop_h_${side}`}
+                              style={{ ...posStyle, touchAction: 'none' }}
+                              onPointerDown={(e) => {
+                                e.stopPropagation();
+                                pointerMovedRef.current = false;
+                                tryCapturePointer(overlayRef.current, e.pointerId);
+                                setCropDragHandle({
+                                  imageId: behindActiveCropImg.id,
+                                  side,
+                                  startClientX: e.clientX,
+                                  startClientY: e.clientY,
+                                  origInsets: { ...cropInsets },
+                                  imgW: behindActiveCropImg.width,
+                                  imgH: behindActiveCropImg.height,
+                                });
+                              }}
+                              className={`absolute z-40 bg-white border-2 border-[#4F46E5] shadow-md rounded-full ${
+                                isHoriz ? 'w-7 h-3 cursor-ns-resize' : 'w-3 h-7 cursor-ew-resize'
+                              }`}
+                            />
+                          );
+                        })}
+                        <div className="absolute -top-9 left-0 flex items-center gap-1 px-1.5 py-1 rounded-lg bg-[#142B4A] text-white text-[10px] font-semibold shadow-xl whitespace-nowrap z-50">
+                          <button
+                            type="button"
+                            onClick={applyInPlaceImageCrop}
+                            className="px-2 py-0.5 rounded bg-emerald-600 text-white flex items-center gap-0.5"
+                          >
+                            <Check className="w-3 h-3" />
+                            <span>{t.editor.applyCrop}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCroppingImageId(null);
+                              setCropDragHandle(null);
+                            }}
+                            className="px-1 py-0.5 rounded hover:bg-white/15 text-slate-300"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  const behindActiveAnn =
+                    inlineEditTarget && inlineEditTarget.kind !== 'textBox'
+                      ? (visibleBehindPageItems.find(
+                          (u) => u.kind === 'annotation' && u.id === inlineEditTarget.id
+                        )?.item as AnnotationOverlay | undefined)
+                      : undefined;
+                  if (behindActiveAnn) {
+                    nodes.push(
+                      <div
+                        key={`behind_inline_ann_${behindActiveAnn.id}`}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => e.stopPropagation()}
+                        style={{
+                          left: behindActiveAnn.x * scale,
+                          top: behindActiveAnn.y * scale,
+                          width: Math.max(84, behindActiveAnn.width || 160) * scale,
+                          minHeight: Math.max(26, behindActiveAnn.height || 36) * scale,
+                          zIndex: 4500,
+                        }}
+                        className="absolute p-1.5 rounded-lg border-2 border-[#4F46E5] bg-white/95 text-slate-900 shadow-lg"
+                      >
+                        {behindActiveAnn.kind === 'sticky' ? (
+                          <textarea
+                            ref={(el) => {
+                              if (el) inlineInputRef.current = el;
+                            }}
+                            rows={3}
+                            value={behindActiveAnn.comment || ''}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              updateStateLive((prev) => ({
+                                ...prev,
+                                annotations: prev.annotations.map((x) =>
+                                  x.id === behindActiveAnn.id ? { ...x, comment: v } : x
+                                ),
+                              }));
+                            }}
+                            autoFocus
+                            className="w-full bg-transparent outline-none resize-none text-xs"
+                          />
+                        ) : (
+                          <input
+                            ref={(el) => {
+                              if (el) inlineInputRef.current = el;
+                            }}
+                            type="text"
+                            value={
+                              behindActiveAnn.kind === 'stamp'
+                                ? behindActiveAnn.comment || ''
+                                : behindActiveAnn.fieldDefault || ''
+                            }
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              updateStateLive((prev) => ({
+                                ...prev,
+                                annotations: prev.annotations.map((x) =>
+                                  x.id === behindActiveAnn.id
+                                    ? behindActiveAnn.kind === 'stamp'
+                                      ? { ...x, comment: v }
+                                      : { ...x, fieldDefault: v }
+                                    : x
+                                ),
+                              }));
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                commitInlineEdit(false);
+                              }
+                            }}
+                            autoFocus
+                            className="w-full bg-transparent outline-none text-xs font-semibold"
+                          />
+                        )}
+                        <div className="absolute -top-8 left-0 flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-[#142B4A] text-white text-[10px] font-semibold shadow-xl whitespace-nowrap z-50">
+                          <button
+                            type="button"
+                            onClick={() => commitInlineEdit(behindActiveAnn.kind === 'sticky')}
+                            className="px-2 py-0.5 rounded bg-emerald-600 text-white flex items-center gap-0.5"
+                          >
+                            <Check className="w-3 h-3" />
+                            <span>{language === 'bn' ? 'সম্পন্ন' : 'Done'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  }
                   return nodes;
                 })()}
 
@@ -6508,8 +8357,2055 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         </div>
       </div>
 
-      {/* Bottom Editing Toolbar + Always-Visible Contextual Sub-bar + Categorized All-Tools Grid */}
-      <div className="relative bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 pb-safe shrink-0">
+        {/* Right Column: Properties Inspector (Text | Objects + Page Objects) */}
+        {showPropertiesPanel && (
+          <aside
+            className={`${
+              isDesktopMode
+                ? 'w-[272px] shrink-0 relative border-l'
+                : 'fixed right-0 top-[calc(var(--pm-desktop-top,0px)+40px)] bottom-[var(--pm-desktop-bottom,0px)] w-[280px] z-40 shadow-2xl border-l'
+            } flex flex-col bg-[#F1F5F9] dark:bg-[#141A24] border-slate-300 dark:border-[#242C3D] text-xs`}
+          >
+            {/* Header */}
+            <div className="h-[34px] px-3 flex items-center justify-between border-b border-slate-300/80 dark:border-[#242C3D] shrink-0">
+              <span className="text-[12px] font-semibold text-slate-800 dark:text-slate-100">
+                {language === 'bn' ? 'প্রোপার্টিজ' : 'Properties'}
+              </span>
+              <div className="flex items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateSettings?.({ panelDockSide: panelDockSide === 'left' ? 'right' : 'left' })
+                  }
+                  title={language === 'bn' ? 'ডক পজিশন' : 'Toggle Dock Pin'}
+                  className="p-1 rounded hover:bg-slate-200 dark:hover:bg-white/10 text-slate-500 dark:text-slate-400"
+                >
+                  <Pin className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowPropertiesPanel(false)}
+                  aria-label="Close properties panel"
+                  className="p-1 rounded hover:bg-slate-200 dark:hover:bg-white/10 text-slate-500 dark:text-slate-400"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {/* Text | Objects Sub-Tabs */}
+            <div className="grid grid-cols-2 border-b border-slate-300/80 dark:border-[#242C3D] shrink-0 bg-slate-100/80 dark:bg-[#121722]">
+              {(['text', 'objects'] as const).map((tabKey) => {
+                const active = propertiesTab === tabKey;
+                return (
+                  <button
+                    key={tabKey}
+                    type="button"
+                    onClick={() => setPropertiesTab(tabKey)}
+                    className={`h-8 text-[11px] font-semibold border-b-2 transition-colors ${
+                      active
+                        ? 'border-[#4F46E5] text-[#4F46E5] dark:text-indigo-400 bg-white dark:bg-[#192030]'
+                        : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    {tabKey === 'text'
+                      ? language === 'bn'
+                        ? 'টেক্সট'
+                        : 'Text'
+                      : language === 'bn'
+                      ? 'অবজেক্ট'
+                      : 'Objects'}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Active Properties Controls */}
+            <div className="p-3 space-y-3 overflow-y-auto flex-1">
+              {propertiesTab === 'text' ? (
+                (() => {
+                  const isEditingRunTarget = Boolean(editingRun);
+                  const isRepTarget = !isEditingRunTarget && Boolean(selectedRep);
+                  const isTextBoxTarget = !isEditingRunTarget && !isRepTarget && Boolean(selectedTextBox);
+                  const isLiveInlineBox = Boolean(
+                    selectedTextBox &&
+                      inlineEditTarget?.kind === 'textBox' &&
+                      inlineEditTarget.id === selectedTextBox.id
+                  );
+
+                  const applyTextBoxUpdate = (updater: (tb: AddedTextBox) => AddedTextBox) => {
+                    if (!selectedTextBox) return;
+                    const fn = isLiveInlineBox ? updateStateLive : commitState;
+                    fn((prev) => ({
+                      ...prev,
+                      addedTexts: prev.addedTexts.map((tb) =>
+                        tb.id === selectedTextBox.id ? updater(tb) : tb
+                      ),
+                    }));
+                  };
+
+                  const applyRepUpdate = (updater: (r: TextReplacementEdit) => TextReplacementEdit) => {
+                    if (!selectedRep) return;
+                    commitState((prev) => ({
+                      ...prev,
+                      replacements: prev.replacements.map((r) =>
+                        r.id === selectedRep.id ? updater(r) : r
+                      ),
+                    }));
+                  };
+
+                  const curFontFamily: PdfFontFamily = isEditingRunTarget
+                    ? runDraft.fontFamily
+                    : isRepTarget
+                    ? selectedRep!.fontFamily
+                    : isTextBoxTarget
+                    ? selectedTextBox!.fontFamily
+                    : newBoxDraft.fontFamily;
+                  const curFontSize = isEditingRunTarget
+                    ? runDraft.fontSize
+                    : isRepTarget
+                    ? selectedRep!.fontSize
+                    : isTextBoxTarget
+                    ? selectedTextBox!.fontSize
+                    : newBoxDraft.fontSize;
+                  const curBold = isEditingRunTarget
+                    ? runDraft.bold
+                    : isRepTarget
+                    ? Boolean(selectedRep!.bold)
+                    : isTextBoxTarget
+                    ? selectedTextBox!.bold
+                    : newBoxDraft.bold;
+                  const curItalic = isEditingRunTarget
+                    ? runDraft.italic
+                    : isRepTarget
+                    ? Boolean(selectedRep!.italic)
+                    : isTextBoxTarget
+                    ? selectedTextBox!.italic
+                    : newBoxDraft.italic;
+                  const curUnderline = isEditingRunTarget
+                    ? runDraft.underline
+                    : isRepTarget
+                    ? Boolean(selectedRep!.underline)
+                    : isTextBoxTarget
+                    ? selectedTextBox!.underline
+                    : newBoxDraft.underline;
+                  const curColor = isEditingRunTarget
+                    ? runDraft.color
+                    : isRepTarget
+                    ? selectedRep!.color
+                    : isTextBoxTarget
+                    ? selectedTextBox!.color
+                    : newBoxDraft.color;
+                  const curAlign = isEditingRunTarget
+                    ? runDraft.align
+                    : isRepTarget
+                    ? selectedRep!.align
+                    : isTextBoxTarget
+                    ? selectedTextBox!.align
+                    : newBoxDraft.align;
+                  const curSpacing = isEditingRunTarget
+                    ? runDraft.letterSpacing
+                    : isRepTarget
+                    ? selectedRep!.letterSpacing || 0
+                    : isTextBoxTarget
+                    ? selectedTextBox!.letterSpacing
+                    : newBoxDraft.letterSpacing;
+
+                  return (
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between gap-1 px-2 py-1 rounded bg-slate-200/70 dark:bg-[#192030] border border-slate-300/70 dark:border-[#2C3546]">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-[#4F46E5] dark:text-indigo-300">
+                          {isEditingRunTarget
+                            ? language === 'bn'
+                              ? 'PDF টেক্সট এডিট'
+                              : 'PDF Text Line'
+                            : isRepTarget
+                            ? language === 'bn'
+                              ? 'পরিবর্তিত টেক্সট'
+                              : 'Edited PDF Text'
+                            : isTextBoxTarget
+                            ? language === 'bn'
+                              ? 'টেক্সট বক্স'
+                              : 'Text Box'
+                            : language === 'bn'
+                            ? 'ডিফল্ট টেক্সট স্টাইল'
+                            : 'New Text Style'}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCopiedTextFormat({
+                                fontSize: curFontSize,
+                                fontFamily: curFontFamily,
+                                color: curColor,
+                                bold: curBold,
+                                italic: curItalic,
+                                underline: curUnderline,
+                                align: curAlign,
+                              });
+                              setFormatPainterActive(true);
+                              flashStatus(language === 'bn' ? 'স্টাইল কপি হয়েছে' : 'Style copied', 1600);
+                            }}
+                            className="px-1.5 py-0.5 rounded bg-white dark:bg-[#0D1118] border border-slate-300 dark:border-[#2C3546] text-[10px] font-semibold"
+                            title="Copy Style"
+                          >
+                            {language === 'bn' ? 'কপি' : 'Copy'}
+                          </button>
+                          {copiedTextFormat && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isEditingRunTarget) {
+                                  setRunDraft((d) => ({ ...d, ...copiedTextFormat }));
+                                } else if (isRepTarget) {
+                                  applyRepUpdate((r) => ({ ...r, ...copiedTextFormat }));
+                                } else if (isTextBoxTarget) {
+                                  applyTextBoxUpdate((tb) => ({ ...tb, ...copiedTextFormat }));
+                                } else {
+                                  setNewBoxDraft((d) => ({ ...d, ...copiedTextFormat }));
+                                }
+                              }}
+                              className="px-1.5 py-0.5 rounded bg-[#4F46E5] text-white text-[10px] font-semibold"
+                            >
+                              {language === 'bn' ? 'পেস্ট' : 'Paste'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+                          {language === 'bn' ? 'ফন্ট ও আকার' : 'Font & Size'}
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <select
+                            value={curFontFamily}
+                            onChange={(e) => {
+                              const ff = e.target.value as PdfFontFamily;
+                              lastBoxPrefsRef.current.fontFamily = ff;
+                              if (isEditingRunTarget) setRunDraft((d) => ({ ...d, fontFamily: ff }));
+                              else if (isRepTarget) applyRepUpdate((r) => ({ ...r, fontFamily: ff }));
+                              else if (isTextBoxTarget) applyTextBoxUpdate((tb) => ({ ...tb, fontFamily: ff }));
+                              else setNewBoxDraft((d) => ({ ...d, fontFamily: ff }));
+                            }}
+                            className="flex-1 min-w-0 h-7 px-1.5 rounded bg-white dark:bg-[#0D1118] border border-slate-300 dark:border-[#2C3546] text-[11px] text-slate-800 dark:text-slate-100"
+                          >
+                            {OFFICIAL_FONT_OPTIONS.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextFs = Math.max(6, curFontSize - 1);
+                              lastBoxPrefsRef.current.fontSize = nextFs;
+                              if (isEditingRunTarget) setRunDraft((d) => ({ ...d, fontSize: nextFs }));
+                              else if (isRepTarget) applyRepUpdate((r) => ({ ...r, fontSize: nextFs }));
+                              else if (isTextBoxTarget) applyTextBoxUpdate((tb) => ({ ...tb, fontSize: nextFs }));
+                              else setNewBoxDraft((d) => ({ ...d, fontSize: nextFs }));
+                            }}
+                            className="w-6 h-7 rounded bg-white dark:bg-[#0D1118] border border-slate-300 dark:border-[#2C3546] text-[10px] font-bold"
+                          >
+                            -
+                          </button>
+                          <input
+                            type="number"
+                            min={6}
+                            max={72}
+                            value={curFontSize}
+                            onChange={(e) => {
+                              const fs = Math.max(6, Math.min(72, Number(e.target.value) || 12));
+                              lastBoxPrefsRef.current.fontSize = fs;
+                              if (isEditingRunTarget) setRunDraft((d) => ({ ...d, fontSize: fs }));
+                              else if (isRepTarget) applyRepUpdate((r) => ({ ...r, fontSize: fs }));
+                              else if (isTextBoxTarget) applyTextBoxUpdate((tb) => ({ ...tb, fontSize: fs }));
+                              else setNewBoxDraft((d) => ({ ...d, fontSize: fs }));
+                            }}
+                            className="w-11 h-7 px-1 rounded bg-white dark:bg-[#0D1118] border border-slate-300 dark:border-[#2C3546] text-[11px] font-mono-nums text-center text-slate-800 dark:text-slate-100"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextFs = Math.min(72, curFontSize + 1);
+                              lastBoxPrefsRef.current.fontSize = nextFs;
+                              if (isEditingRunTarget) setRunDraft((d) => ({ ...d, fontSize: nextFs }));
+                              else if (isRepTarget) applyRepUpdate((r) => ({ ...r, fontSize: nextFs }));
+                              else if (isTextBoxTarget) applyTextBoxUpdate((tb) => ({ ...tb, fontSize: nextFs }));
+                              else setNewBoxDraft((d) => ({ ...d, fontSize: nextFs }));
+                            }}
+                            className="w-6 h-7 rounded bg-white dark:bg-[#0D1118] border border-slate-300 dark:border-[#2C3546] text-[10px] font-bold"
+                          >
+                            +
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-5 gap-1 mt-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isEditingRunTarget) setRunDraft((d) => ({ ...d, bold: !d.bold }));
+                              else if (isRepTarget) applyRepUpdate((r) => ({ ...r, bold: !r.bold }));
+                              else if (isTextBoxTarget) applyTextBoxUpdate((tb) => ({ ...tb, bold: !tb.bold }));
+                              else setNewBoxDraft((d) => ({ ...d, bold: !d.bold }));
+                            }}
+                            className={`h-7 rounded border flex items-center justify-center ${
+                              curBold
+                                ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                                : 'bg-white dark:bg-[#0D1118] border-slate-300 dark:border-[#2C3546]'
+                            }`}
+                            title="Bold"
+                          >
+                            <Bold className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isEditingRunTarget) setRunDraft((d) => ({ ...d, italic: !d.italic }));
+                              else if (isRepTarget) applyRepUpdate((r) => ({ ...r, italic: !r.italic }));
+                              else if (isTextBoxTarget) applyTextBoxUpdate((tb) => ({ ...tb, italic: !tb.italic }));
+                              else setNewBoxDraft((d) => ({ ...d, italic: !d.italic }));
+                            }}
+                            className={`h-7 rounded border flex items-center justify-center ${
+                              curItalic
+                                ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                                : 'bg-white dark:bg-[#0D1118] border-slate-300 dark:border-[#2C3546]'
+                            }`}
+                            title="Italic"
+                          >
+                            <Italic className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isEditingRunTarget) setRunDraft((d) => ({ ...d, underline: !d.underline }));
+                              else if (isRepTarget) applyRepUpdate((r) => ({ ...r, underline: !r.underline }));
+                              else if (isTextBoxTarget)
+                                applyTextBoxUpdate((tb) => ({ ...tb, underline: !tb.underline }));
+                              else setNewBoxDraft((d) => ({ ...d, underline: !d.underline }));
+                            }}
+                            className={`h-7 rounded border flex items-center justify-center ${
+                              curUnderline
+                                ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                                : 'bg-white dark:bg-[#0D1118] border-slate-300 dark:border-[#2C3546]'
+                            }`}
+                            title="Underline"
+                          >
+                            <Underline className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setActiveTool('strike')}
+                            className={`h-7 rounded border flex items-center justify-center ${
+                              activeTool === 'strike'
+                                ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                                : 'bg-white dark:bg-[#0D1118] border-slate-300 dark:border-[#2C3546]'
+                            }`}
+                            title="Strikethrough Tool"
+                          >
+                            <Strikethrough className="w-3.5 h-3.5" />
+                          </button>
+                          <label
+                            title={language === 'bn' ? 'টেক্সটের রঙ' : 'Text Color'}
+                            className="h-7 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] flex items-center justify-center cursor-pointer px-1"
+                          >
+                            <input
+                              type="color"
+                              value={curColor}
+                              onChange={(e) => {
+                                const c = e.target.value;
+                                setActiveColor(c);
+                                if (isEditingRunTarget) setRunDraft((d) => ({ ...d, color: c }));
+                                else if (isRepTarget) applyRepUpdate((r) => ({ ...r, color: c }));
+                                else if (isTextBoxTarget) applyTextBoxUpdate((tb) => ({ ...tb, color: c }));
+                                else setNewBoxDraft((d) => ({ ...d, color: c }));
+                              }}
+                              className="w-4 h-4 p-0 border-0 bg-transparent cursor-pointer"
+                            />
+                          </label>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 mt-1.5">
+                          {(['#0F172A', '#142B4A', '#2563EB', '#DC2626', '#16A34A'] as const).map((tc) => (
+                            <button
+                              key={`prop_tclr_${tc}`}
+                              type="button"
+                              onClick={() => {
+                                setActiveColor(tc);
+                                if (isEditingRunTarget) setRunDraft((d) => ({ ...d, color: tc }));
+                                else if (isRepTarget) applyRepUpdate((r) => ({ ...r, color: tc }));
+                                else if (isTextBoxTarget) applyTextBoxUpdate((tb) => ({ ...tb, color: tc }));
+                                else setNewBoxDraft((d) => ({ ...d, color: tc }));
+                              }}
+                              style={{ backgroundColor: tc }}
+                              className={`w-4 h-4 rounded-full border ${
+                                curColor.toUpperCase() === tc
+                                  ? 'border-slate-900 dark:border-white scale-115'
+                                  : 'border-transparent'
+                              }`}
+                              aria-label={`Text color ${tc}`}
+                            />
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Background Fill / Mask / Border / Rotate */}
+                      {isEditingRunTarget || isRepTarget ? (
+                        <div className="space-y-1.5">
+                          <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                            {t.editor.bgColor}
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <input
+                              type="color"
+                              value={isEditingRunTarget ? runDraft.backgroundColor : selectedRep!.backgroundColor || '#FFFFFF'}
+                              onChange={(e) => {
+                                const bg = e.target.value;
+                                if (isEditingRunTarget) setRunDraft((d) => ({ ...d, backgroundColor: bg }));
+                                else applyRepUpdate((r) => ({ ...r, backgroundColor: bg }));
+                              }}
+                              className="w-7 h-7 rounded border border-slate-300 dark:border-[#2C3546] bg-transparent p-0 cursor-pointer shrink-0"
+                            />
+                            {isEditingRunTarget && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  editingRun &&
+                                  setRunDraft((d) => ({ ...d, backgroundColor: sampleCanvasBgHex(editingRun) }))
+                                }
+                                className="flex-1 h-7 px-1.5 rounded bg-white dark:bg-[#0D1118] border border-slate-300 dark:border-[#2C3546] text-[10px] font-semibold truncate"
+                              >
+                                {t.editor.autoSampleBg}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isEditingRunTarget) setRunDraft((d) => ({ ...d, backgroundColor: '#FFFFFF' }));
+                                else applyRepUpdate((r) => ({ ...r, backgroundColor: '#FFFFFF' }));
+                              }}
+                              className="h-7 px-2 rounded bg-white text-slate-800 border border-slate-300 text-[10px] font-semibold"
+                            >
+                              #FFF
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isEditingRunTarget) setRunDraft((d) => ({ ...d, backgroundColor: '#FEF9C3' }));
+                                else applyRepUpdate((r) => ({ ...r, backgroundColor: '#FEF9C3' }));
+                              }}
+                              className="h-7 px-2 rounded bg-[#FEF9C3] text-slate-800 border border-slate-300 text-[10px] font-semibold"
+                            >
+                              #FEF
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5">
+                          <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                            {language === 'bn' ? 'পটভূমি / বর্ডার' : 'Fill & Box'}
+                          </div>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <select
+                              value={selectedTextBox?.backgroundColor || newBoxDraft.backgroundColor}
+                              onChange={(e) => {
+                                const bg = e.target.value;
+                                if (selectedTextBox) applyTextBoxUpdate((tb) => ({ ...tb, backgroundColor: bg }));
+                                else setNewBoxDraft((d) => ({ ...d, backgroundColor: bg }));
+                              }}
+                              className="h-7 px-2 rounded bg-white dark:bg-[#0D1118] border border-slate-300 dark:border-[#2C3546] text-[11px]"
+                            >
+                              {TEXTBOX_BG_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.value === 'transparent' ? 'None' : `Solid (${opt.label})`}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (selectedTextBox) {
+                                  if (isLiveInlineBox) commitInlineEdit(true);
+                                  else openEditAddedTextBox(selectedTextBox);
+                                } else {
+                                  setActiveTool('addText');
+                                }
+                              }}
+                              className="h-7 px-2 rounded bg-[#4F46E5] hover:bg-[#4338CA] text-white text-[11px] font-semibold flex items-center justify-center gap-1"
+                            >
+                              {isLiveInlineBox ? <Check className="w-3 h-3" /> : <Pencil className="w-3 h-3" />}
+                              <span>
+                                {isLiveInlineBox
+                                  ? language === 'bn'
+                                    ? 'সম্পন্ন'
+                                    : 'Done'
+                                  : selectedTextBox
+                                  ? language === 'bn'
+                                    ? 'এডিট'
+                                    : 'Edit Inline'
+                                  : language === 'bn'
+                                  ? 'যুক্ত'
+                                  : 'Place Box'}
+                              </span>
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (selectedTextBox) {
+                                  applyTextBoxUpdate((tb) => ({
+                                    ...tb,
+                                    borderColor: tb.borderColor ? undefined : tb.color,
+                                  }));
+                                } else {
+                                  setNewBoxDraft((d) => ({ ...d, border: !d.border }));
+                                }
+                              }}
+                              className={`h-7 px-2 rounded border text-[10px] font-semibold ${
+                                (selectedTextBox ? Boolean(selectedTextBox.borderColor) : newBoxDraft.border)
+                                  ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                                  : 'bg-white dark:bg-[#0D1118] border-slate-300 dark:border-[#2C3546]'
+                              }`}
+                            >
+                              {language === 'bn' ? 'বর্ডার' : 'Border'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (selectedTextBox) {
+                                  applyTextBoxUpdate((tb) => ({
+                                    ...tb,
+                                    rotation: ((tb.rotation || 0) + 90) % 360,
+                                  }));
+                                } else {
+                                  setNewBoxDraft((d) => ({ ...d, rotation: (d.rotation + 90) % 360 }));
+                                }
+                              }}
+                              className="h-7 px-2 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] text-[10px] font-semibold flex items-center justify-center gap-1"
+                            >
+                              <RotateCw className="w-3 h-3" />{' '}
+                              {selectedTextBox ? selectedTextBox.rotation || 0 : newBoxDraft.rotation}°
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Alignment & Letter Spacing */}
+                      <div className="space-y-2">
+                        <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                          {language === 'bn' ? 'অ্যালাইনমেন্ট ও ফাঁক' : 'Alignment & Spacing'}
+                        </div>
+                        <div className="grid grid-cols-3 gap-1">
+                          {(['left', 'center', 'right'] as const).map((al) => {
+                            const isAl = curAlign === al;
+                            const Icon = al === 'left' ? AlignLeft : al === 'center' ? AlignCenter : AlignRight;
+                            return (
+                              <button
+                                key={al}
+                                type="button"
+                                onClick={() => {
+                                  if (isEditingRunTarget) setRunDraft((d) => ({ ...d, align: al }));
+                                  else if (isRepTarget) applyRepUpdate((r) => ({ ...r, align: al }));
+                                  else if (isTextBoxTarget) applyTextBoxUpdate((tb) => ({ ...tb, align: al }));
+                                  else setNewBoxDraft((d) => ({ ...d, align: al }));
+                                }}
+                                className={`h-7 rounded border flex items-center justify-center ${
+                                  isAl
+                                    ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                                    : 'bg-white dark:bg-[#0D1118] border-slate-300 dark:border-[#2C3546]'
+                                }`}
+                              >
+                                <Icon className="w-3.5 h-3.5" />
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <label className="block space-y-0.5">
+                          <span className="flex justify-between text-[10px] text-slate-500 dark:text-slate-400">
+                            <span>{language === 'bn' ? 'অক্ষরের ফাঁক' : 'Letter Spacing'}</span>
+                            <span className="font-mono-nums">{curSpacing}px</span>
+                          </span>
+                          <input
+                            type="range"
+                            min={-1}
+                            max={6}
+                            step={0.5}
+                            value={curSpacing}
+                            onChange={(e) => {
+                              const sp = Number(e.target.value);
+                              if (isEditingRunTarget) setRunDraft((d) => ({ ...d, letterSpacing: sp }));
+                              else if (isRepTarget) applyRepUpdate((r) => ({ ...r, letterSpacing: sp }));
+                              else if (isTextBoxTarget)
+                                applyTextBoxUpdate((tb) => ({ ...tb, letterSpacing: sp }));
+                              else setNewBoxDraft((d) => ({ ...d, letterSpacing: sp }));
+                            }}
+                            className="w-full accent-[#4F46E5]"
+                          />
+                        </label>
+                      </div>
+
+                      {/* Nudge & Actions for active PDF Text Run */}
+                      {isEditingRunTarget && (
+                        <div className="space-y-1.5 pt-1 border-t border-slate-200 dark:border-[#242C3D]">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                              {t.editor.nudgePosition}
+                            </span>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => setRunDraft((d) => ({ ...d, dx: d.dx - 2 }))}
+                                className="w-6 h-6 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] font-bold"
+                              >
+                                ←
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setRunDraft((d) => ({ ...d, dy: d.dy - 2 }))}
+                                className="w-6 h-6 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] font-bold"
+                              >
+                                ↑
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setRunDraft((d) => ({ ...d, dy: d.dy + 2 }))}
+                                className="w-6 h-6 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] font-bold"
+                              >
+                                ↓
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setRunDraft((d) => ({ ...d, dx: d.dx + 2 }))}
+                                className="w-6 h-6 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] font-bold"
+                              >
+                                →
+                              </button>
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleApplyRunReplacement(false)}
+                              className="h-7 rounded bg-emerald-600 text-white text-[10px] font-semibold"
+                            >
+                              {t.editor.replaceText}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleApplyRunReplacement(true)}
+                              className="h-7 rounded bg-rose-600 text-white text-[10px] font-semibold"
+                            >
+                              {t.editor.deleteText}
+                            </button>
+                          </div>
+                          {editingRun && replacedRunIds.has(editingRun.id) && (
+                            <button
+                              type="button"
+                              onClick={handleRestoreRunOriginal}
+                              className="w-full h-7 rounded border border-amber-400/60 bg-amber-500/15 text-amber-300 text-[10px] font-semibold"
+                            >
+                              {t.editor.restoreOriginal}
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="flex gap-1.5 pt-1">
+                        <button
+                          type="button"
+                          onClick={handleScanMissingTextOcr}
+                          className="flex-1 h-7 px-2 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] text-[11px] font-medium flex items-center justify-center gap-1"
+                        >
+                          <ScanText className="w-3.5 h-3.5 text-[#4F46E5]" />
+                          <span>{language === 'bn' ? 'পৃষ্ঠা OCR' : 'OCR Page'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowFindModal(true)}
+                          className="flex-1 h-7 px-2 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] text-[11px] font-medium flex items-center justify-center gap-1"
+                        >
+                          <Search className="w-3.5 h-3.5 text-[#4F46E5]" />
+                          <span>{language === 'bn' ? 'খুঁজুন' : 'Find'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()
+              ) : (
+                <div className="space-y-3">
+                  {/* Palette & Stroke */}
+                  <div>
+                    <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+                      {language === 'bn' ? 'রঙ ও স্ট্রোক' : 'Color & Stroke'}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {PALETTE_COLORS.map((c) => (
+                        <button
+                          key={`prop_c_${c}`}
+                          type="button"
+                          onClick={() => {
+                            setActiveColor(c);
+                            if (selectedElements.length > 0) batchChangeColor(c);
+                          }}
+                          style={{ backgroundColor: c }}
+                          className={`w-5 h-5 rounded-full border-2 ${
+                            (selectedAnn?.color || activeColor).toLowerCase() === c.toLowerCase()
+                              ? 'border-slate-900 dark:border-white scale-110'
+                              : 'border-transparent'
+                          }`}
+                          aria-label={`Color ${c}`}
+                        />
+                      ))}
+                      <input
+                        type="color"
+                        value={selectedAnn?.color || activeColor}
+                        onChange={(e) => {
+                          setActiveColor(e.target.value);
+                          if (selectedElements.length > 0) batchChangeColor(e.target.value);
+                        }}
+                        className="w-6 h-6 rounded border border-slate-300 dark:border-[#2C3546] bg-transparent p-0 cursor-pointer"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-1.5 mt-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (selectedAnn) {
+                            commitState((prev) => ({
+                              ...prev,
+                              annotations: prev.annotations.map((an) =>
+                                an.id === selectedAnn.id
+                                  ? { ...an, strokeWidth: Math.max(1, (an.strokeWidth || 2.5) - 1) }
+                                  : an
+                              ),
+                            }));
+                          } else {
+                            setStrokeWidth((w) => Math.max(1, w - 1));
+                          }
+                        }}
+                        className="h-7 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] font-mono-nums text-[11px]"
+                      >
+                        - px
+                      </button>
+                      <div className="h-7 rounded border border-slate-200 dark:border-[#242C3D] flex items-center justify-center font-mono-nums text-[11px]">
+                        {(selectedAnn?.strokeWidth ?? strokeWidth).toFixed(0)} pt
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (selectedAnn) {
+                            commitState((prev) => ({
+                              ...prev,
+                              annotations: prev.annotations.map((an) =>
+                                an.id === selectedAnn.id
+                                  ? { ...an, strokeWidth: Math.min(18, (an.strokeWidth || 2.5) + 1) }
+                                  : an
+                              ),
+                            }));
+                          } else {
+                            setStrokeWidth((w) => Math.min(18, w + 1));
+                          }
+                        }}
+                        className="h-7 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] font-mono-nums text-[11px]"
+                      >
+                        + px
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Selected Picture In-Place Inspector (replaces Image Adjust & Crop Dialogs) */}
+                  {selectedImg && (
+                    <div className="space-y-2.5 pt-2 border-t border-slate-200 dark:border-[#242C3D]">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold text-[#4F46E5] dark:text-indigo-300">
+                          {t.editor.adjustImageTitle}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (croppingImageId === selectedImg.id) {
+                              setCroppingImageId(null);
+                              setCropDragHandle(null);
+                            } else {
+                              startInPlaceImageCrop(selectedImg);
+                            }
+                          }}
+                          className={`px-2 py-0.5 rounded text-[10px] font-semibold flex items-center gap-1 ${
+                            croppingImageId === selectedImg.id
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-[#4F46E5] text-white'
+                          }`}
+                        >
+                          <Crop className="w-3 h-3" />
+                          <span>{croppingImageId === selectedImg.id ? 'Cropping...' : 'Crop'}</span>
+                        </button>
+                      </div>
+
+                      {croppingImageId === selectedImg.id && (
+                        <div className="p-2 rounded bg-slate-200/70 dark:bg-[#0D1118] border border-[#4F46E5]/50 space-y-2">
+                          <div className="flex flex-wrap gap-1">
+                            {[
+                              { id: 'free', label: 'Free', ratio: null },
+                              { id: '1:1', label: '1:1', ratio: 1 },
+                              { id: '3:4', label: '3:4', ratio: 3 / 4 },
+                              { id: '4:3', label: '4:3', ratio: 4 / 3 },
+                              { id: '16:9', label: '16:9', ratio: 16 / 9 },
+                            ].map((preset) => (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                onClick={() => {
+                                  if (!preset.ratio) {
+                                    setCropInsets({ top: 0, right: 0, bottom: 0, left: 0 });
+                                    return;
+                                  }
+                                  const curRatio = selectedImg.width / Math.max(1, selectedImg.height);
+                                  if (curRatio > preset.ratio) {
+                                    const keepW = preset.ratio / curRatio;
+                                    const insetPct = Math.min(40, Math.max(0, Math.round(((1 - keepW) / 2) * 100)));
+                                    setCropInsets({ top: 0, bottom: 0, left: insetPct, right: insetPct });
+                                  } else {
+                                    const keepH = curRatio / preset.ratio;
+                                    const insetPct = Math.min(40, Math.max(0, Math.round(((1 - keepH) / 2) * 100)));
+                                    setCropInsets({ left: 0, right: 0, top: insetPct, bottom: insetPct });
+                                  }
+                                }}
+                                className="px-1.5 py-0.5 rounded bg-white dark:bg-[#192030] border border-slate-300 dark:border-[#2C3546] text-[10px] font-semibold"
+                              >
+                                {preset.label}
+                              </button>
+                            ))}
+                          </div>
+                          <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                            {(['top', 'bottom', 'left', 'right'] as const).map((side) => (
+                              <label key={side} className="block capitalize">
+                                <span className="flex justify-between text-slate-500">
+                                  <span>{side}</span>
+                                  <span className="font-mono-nums">{cropInsets[side]}%</span>
+                                </span>
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={45}
+                                  value={cropInsets[side]}
+                                  onChange={(e) =>
+                                    setCropInsets((prev) => ({ ...prev, [side]: Number(e.target.value) }))
+                                  }
+                                  className="w-full accent-[#4F46E5]"
+                                />
+                              </label>
+                            ))}
+                          </div>
+                          <div className="grid grid-cols-2 gap-1">
+                            <button
+                              type="button"
+                              onClick={applyInPlaceImageCrop}
+                              className="h-7 rounded bg-emerald-600 text-white text-[10px] font-semibold"
+                            >
+                              {t.editor.applyCrop}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCroppingImageId(null);
+                                setCropDragHandle(null);
+                              }}
+                              className="h-7 rounded border border-slate-300 dark:border-[#2C3546] text-[10px] font-semibold"
+                            >
+                              {t.files.cancel}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-3 gap-1 items-end text-[10px]">
+                        <label className="block">
+                          <span className="text-slate-500">W (pt)</span>
+                          <input
+                            type="number"
+                            min={20}
+                            max={Math.round(pageSize.width)}
+                            value={Math.round(selectedImg.width)}
+                            onChange={(e) => {
+                              const nextW = Math.max(20, Math.min(pageSize.width, Number(e.target.value) || 20));
+                              const ratio = selectedImg.width / Math.max(1, selectedImg.height);
+                              const nextH =
+                                selectedImg.lockAspect !== false
+                                  ? Math.max(20, Math.round(nextW / ratio))
+                                  : selectedImg.height;
+                              commitState((prev) => ({
+                                ...prev,
+                                addedImages: prev.addedImages.map((im) =>
+                                  im.id === selectedImg.id ? { ...im, width: nextW, height: nextH } : im
+                                ),
+                              }));
+                            }}
+                            className="w-full h-7 px-1.5 rounded bg-white dark:bg-[#0D1118] border border-slate-300 dark:border-[#2C3546] font-mono-nums"
+                          />
+                        </label>
+                        <label className="block">
+                          <span className="text-slate-500">H (pt)</span>
+                          <input
+                            type="number"
+                            min={20}
+                            max={Math.round(pageSize.height)}
+                            value={Math.round(selectedImg.height)}
+                            onChange={(e) => {
+                              const nextH = Math.max(20, Math.min(pageSize.height, Number(e.target.value) || 20));
+                              const ratio = selectedImg.width / Math.max(1, selectedImg.height);
+                              const nextW =
+                                selectedImg.lockAspect !== false
+                                  ? Math.max(20, Math.round(nextH * ratio))
+                                  : selectedImg.width;
+                              commitState((prev) => ({
+                                ...prev,
+                                addedImages: prev.addedImages.map((im) =>
+                                  im.id === selectedImg.id ? { ...im, width: nextW, height: nextH } : im
+                                ),
+                              }));
+                            }}
+                            className="w-full h-7 px-1.5 rounded bg-white dark:bg-[#0D1118] border border-slate-300 dark:border-[#2C3546] font-mono-nums"
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            commitState((prev) => ({
+                              ...prev,
+                              addedImages: prev.addedImages.map((im) =>
+                                im.id === selectedImg.id ? { ...im, lockAspect: im.lockAspect === false } : im
+                              ),
+                            }))
+                          }
+                          className={`h-7 px-1.5 rounded border flex items-center justify-center gap-0.5 font-semibold ${
+                            selectedImg.lockAspect !== false
+                              ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                              : 'bg-white dark:bg-[#0D1118] border-slate-300 dark:border-[#2C3546]'
+                          }`}
+                          title={selectedImg.lockAspect !== false ? t.editor.lockAspect : t.editor.freeAspect}
+                        >
+                          {selectedImg.lockAspect !== false ? (
+                            <Lock className="w-3 h-3" />
+                          ) : (
+                            <Unlock className="w-3 h-3" />
+                          )}
+                          <span>Ratio</span>
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-1 text-[10px]">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            commitState((prev) => ({
+                              ...prev,
+                              addedImages: prev.addedImages.map((im) =>
+                                im.id === selectedImg.id
+                                  ? { ...im, x: Math.max(0, Math.round((pageSize.width - im.width) / 2)) }
+                                  : im
+                              ),
+                            }))
+                          }
+                          className="h-7 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] font-medium"
+                        >
+                          {t.editor.centerH}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            commitState((prev) => ({
+                              ...prev,
+                              addedImages: prev.addedImages.map((im) =>
+                                im.id === selectedImg.id
+                                  ? { ...im, y: Math.max(0, Math.round((pageSize.height - im.height) / 2)) }
+                                  : im
+                              ),
+                            }))
+                          }
+                          className="h-7 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] font-medium"
+                        >
+                          {t.editor.centerV}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const targetW = Math.max(80, Math.round(pageSize.width - 48));
+                            const targetH = Math.max(
+                              24,
+                              Math.round((targetW / Math.max(1, selectedImg.width)) * selectedImg.height)
+                            );
+                            commitState((prev) => ({
+                              ...prev,
+                              addedImages: prev.addedImages.map((im) =>
+                                im.id === selectedImg.id ? { ...im, x: 24, width: targetW, height: targetH } : im
+                              ),
+                            }));
+                          }}
+                          className="h-7 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] font-medium"
+                        >
+                          {t.editor.fitPageWidth}
+                        </button>
+                      </div>
+
+                      <label className="block text-[10px]">
+                        <span className="flex justify-between text-slate-500">
+                          <span>{t.editor.fineRotate}</span>
+                          <span className="font-mono-nums">{selectedImg.rotation || 0}°</span>
+                        </span>
+                        <input
+                          type="range"
+                          min={-180}
+                          max={180}
+                          value={selectedImg.rotation > 180 ? selectedImg.rotation - 360 : selectedImg.rotation}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            commitState((prev) => ({
+                              ...prev,
+                              addedImages: prev.addedImages.map((im) =>
+                                im.id === selectedImg.id ? { ...im, rotation: val } : im
+                              ),
+                            }));
+                          }}
+                          className="w-full accent-[#4F46E5]"
+                        />
+                      </label>
+
+                      <div className="flex gap-1 text-[10px]">
+                        {[-90, 0, 90].map((deg) => (
+                          <button
+                            key={deg}
+                            type="button"
+                            onClick={() =>
+                              commitState((prev) => ({
+                                ...prev,
+                                addedImages: prev.addedImages.map((im) =>
+                                  im.id === selectedImg.id ? { ...im, rotation: deg } : im
+                                ),
+                              }))
+                            }
+                            className={`flex-1 h-7 rounded border font-mono-nums ${
+                              (selectedImg.rotation || 0) === deg
+                                ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                                : 'bg-white dark:bg-[#0D1118] border-slate-300 dark:border-[#2C3546]'
+                            }`}
+                          >
+                            {deg}°
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            commitState((prev) => ({
+                              ...prev,
+                              addedImages: prev.addedImages.map((im) =>
+                                im.id === selectedImg.id ? { ...im, flipX: !im.flipX } : im
+                              ),
+                            }))
+                          }
+                          className={`px-2 h-7 rounded border ${
+                            selectedImg.flipX
+                              ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                              : 'bg-white dark:bg-[#0D1118] border-slate-300 dark:border-[#2C3546]'
+                          }`}
+                          title={t.editor.flipH}
+                        >
+                          <FlipHorizontal2 className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            commitState((prev) => ({
+                              ...prev,
+                              addedImages: prev.addedImages.map((im) =>
+                                im.id === selectedImg.id ? { ...im, flipY: !im.flipY } : im
+                              ),
+                            }))
+                          }
+                          className={`px-2 h-7 rounded border ${
+                            selectedImg.flipY
+                              ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                              : 'bg-white dark:bg-[#0D1118] border-slate-300 dark:border-[#2C3546]'
+                          }`}
+                          title={t.editor.flipV}
+                        >
+                          <FlipVertical2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      <div className="space-y-1.5 text-[10px]">
+                        <label className="block">
+                          <span className="flex justify-between text-slate-500">
+                            <span>{t.editor.opacity}</span>
+                            <span className="font-mono-nums">{Math.round((selectedImg.opacity ?? 1) * 100)}%</span>
+                          </span>
+                          <input
+                            type="range"
+                            min={10}
+                            max={100}
+                            value={Math.round((selectedImg.opacity ?? 1) * 100)}
+                            onChange={(e) => {
+                              const op = Number(e.target.value) / 100;
+                              commitState((prev) => ({
+                                ...prev,
+                                addedImages: prev.addedImages.map((im) =>
+                                  im.id === selectedImg.id ? { ...im, opacity: op } : im
+                                ),
+                              }));
+                            }}
+                            className="w-full accent-[#4F46E5]"
+                          />
+                        </label>
+                        <div className="grid grid-cols-2 gap-2">
+                          <label className="block">
+                            <span className="flex justify-between text-slate-500">
+                              <span>{t.editor.brightness}</span>
+                              <span className="font-mono-nums">{selectedImg.brightness ?? 100}%</span>
+                            </span>
+                            <input
+                              type="range"
+                              min={50}
+                              max={150}
+                              value={selectedImg.brightness ?? 100}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                commitState((prev) => ({
+                                  ...prev,
+                                  addedImages: prev.addedImages.map((im) =>
+                                    im.id === selectedImg.id ? { ...im, brightness: val } : im
+                                  ),
+                                }));
+                              }}
+                              className="w-full accent-[#4F46E5]"
+                            />
+                          </label>
+                          <label className="block">
+                            <span className="flex justify-between text-slate-500">
+                              <span>{t.editor.contrast}</span>
+                              <span className="font-mono-nums">{selectedImg.contrast ?? 100}%</span>
+                            </span>
+                            <input
+                              type="range"
+                              min={50}
+                              max={150}
+                              value={selectedImg.contrast ?? 100}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                commitState((prev) => ({
+                                  ...prev,
+                                  addedImages: prev.addedImages.map((im) =>
+                                    im.id === selectedImg.id ? { ...im, contrast: val } : im
+                                  ),
+                                }));
+                              }}
+                              className="w-full accent-[#4F46E5]"
+                            />
+                          </label>
+                        </div>
+                      </div>
+
+                      <div className="flex gap-1 text-[10px]">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            commitState((prev) => ({
+                              ...prev,
+                              addedImages: prev.addedImages.map((im) =>
+                                im.id === selectedImg.id ? { ...im, grayscale: !im.grayscale } : im
+                              ),
+                            }))
+                          }
+                          className={`flex-1 h-7 rounded border font-semibold ${
+                            selectedImg.grayscale
+                              ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                              : 'bg-white dark:bg-[#0D1118] border-slate-300 dark:border-[#2C3546]'
+                          }`}
+                        >
+                          {t.editor.grayscale}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const img = new Image();
+                            img.onerror = () => flashStatus('Unable to process selected image.', 2800);
+                            img.onload = () => {
+                              const c = document.createElement('canvas');
+                              c.width = img.naturalWidth || 200;
+                              c.height = img.naturalHeight || 200;
+                              let cleanUrl = '';
+                              try {
+                                const ctx = c.getContext('2d');
+                                if (!ctx) return;
+                                ctx.drawImage(img, 0, 0);
+                                const imgData = ctx.getImageData(0, 0, c.width, c.height);
+                                const d = imgData.data;
+                                for (let i = 0; i < d.length; i += 4) {
+                                  const r = d[i];
+                                  const g = d[i + 1];
+                                  const b = d[i + 2];
+                                  if (r > 228 && g > 228 && b > 228) {
+                                    d[i + 3] = 0;
+                                  } else if (r > 205 && g > 205 && b > 205) {
+                                    d[i + 3] = Math.round(d[i + 3] * 0.35);
+                                  }
+                                }
+                                ctx.putImageData(imgData, 0, 0);
+                                cleanUrl = c.toDataURL('image/png');
+                              } finally {
+                                c.width = 0;
+                                c.height = 0;
+                              }
+                              commitState((prev) => ({
+                                ...prev,
+                                addedImages: prev.addedImages.map((im) =>
+                                  im.id === selectedImg.id ? { ...im, dataUrl: cleanUrl } : im
+                                ),
+                              }));
+                            };
+                            img.src = selectedImg.dataUrl;
+                          }}
+                          className="flex-1 h-7 px-1 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] font-semibold truncate"
+                        >
+                          {t.editor.removeWhiteBg}
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 text-[10px]">
+                        <label className="block">
+                          <span className="flex justify-between text-slate-500">
+                            <span>{t.editor.cornerRadius}</span>
+                            <span className="font-mono-nums">{selectedImg.borderRadius ?? 0}%</span>
+                          </span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={50}
+                            value={selectedImg.borderRadius ?? 0}
+                            onChange={(e) => {
+                              const val = Number(e.target.value);
+                              commitState((prev) => ({
+                                ...prev,
+                                addedImages: prev.addedImages.map((im) =>
+                                  im.id === selectedImg.id ? { ...im, borderRadius: val } : im
+                                ),
+                              }));
+                            }}
+                            className="w-full accent-[#4F46E5]"
+                          />
+                        </label>
+                        <div>
+                          <span className="flex justify-between text-slate-500 mb-0.5">
+                            <span>{t.editor.frameBorder}</span>
+                            <span className="font-mono-nums">{selectedImg.borderWidth ?? 0}pt</span>
+                          </span>
+                          <div className="flex items-center gap-0.5">
+                            {[0, 1.5, 3, 5].map((bw) => (
+                              <button
+                                key={bw}
+                                type="button"
+                                onClick={() =>
+                                  commitState((prev) => ({
+                                    ...prev,
+                                    addedImages: prev.addedImages.map((im) =>
+                                      im.id === selectedImg.id ? { ...im, borderWidth: bw } : im
+                                    ),
+                                  }))
+                                }
+                                className={`flex-1 h-6 rounded border font-mono-nums ${
+                                  (selectedImg.borderWidth ?? 0) === bw
+                                    ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                                    : 'bg-white dark:bg-[#0D1118] border-slate-300 dark:border-[#2C3546]'
+                                }`}
+                              >
+                                {bw}
+                              </button>
+                            ))}
+                            <input
+                              type="color"
+                              value={selectedImg.borderColor || '#142B4A'}
+                              onChange={(e) =>
+                                commitState((prev) => ({
+                                  ...prev,
+                                  addedImages: prev.addedImages.map((im) =>
+                                    im.id === selectedImg.id ? { ...im, borderColor: e.target.value } : im
+                                  ),
+                                }))
+                              }
+                              className="w-6 h-6 rounded shrink-0"
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          commitState((prev) => ({
+                            ...prev,
+                            addedImages: prev.addedImages.map((im) =>
+                              im.id === selectedImg.id
+                                ? {
+                                    ...im,
+                                    rotation: 0,
+                                    opacity: 1,
+                                    flipX: false,
+                                    flipY: false,
+                                    brightness: 100,
+                                    contrast: 100,
+                                    grayscale: false,
+                                    borderRadius: 0,
+                                    borderWidth: 0,
+                                    lockAspect: true,
+                                  }
+                                : im
+                            ),
+                          }))
+                        }
+                        className="w-full h-7 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] text-[10px] font-semibold"
+                      >
+                        {t.editor.resetImage}
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Selected Sticky Note Live Inspector */}
+                  {selectedAnn?.kind === 'sticky' && (() => {
+                    const isLiveSticky =
+                      inlineEditTarget?.kind === 'sticky' && inlineEditTarget.id === selectedAnn.id;
+                    const stickyUpdater = (fn: (prev: PdfEditorState) => PdfEditorState) =>
+                      isLiveSticky ? updateStateLive(fn) : commitState(fn);
+                    const curGeo = computeStickyArrowGeometry(selectedAnn);
+                    const curLen = Math.round(curGeo.hasArrow ? curGeo.length : 44);
+                    return (
+                      <div className="space-y-2.5 pt-2 border-t border-slate-200 dark:border-[#242C3D]">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-bold text-amber-500">
+                            {language === 'bn' ? 'স্টিকি নোট' : 'Sticky Note'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isLiveSticky) commitInlineEdit(true);
+                              else openEditStickyNote(selectedAnn);
+                            }}
+                            className="px-2 py-0.5 rounded bg-[#4F46E5] text-white text-[10px] font-semibold"
+                          >
+                            {isLiveSticky ? 'Done' : 'Edit Inline'}
+                          </button>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1">
+                            {STICKY_THEMES.map((th) => (
+                              <button
+                                key={th.id}
+                                type="button"
+                                onClick={() =>
+                                  stickyUpdater((prev) => ({
+                                    ...prev,
+                                    annotations: prev.annotations.map((an) =>
+                                      an.id === selectedAnn.id ? { ...an, fillColor: th.bg, color: th.accent } : an
+                                    ),
+                                  }))
+                                }
+                                title={th.name}
+                                style={{ backgroundColor: th.bg, borderColor: th.accent }}
+                                className={`w-5 h-5 rounded-full border-2 ${
+                                  selectedAnn.fillColor === th.bg ? 'scale-110 ring-1 ring-[#4F46E5]' : ''
+                                }`}
+                              />
+                            ))}
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                stickyUpdater((prev) => ({
+                                  ...prev,
+                                  annotations: prev.annotations.map((an) =>
+                                    an.id === selectedAnn.id
+                                      ? { ...an, fontSize: Math.max(7, (an.fontSize || 10) - 1) }
+                                      : an
+                                  ),
+                                }))
+                              }
+                              className="w-6 h-6 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] font-bold"
+                            >
+                              -
+                            </button>
+                            <span className="font-mono-nums text-[10px] w-5 text-center">
+                              {Math.round(selectedAnn.fontSize || 10)}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                stickyUpdater((prev) => ({
+                                  ...prev,
+                                  annotations: prev.annotations.map((an) =>
+                                    an.id === selectedAnn.id
+                                      ? { ...an, fontSize: Math.min(22, (an.fontSize || 10) + 1) }
+                                      : an
+                                  ),
+                                }))
+                              }
+                              className="w-6 h-6 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] font-bold"
+                            >
+                              +
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <div className="grid grid-cols-3 gap-0.5 shrink-0">
+                            {([
+                              { side: 'top-left', label: '↖' },
+                              { side: 'top', label: '↑' },
+                              { side: 'top-right', label: '↗' },
+                              { side: 'left', label: '←' },
+                              { side: 'none', label: '✕' },
+                              { side: 'right', label: '→' },
+                              { side: 'bottom-left', label: '↙' },
+                              { side: 'bottom', label: '↓' },
+                              { side: 'bottom-right', label: '↘' },
+                            ] as const).map((item) => (
+                              <button
+                                key={item.side}
+                                type="button"
+                                onClick={() =>
+                                  stickyUpdater((prev) => ({
+                                    ...prev,
+                                    annotations: prev.annotations.map((an) => {
+                                      if (an.id !== selectedAnn.id) return an;
+                                      if (item.side === 'none') {
+                                        return { ...an, stickyArrow: 'none', stickyTipX: undefined, stickyTipY: undefined };
+                                      }
+                                      const bw = Math.max(84, an.width || 165);
+                                      const bh = Math.max(44, an.height || 76);
+                                      const tip = computeDefaultStickyTip(
+                                        an.x,
+                                        an.y,
+                                        bw,
+                                        bh,
+                                        item.side,
+                                        curLen,
+                                        pageSize.width,
+                                        pageSize.height
+                                      );
+                                      return { ...an, stickyArrow: item.side, stickyTipX: tip.tipX, stickyTipY: tip.tipY };
+                                    }),
+                                  }))
+                                }
+                                className={`w-6 h-6 rounded border text-[10px] font-bold ${
+                                  (selectedAnn.stickyArrow || 'top-left') === item.side
+                                    ? 'bg-amber-500 text-white border-amber-500'
+                                    : 'bg-white dark:bg-[#0D1118] border-slate-300 dark:border-[#2C3546]'
+                                }`}
+                              >
+                                {item.label}
+                              </button>
+                            ))}
+                          </div>
+                          {selectedAnn.stickyArrow !== 'none' && (
+                            <label className="flex-1 text-[10px] space-y-1">
+                              <span className="flex justify-between text-slate-500">
+                                <span>{t.editor.arrowLength}</span>
+                                <span className="font-mono-nums">{curLen}pt</span>
+                              </span>
+                              <input
+                                type="range"
+                                min={16}
+                                max={200}
+                                value={curLen}
+                                onChange={(e) => {
+                                  const nextLen = Number(e.target.value);
+                                  stickyUpdater((prev) => ({
+                                    ...prev,
+                                    annotations: prev.annotations.map((an) => {
+                                      if (an.id !== selectedAnn.id) return an;
+                                      const g = computeStickyArrowGeometry(an);
+                                      if (g.hasArrow && g.length > 1) {
+                                        const ux = (g.tipX - g.startX) / g.length;
+                                        const uy = (g.tipY - g.startY) / g.length;
+                                        return {
+                                          ...an,
+                                          stickyTipX: Math.round(Math.max(8, Math.min(pageSize.width - 8, g.startX + ux * nextLen))),
+                                          stickyTipY: Math.round(Math.max(8, Math.min(pageSize.height - 8, g.startY + uy * nextLen))),
+                                        };
+                                      }
+                                      return an;
+                                    }),
+                                  }));
+                                }}
+                                className="w-full accent-amber-500"
+                              />
+                            </label>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Selected Stamp Live Inspector */}
+                  {selectedAnn?.kind === 'stamp' && (
+                    <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-[#242C3D]">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold text-[#4F46E5] dark:text-indigo-300">
+                          {t.editor.stampEditTitle}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (inlineEditTarget?.kind === 'stamp' && inlineEditTarget.id === selectedAnn.id) {
+                              commitInlineEdit(false);
+                            } else {
+                              openEditStamp(selectedAnn);
+                            }
+                          }}
+                          className="px-2 py-0.5 rounded bg-[#4F46E5] text-white text-[10px] font-semibold"
+                        >
+                          {inlineEditTarget?.id === selectedAnn.id ? 'Done' : 'Edit Inline'}
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        value={selectedAnn.comment || selectedAnn.dateStr || ''}
+                        onChange={(e) => {
+                          const txt = e.target.value;
+                          const fs = selectedAnn.fontSize || 10;
+                          const nextW = Math.max(84, (txt.trim().length || 4) * (fs * 0.72) + 24);
+                          const updater = inlineEditTarget?.id === selectedAnn.id ? updateStateLive : commitState;
+                          updater((prev) => ({
+                            ...prev,
+                            annotations: prev.annotations.map((an) =>
+                              an.id === selectedAnn.id ? { ...an, comment: txt, width: Math.round(nextW) } : an
+                            ),
+                          }));
+                        }}
+                        className="w-full h-7 px-2 rounded bg-white dark:bg-[#0D1118] border border-slate-300 dark:border-[#2C3546] text-[11px] font-bold"
+                      />
+                      <div className="flex flex-wrap gap-1">
+                        {(['APPROVED', 'CONFIDENTIAL', 'DRAFT', 'PAID', 'URGENT'] as const).map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => {
+                              const fs = selectedAnn.fontSize || 10;
+                              const nextW = Math.max(84, preset.length * (fs * 0.72) + 24);
+                              commitState((prev) => ({
+                                ...prev,
+                                annotations: prev.annotations.map((an) =>
+                                  an.id === selectedAnn.id ? { ...an, comment: preset, width: Math.round(nextW) } : an
+                                ),
+                              }));
+                            }}
+                            className="px-1.5 py-0.5 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] text-[9px] font-bold"
+                          >
+                            {preset}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="grid grid-cols-3 gap-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            commitState((prev) => ({
+                              ...prev,
+                              annotations: prev.annotations.map((an) =>
+                                an.id === selectedAnn.id
+                                  ? { ...an, fillColor: an.fillColor ? undefined : an.color }
+                                  : an
+                              ),
+                            }))
+                          }
+                          className={`h-7 px-1 rounded border text-[10px] font-semibold ${
+                            selectedAnn.fillColor
+                              ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                              : 'bg-white dark:bg-[#0D1118] border-slate-300 dark:border-[#2C3546]'
+                          }`}
+                        >
+                          {selectedAnn.fillColor ? t.editor.stampSolid : t.editor.stampOutline}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            commitState((prev) => ({
+                              ...prev,
+                              annotations: prev.annotations.map((an) =>
+                                an.id === selectedAnn.id
+                                  ? { ...an, fontSize: Math.min(26, (an.fontSize || 10) + 2) }
+                                  : an
+                              ),
+                            }))
+                          }
+                          className="h-7 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] text-[10px] font-bold"
+                        >
+                          A+
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            commitState((prev) => ({
+                              ...prev,
+                              annotations: prev.annotations.map((an) =>
+                                an.id === selectedAnn.id
+                                  ? { ...an, rotation: ((an.rotation || 0) + 90) % 360 }
+                                  : an
+                              ),
+                            }))
+                          }
+                          className="h-7 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] text-[10px] font-semibold"
+                        >
+                          90°
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Selected Form Field Live Inspector */}
+                  {selectedAnn?.kind === 'formField' && (
+                    <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-[#242C3D]">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold text-[#4F46E5] dark:text-indigo-300">
+                          {language === 'bn' ? 'ফর্ম ফিল্ড' : 'Form Field'}
+                        </span>
+                        <span className="text-[10px] font-mono-nums text-slate-400">
+                          {Math.round(selectedAnn.width)}×{Math.round(selectedAnn.height)}pt
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1 text-[10px]">
+                        {(['text', 'checkbox', 'dropdown'] as const).map((ft) => (
+                          <button
+                            key={ft}
+                            type="button"
+                            onClick={() => {
+                              const ffUpdater = inlineEditTarget?.id === selectedAnn.id ? updateStateLive : commitState;
+                              ffUpdater((prev) => ({
+                                ...prev,
+                                annotations: prev.annotations.map((an) =>
+                                  an.id === selectedAnn.id
+                                    ? {
+                                        ...an,
+                                        fieldType: ft,
+                                        fieldDefault: ft === 'checkbox' ? 'false' : an.fieldDefault || '',
+                                        fieldOptions:
+                                          ft === 'dropdown' && (!an.fieldOptions || an.fieldOptions.length === 0)
+                                            ? ['Option 1', 'Option 2', 'Option 3']
+                                            : an.fieldOptions,
+                                      }
+                                    : an
+                                ),
+                              }));
+                            }}
+                            className={`h-7 rounded border font-semibold ${
+                              (selectedAnn.fieldType || 'text') === ft
+                                ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                                : 'bg-white dark:bg-[#0D1118] border-slate-300 dark:border-[#2C3546]'
+                            }`}
+                          >
+                            {ft === 'text' ? 'Text' : ft === 'checkbox' ? 'Check' : 'List'}
+                          </button>
+                        ))}
+                      </div>
+                      <label className="block text-[10px] space-y-0.5">
+                        <span className="text-slate-500">Field Name</span>
+                        <input
+                          type="text"
+                          value={selectedAnn.fieldName || ''}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            const ffUpdater = inlineEditTarget?.id === selectedAnn.id ? updateStateLive : commitState;
+                            ffUpdater((prev) => ({
+                              ...prev,
+                              annotations: prev.annotations.map((an) =>
+                                an.id === selectedAnn.id ? { ...an, fieldName: v } : an
+                              ),
+                            }));
+                          }}
+                          className="w-full h-7 px-2 rounded bg-white dark:bg-[#0D1118] border border-slate-300 dark:border-[#2C3546] text-[11px]"
+                        />
+                      </label>
+                      {(selectedAnn.fieldType || 'text') === 'checkbox' ? (
+                        <label className="flex items-center gap-2 p-1.5 rounded bg-white dark:bg-[#0D1118] border border-slate-300 dark:border-[#2C3546] cursor-pointer text-[11px]">
+                          <input
+                            type="checkbox"
+                            checked={selectedAnn.fieldDefault === 'true'}
+                            onChange={(e) => {
+                              const chk = e.target.checked ? 'true' : 'false';
+                              const ffUpdater = inlineEditTarget?.id === selectedAnn.id ? updateStateLive : commitState;
+                              ffUpdater((prev) => ({
+                                ...prev,
+                                annotations: prev.annotations.map((an) =>
+                                  an.id === selectedAnn.id ? { ...an, fieldDefault: chk } : an
+                                ),
+                              }));
+                            }}
+                            className="w-3.5 h-3.5 accent-[#4F46E5]"
+                          />
+                          <span>{language === 'bn' ? 'ডিফল্ট টিক চিহ্ন' : 'Checked by default'}</span>
+                        </label>
+                      ) : (
+                        <label className="block text-[10px] space-y-0.5">
+                          <span className="text-slate-500">Default Value</span>
+                          <input
+                            type="text"
+                            value={selectedAnn.fieldDefault || ''}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              const ffUpdater = inlineEditTarget?.id === selectedAnn.id ? updateStateLive : commitState;
+                              ffUpdater((prev) => ({
+                                ...prev,
+                                annotations: prev.annotations.map((an) =>
+                                  an.id === selectedAnn.id ? { ...an, fieldDefault: v } : an
+                                ),
+                              }));
+                            }}
+                            className="w-full h-7 px-2 rounded bg-white dark:bg-[#0D1118] border border-slate-300 dark:border-[#2C3546] text-[11px]"
+                          />
+                        </label>
+                      )}
+                      {selectedAnn.fieldType === 'dropdown' && (
+                        <label className="block text-[10px] space-y-0.5">
+                          <span className="text-slate-500">Options (one per line)</span>
+                          <textarea
+                            rows={3}
+                            value={(selectedAnn.fieldOptions || []).join('\n')}
+                            onChange={(e) => {
+                              const opts = e.target.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+                              const ffUpdater = inlineEditTarget?.id === selectedAnn.id ? updateStateLive : commitState;
+                              ffUpdater((prev) => ({
+                                ...prev,
+                                annotations: prev.annotations.map((an) =>
+                                  an.id === selectedAnn.id ? { ...an, fieldOptions: opts } : an
+                                ),
+                              }));
+                            }}
+                            className="w-full p-1.5 rounded bg-white dark:bg-[#0D1118] border border-slate-300 dark:border-[#2C3546] text-[11px]"
+                          />
+                        </label>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Selected Shape / Line / Arrow / Markup Live Inspector */}
+                  {selectedAnn &&
+                    selectedAnn.kind !== 'sticky' &&
+                    selectedAnn.kind !== 'stamp' &&
+                    selectedAnn.kind !== 'formField' &&
+                    selectedAnn.kind !== 'signature' && (
+                      <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-[#242C3D]">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-bold capitalize text-[#4F46E5] dark:text-indigo-300">
+                            {selectedAnn.kind}
+                          </span>
+                          {selectedAnn.kind === 'arrow' && (
+                            <span className="text-[10px] font-mono-nums text-slate-400">
+                              {Math.round((Math.atan2(selectedAnn.height, selectedAnn.width) * 180) / Math.PI)}° ·{' '}
+                              {Math.round(Math.hypot(selectedAnn.width, selectedAnn.height))}pt
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-4 gap-1 text-[10px]">
+                          {[
+                            { k: 'x', label: 'X', val: Math.round(selectedAnn.x) },
+                            { k: 'y', label: 'Y', val: Math.round(selectedAnn.y) },
+                            { k: 'width', label: 'W', val: Math.round(selectedAnn.width) },
+                            { k: 'height', label: 'H', val: Math.round(selectedAnn.height) },
+                          ].map((f) => (
+                            <label key={f.k} className="block">
+                              <span className="text-slate-500">{f.label}</span>
+                              <input
+                                type="number"
+                                value={f.val}
+                                onChange={(e) => {
+                                  const num = Number(e.target.value) || 0;
+                                  commitState((prev) => ({
+                                    ...prev,
+                                    annotations: prev.annotations.map((an) =>
+                                      an.id === selectedAnn.id ? { ...an, [f.k]: num } : an
+                                    ),
+                                  }));
+                                }}
+                                className="w-full h-7 px-1 rounded bg-white dark:bg-[#0D1118] border border-slate-300 dark:border-[#2C3546] font-mono-nums text-center"
+                              />
+                            </label>
+                          ))}
+                        </div>
+
+                        {selectedAnn.kind !== 'whiteout' && selectedAnn.kind !== 'redact' && (
+                          <label className="block text-[10px]">
+                            <span className="flex justify-between text-slate-500">
+                              <span>{t.editor.opacity}</span>
+                              <span className="font-mono-nums">
+                                {Math.round((selectedAnn.opacity ?? (selectedAnn.kind === 'highlight' ? 0.36 : 1)) * 100)}%
+                              </span>
+                            </span>
+                            <input
+                              type="range"
+                              min={10}
+                              max={100}
+                              value={Math.round((selectedAnn.opacity ?? (selectedAnn.kind === 'highlight' ? 0.36 : 1)) * 100)}
+                              onChange={(e) => {
+                                const op = Number(e.target.value) / 100;
+                                commitState((prev) => ({
+                                  ...prev,
+                                  annotations: prev.annotations.map((an) =>
+                                    an.id === selectedAnn.id ? { ...an, opacity: op } : an
+                                  ),
+                                }));
+                              }}
+                              className="w-full accent-[#4F46E5]"
+                            />
+                          </label>
+                        )}
+
+                        {(selectedAnn.kind === 'rect' || selectedAnn.kind === 'circle' || selectedAnn.kind === 'arrow') && (
+                          <div className="flex flex-wrap gap-1 text-[10px]">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                commitState((prev) => ({
+                                  ...prev,
+                                  annotations: prev.annotations.map((an) =>
+                                    an.id === selectedAnn.id
+                                      ? { ...an, lineStyle: an.lineStyle === 'dashed' ? 'solid' : 'dashed' }
+                                      : an
+                                  ),
+                                }))
+                              }
+                              className={`flex-1 h-7 px-2 rounded border font-semibold ${
+                                selectedAnn.lineStyle === 'dashed'
+                                  ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                                  : 'bg-white dark:bg-[#0D1118] border-slate-300 dark:border-[#2C3546]'
+                              }`}
+                            >
+                              {selectedAnn.lineStyle === 'dashed' ? t.editor.dashed : t.editor.solid}
+                            </button>
+                            {selectedAnn.kind === 'arrow' && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  commitState((prev) => ({
+                                    ...prev,
+                                    annotations: prev.annotations.map((an) => {
+                                      if (an.id !== selectedAnn.id) return an;
+                                      const order: Array<'single' | 'double' | 'line'> = ['single', 'double', 'line'];
+                                      const cur = an.arrowStyle || 'single';
+                                      return { ...an, arrowStyle: order[(order.indexOf(cur) + 1) % order.length] };
+                                    }),
+                                  }))
+                                }
+                                className="flex-1 h-7 px-2 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] font-semibold"
+                              >
+                                {(selectedAnn.arrowStyle || 'single') === 'double'
+                                  ? t.editor.arrowDouble
+                                  : (selectedAnn.arrowStyle || 'single') === 'line'
+                                  ? t.editor.arrowLine
+                                  : t.editor.arrowSingle}
+                              </button>
+                            )}
+                            {(selectedAnn.kind === 'rect' || selectedAnn.kind === 'circle') && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  commitState((prev) => ({
+                                    ...prev,
+                                    annotations: prev.annotations.map((an) =>
+                                      an.id === selectedAnn.id
+                                        ? { ...an, fillColor: an.fillColor ? undefined : an.color }
+                                        : an
+                                    ),
+                                  }))
+                                }
+                                className={`flex-1 h-7 px-2 rounded border font-semibold ${
+                                  selectedAnn.fillColor
+                                    ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                                    : 'bg-white dark:bg-[#0D1118] border-slate-300 dark:border-[#2C3546]'
+                                }`}
+                              >
+                                {t.editor.fillShape}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                  {/* Align Objects */}
+                  <div>
+                    <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+                      {language === 'bn' ? 'অবজেক্ট অ্যালাইন' : 'Align Selection'}
+                    </div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {([
+                        { id: 'left', label: 'Left' },
+                        { id: 'center', label: 'Center' },
+                        { id: 'right', label: 'Right' },
+                        { id: 'top', label: 'Top' },
+                        { id: 'middle', label: 'Middle' },
+                        { id: 'bottom', label: 'Bottom' },
+                      ] as const).map((a) => (
+                        <button
+                          key={a.id}
+                          type="button"
+                          onClick={() => alignSelectedElements(a.id)}
+                          className="h-7 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] hover:border-[#4F46E5] text-[10px] font-medium"
+                        >
+                          {a.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Arrange */}
+                  <div>
+                    <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+                      {language === 'bn' ? 'সাজানো ও লেয়ার' : 'Arrange'}
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => applyLayerAction('front')}
+                        className="h-7 px-2 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] text-[10px] font-medium"
+                      >
+                        {language === 'bn' ? 'সামনে আনুন' : 'Bring Front'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyLayerAction('back')}
+                        className="h-7 px-2 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] text-[10px] font-medium"
+                      >
+                        {language === 'bn' ? 'পেছনে পাঠান' : 'Send Back'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={groupSelectedElements}
+                        disabled={!selectedGroupMetrics.canGroup}
+                        className="h-7 px-2 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] text-[10px] font-medium disabled:opacity-40"
+                      >
+                        {language === 'bn' ? 'গ্রুপ' : 'Group'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={ungroupSelectedElements}
+                        disabled={!selectedGroupMetrics.anyGrouped}
+                        className="h-7 px-2 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] text-[10px] font-medium disabled:opacity-40"
+                      >
+                        {language === 'bn' ? 'আনগ্রুপ' : 'Ungroup'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {selectedElements.length > 0 && (
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        onClick={duplicateSelectedElement}
+                        className="flex-1 h-7 rounded border border-slate-300 dark:border-[#2C3546] bg-white dark:bg-[#0D1118] text-[10px] font-semibold"
+                      >
+                        {t.editor.duplicate}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={batchDeleteSelected}
+                        className="flex-1 h-7 rounded bg-rose-600 text-white text-[10px] font-semibold"
+                      >
+                        {language === 'bn' ? 'মুছুন' : 'Delete'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Page Objects Stack (matches Screenshot 2 bottom-right Page Objects list) */}
+              <div className="pt-2.5 border-t border-slate-300/80 dark:border-[#242C3D] space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1">
+                    <ChevronDown className="w-3 h-3" />
+                    <span>{language === 'bn' ? 'পৃষ্ঠার অবজেক্ট' : 'Page Objects'}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowLayerPanel(true)}
+                    className="text-[10px] font-semibold text-[#4F46E5] dark:text-indigo-400 hover:underline"
+                  >
+                    {language === 'bn' ? 'সব লেয়ার' : 'Layers'} ({unifiedPageItems.length})
+                  </button>
+                </div>
+
+                {unifiedPageItems.length === 0 ? (
+                  <p className="text-[10px] text-slate-400 py-2">
+                    {language === 'bn'
+                      ? 'এই পৃষ্ঠায় এখনও কোনো যুক্ত করা অবজেক্ট নেই'
+                      : 'No added objects on this page yet.'}
+                  </p>
+                ) : (
+                  <div className="space-y-1 max-h-[190px] overflow-y-auto pr-0.5">
+                    {[...unifiedPageItems].reverse().map((u) => {
+                      const sel = isElementSelected(u.kind, u.id);
+                      const label =
+                        u.kind === 'textBox'
+                          ? (u.item as AddedTextBox).text.slice(0, 18) || 'Text'
+                          : u.kind === 'image'
+                          ? 'Image'
+                          : (u.item as AnnotationOverlay).kind === 'rect'
+                          ? 'Rectangle'
+                          : (u.item as AnnotationOverlay).kind === 'circle'
+                          ? 'Circle'
+                          : (u.item as AnnotationOverlay).kind === 'formField'
+                          ? 'Form Field'
+                          : (u.item as AnnotationOverlay).kind === 'sticky'
+                          ? 'Sticky Note'
+                          : (u.item as AnnotationOverlay).kind === 'signature'
+                          ? 'Signature'
+                          : (u.item as AnnotationOverlay).kind;
+                      const isHidden = u.item.visible === false;
+                      return (
+                        <div
+                          key={`${u.kind}:${u.id}`}
+                          className={`flex items-center gap-1.5 px-2 py-1 rounded text-[11px] cursor-pointer transition-colors ${
+                            sel
+                              ? 'bg-[#4F46E5]/20 text-indigo-900 dark:text-indigo-200 font-semibold'
+                              : 'hover:bg-slate-200/70 dark:hover:bg-white/5 text-slate-700 dark:text-slate-300'
+                          }`}
+                          onClick={(e) => handleSelectLayerFromPanel({ kind: u.kind, id: u.id }, e.shiftKey)}
+                        >
+                          {u.kind === 'textBox' ? (
+                            <TypeIcon className="w-3.5 h-3.5 shrink-0 opacity-75" />
+                          ) : u.kind === 'image' ? (
+                            <ImagePlus className="w-3.5 h-3.5 shrink-0 opacity-75" />
+                          ) : (
+                            <Square className="w-3.5 h-3.5 shrink-0 opacity-75" />
+                          )}
+                          <span className="truncate flex-1 capitalize">{label}</span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleLayerVisibility({ kind: u.kind, id: u.id });
+                            }}
+                            aria-label="Toggle visibility"
+                            className="p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10"
+                          >
+                            {isHidden ? <EyeOff className="w-3 h-3 opacity-50" /> : <Eye className="w-3 h-3 opacity-80" />}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          </aside>
+        )}
+      </div>
+
+      {/* Bottom Editing Toolbar: Compact Contextual Bar + Touch Tool Dock (hidden duplicate tools in Windows Desktop Mode) */}
+      {(showContextualSubBar || !isDesktopMode) && (
+      <div className="relative bg-white dark:bg-[#141A24] border-t border-slate-200 dark:border-[#242C3D] pb-safe shrink-0">
         {showToolGrid && (
           <div className="absolute bottom-full left-2 right-2 sm:left-4 sm:right-auto sm:w-[440px] mb-2 z-40 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-3 space-y-3 max-h-[62vh] overflow-y-auto">
             <div className="flex items-center justify-between">
@@ -6745,8 +10641,8 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    beginTransaction('Adjust image');
-                    setShowImageAdjustModal(true);
+                    setPropertiesTab('objects');
+                    setShowPropertiesPanel(true);
                   }}
                   className="px-2.5 py-1 rounded-lg bg-[#2563EB] text-white font-semibold flex items-center gap-1 whitespace-nowrap shrink-0"
                 >
@@ -6755,13 +10651,17 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setCropInsets({ top: 0, right: 0, bottom: 0, left: 0 });
-                    setCropNaturalSize(null);
-                    setCropModalImg(selectedImg);
+                    if (croppingImageId === selectedImg.id) applyInPlaceImageCrop();
+                    else startInPlaceImageCrop(selectedImg);
                   }}
-                  className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold flex items-center gap-1 whitespace-nowrap shrink-0"
+                  className={`px-2 py-1 rounded-lg border font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                    croppingImageId === selectedImg.id
+                      ? 'bg-emerald-600 text-white border-emerald-600'
+                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                  }`}
                 >
-                  <Crop className="w-3.5 h-3.5" /> {language === 'bn' ? 'ক্রপ' : 'Crop'}
+                  <Crop className="w-3.5 h-3.5" />{' '}
+                  {croppingImageId === selectedImg.id ? t.editor.applyCrop : language === 'bn' ? 'ক্রপ' : 'Crop'}
                 </button>
                 <button
                   type="button"
@@ -7723,6 +11623,15 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
                     </button>
                   ))}
                 </div>
+                <label className="flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[10.5px] font-semibold cursor-pointer shrink-0">
+                  <input
+                    type="checkbox"
+                    checked={stylusPalmRejection}
+                    onChange={(e) => setStylusPalmRejection(e.target.checked)}
+                    className="w-3.5 h-3.5 accent-[#2563EB]"
+                  />
+                  <span>{language === 'bn' ? 'পাম রিজেক্ট' : 'Stylus Only'}</span>
+                </label>
                 {pageErasableCount > 0 && (
                   <button
                     type="button"
@@ -8171,180 +12080,181 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
           </div>
         )}
 
-        {/* Page switcher + expanded color palette + Save As Copy */}
-        <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-slate-100 dark:border-slate-800">
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              onClick={() => setPageNumber((p) => Math.max(1, p - 1))}
-              disabled={pageNumber <= 1}
-              className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg bg-slate-100 dark:bg-slate-800 disabled:opacity-40"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setPageJumpInput(String(pageNumber));
-                setShowPageJump((v) => !v);
-              }}
-              className="text-xs font-mono-nums px-1.5 py-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
-            >
-              {pageNumber}/{doc.pageCount}
-            </button>
-            <button
-              onClick={() => setPageNumber((p) => Math.min(doc.pageCount, p + 1))}
-              disabled={pageNumber >= doc.pageCount}
-              className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg bg-slate-100 dark:bg-slate-800 disabled:opacity-40"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
-          </div>
-
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 px-1">
-            {PALETTE_COLORS.map((c) => (
-              <button
-                key={c}
-                onClick={() => setActiveColor(c)}
-                className={`w-5 h-5 rounded-full border-2 shrink-0 ${
-                  activeColor.toLowerCase() === c.toLowerCase()
-                    ? 'border-slate-900 dark:border-white scale-115'
-                    : 'border-slate-300/60 dark:border-slate-700'
-                }`}
-                style={{ backgroundColor: c }}
-                aria-label={`Color ${c}`}
-              />
-            ))}
-            <input
-              type="color"
-              value={activeColor}
-              onChange={(e) => setActiveColor(e.target.value)}
-              aria-label="Custom color"
-              className="w-6 h-6 rounded-full border border-slate-300 dark:border-slate-600 cursor-pointer shrink-0 p-0 bg-transparent"
-            />
-          </div>
-
-          <button
-            onClick={() => handleSave('copy')}
-            disabled={saving}
-            className="min-h-[34px] px-2.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0"
-          >
-            {t.editor.saveCopy}
-          </button>
-        </div>
-
-        {/* Pinned All-Tools + Undo/Redo + Layers + Scrollable Horizontal Tools */}
-        <div className="flex items-center gap-1.5 px-2.5 py-2">
-          <button
-            type="button"
-            onClick={() => setShowToolGrid((v) => !v)}
-            title={t.editor.allTools}
-            aria-label={t.editor.allTools}
-            className={`min-h-[42px] min-w-[42px] px-2.5 rounded-xl flex items-center justify-center gap-1 text-xs font-semibold shrink-0 border transition-colors ${
-              showToolGrid
-                ? 'bg-[#142B4A] text-white border-[#142B4A]'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
-            }`}
-          >
-            <LayoutGrid className="w-4 h-4" />
-          </button>
-
-          <div className="flex items-center gap-1 shrink-0 border-r border-slate-200 dark:border-slate-700 pr-1.5">
-            <button
-              type="button"
-              onClick={handleUndo}
-              disabled={!canUndo}
-              title={`${t.editor.undo}${undoCount > 0 ? ` (${undoCount})` : ''}`}
-              aria-label={`${t.editor.undo} (${undoCount})`}
-              className="min-h-[42px] px-2 rounded-xl flex items-center justify-center gap-1 text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 disabled:opacity-35 transition-colors"
-            >
-              <Undo2 className="w-4 h-4" />
-              {undoCount > 0 && <span className="text-[10px] font-mono-nums font-bold">{undoCount}</span>}
-            </button>
-            <button
-              type="button"
-              onClick={handleRedo}
-              disabled={!canRedo}
-              title={`${t.editor.redo}${redoCount > 0 ? ` (${redoCount})` : ''}`}
-              aria-label={`${t.editor.redo} (${redoCount})`}
-              className="min-h-[42px] px-2 rounded-xl flex items-center justify-center gap-1 text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 disabled:opacity-35 transition-colors"
-            >
-              <Redo2 className="w-4 h-4" />
-              {redoCount > 0 && <span className="text-[10px] font-mono-nums font-bold">{redoCount}</span>}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setShowToolGrid(false);
-                setShowLayerPanel((v) => !v);
-              }}
-              title={t.editor.layersPanel}
-              aria-label={t.editor.layersPanel}
-              className={`min-h-[42px] px-2.5 rounded-xl flex items-center justify-center gap-1 text-xs font-semibold border transition-colors ${
-                showLayerPanel
-                  ? 'bg-[#2563EB] text-white border-[#2563EB] shadow-sm'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
-              }`}
-            >
-              <Layers className="w-4 h-4" />
-              <span className="hidden sm:inline">{t.editor.layersBtn}</span>
-              {unifiedPageItems.length > 0 && (
-                <span
-                  className={`text-[10px] font-mono-nums font-bold px-1 rounded ${
-                    showLayerPanel ? 'bg-white/20 text-white' : 'bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200'
-                  }`}
-                >
-                  {unifiedPageItems.length}
-                </span>
-              )}
-            </button>
-          </div>
-
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar flex-1">
-            {toolsList.map((tool) => {
-              const active = activeTool === tool.id;
-              return (
+        {/* Mobile/Tablet Quick Page + Palette + Tool Row (Windows uses Top Ribbon + Status Bar) */}
+        {!isDesktopMode && (
+          <>
+            <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-1 shrink-0">
                 <button
-                  key={tool.id}
+                  onClick={() => setPageNumber((p) => Math.max(1, p - 1))}
+                  disabled={pageNumber <= 1}
+                  className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg bg-slate-100 dark:bg-slate-800 disabled:opacity-40"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPageJumpInput(String(pageNumber));
+                    setShowPageJump((v) => !v);
+                  }}
+                  className="text-xs font-mono-nums px-1.5 py-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  {pageNumber}/{doc.pageCount}
+                </button>
+                <button
+                  onClick={() => setPageNumber((p) => Math.min(doc.pageCount, p + 1))}
+                  disabled={pageNumber >= doc.pageCount}
+                  className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg bg-slate-100 dark:bg-slate-800 disabled:opacity-40"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 px-1">
+                {PALETTE_COLORS.map((c) => (
+                  <button
+                    key={c}
+                    onClick={() => setActiveColor(c)}
+                    className={`w-5 h-5 rounded-full border-2 shrink-0 ${
+                      activeColor.toLowerCase() === c.toLowerCase()
+                        ? 'border-slate-900 dark:border-white scale-115'
+                        : 'border-slate-300/60 dark:border-slate-700'
+                    }`}
+                    style={{ backgroundColor: c }}
+                    aria-label={`Color ${c}`}
+                  />
+                ))}
+                <input
+                  type="color"
+                  value={activeColor}
+                  onChange={(e) => setActiveColor(e.target.value)}
+                  aria-label="Custom color"
+                  className="w-6 h-6 rounded-full border border-slate-300 dark:border-slate-600 cursor-pointer shrink-0 p-0 bg-transparent"
+                />
+              </div>
+
+              <button
+                onClick={() => handleSave('copy')}
+                disabled={saving}
+                className="min-h-[34px] px-2.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0"
+              >
+                {t.editor.saveCopy}
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5 px-2.5 py-2">
+              <button
+                type="button"
+                onClick={() => setShowToolGrid((v) => !v)}
+                title={t.editor.allTools}
+                aria-label={t.editor.allTools}
+                className={`min-h-[42px] min-w-[42px] px-2.5 rounded-xl flex items-center justify-center gap-1 text-xs font-semibold shrink-0 border transition-colors ${
+                  showToolGrid
+                    ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                }`}
+              >
+                <LayoutGrid className="w-4 h-4" />
+              </button>
+
+              <div className="flex items-center gap-1 shrink-0 border-r border-slate-200 dark:border-slate-700 pr-1.5">
+                <button
+                  type="button"
                   onClick={() => {
                     setShowToolGrid(false);
-                    setEyedropperActive(false);
-                    if (tool.id === 'addImage') {
-                      openImagePicker();
-                      return;
-                    }
-                    setSelectedElement(null);
-                    if (tool.id === 'signature') {
-                      setActiveTool('signature');
-                      if (!pendingSig) setShowSigModal(true);
-                      else flashStatus(t.editor.tapToPlaceSig, 2200);
-                      return;
-                    }
-                    if (tool.id === 'highlight' && activeColor === '#2563EB') {
-                      setActiveColor('#FACC15');
-                    }
-                    if (tool.id === 'stamp') {
-                      flashStatus(t.editor.tapToPlaceStamp, 2000);
-                    } else if (tool.id === 'addText') {
-                      flashStatus(t.editor.tapToPlaceText, 2000);
-                    } else if (tool.id === 'sticky') {
-                      flashStatus(t.editor.tapToPlaceSticky, 2000);
-                    }
-                    setActiveTool(tool.id);
+                    setShowLayerPanel((v) => !v);
                   }}
-                  className={`min-h-[42px] px-3 rounded-xl flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
-                    active
-                      ? 'bg-[#2563EB] text-white shadow-sm'
-                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
+                  title={t.editor.layersPanel}
+                  aria-label={t.editor.layersPanel}
+                  className={`min-h-[42px] px-2.5 rounded-xl flex items-center justify-center gap-1 text-xs font-semibold border transition-colors ${
+                    showLayerPanel
+                      ? 'bg-[#4F46E5] text-white border-[#4F46E5] shadow-sm'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
                   }`}
                 >
-                  {tool.icon}
-                  <span>{tool.label}</span>
+                  <Layers className="w-4 h-4" />
+                  {unifiedPageItems.length > 0 && (
+                    <span
+                      className={`text-[10px] font-mono-nums font-bold px-1 rounded ${
+                        showLayerPanel ? 'bg-white/20 text-white' : 'bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200'
+                      }`}
+                    >
+                      {unifiedPageItems.length}
+                    </span>
+                  )}
                 </button>
-              );
-            })}
-          </div>
-        </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setRadialMenu({
+                      open: true,
+                      x: typeof window !== 'undefined' ? window.innerWidth / 2 : 300,
+                      y: typeof window !== 'undefined' ? window.innerHeight - 170 : 400,
+                    })
+                  }
+                  title={language === 'bn' ? 'র‍্যাডিয়াল কুইক টুলস' : 'Radial Quick Tools'}
+                  aria-label={language === 'bn' ? 'র‍্যাডিয়াল কুইক টুলস' : 'Radial Quick Tools'}
+                  className="min-h-[42px] min-w-[38px] px-2 rounded-xl flex items-center justify-center bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700"
+                >
+                  <Sparkles className="w-4 h-4 text-[#4F46E5]" />
+                </button>
+              </div>
+
+              <div
+                role="toolbar"
+                aria-label="PDF editor tools"
+                onKeyDown={handleToolbarArrowKeyDown}
+                className="flex items-center gap-1.5 overflow-x-auto no-scrollbar flex-1"
+              >
+                {toolsList.map((tool) => {
+                  const active = activeTool === tool.id;
+                  return (
+                    <button
+                      key={tool.id}
+                      onClick={() => {
+                        setShowToolGrid(false);
+                        setEyedropperActive(false);
+                        if (tool.id === 'addImage') {
+                          openImagePicker();
+                          return;
+                        }
+                        setSelectedElement(null);
+                        if (tool.id === 'signature') {
+                          setActiveTool('signature');
+                          if (!pendingSig) setShowSigModal(true);
+                          else flashStatus(t.editor.tapToPlaceSig, 2200);
+                          return;
+                        }
+                        if (tool.id === 'highlight' && activeColor === '#2563EB') {
+                          setActiveColor('#FACC15');
+                        }
+                        if (tool.id === 'stamp') {
+                          flashStatus(t.editor.tapToPlaceStamp, 2000);
+                        } else if (tool.id === 'addText') {
+                          flashStatus(t.editor.tapToPlaceText, 2000);
+                        } else if (tool.id === 'sticky') {
+                          flashStatus(t.editor.tapToPlaceSticky, 2000);
+                        }
+                        setActiveTool(tool.id);
+                      }}
+                      className={`min-h-[42px] px-3 rounded-xl flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                        active
+                          ? 'bg-[#4F46E5] text-white shadow-sm'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
+                      }`}
+                    >
+                      {tool.icon}
+                      <span>{tool.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </>
+        )}
       </div>
+      )}
 
       <input
         ref={imageInputRef}
@@ -8354,1034 +12264,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         className="hidden"
       />
 
-      {/* Existing Text Run Editor Modal */}
-      {editingRun && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-t-3xl sm:rounded-3xl bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-3.5 max-h-[92vh] overflow-y-auto">
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-base font-bold text-[#142B4A] dark:text-white">
-                {t.editor.modifyText}
-              </h3>
-              <button
-                onClick={() => setEditingRun(null)}
-                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            {editingRun.str && (
-              <p className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                {editingRun.str}
-              </p>
-            )}
-
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <button
-                  type="button"
-                  onClick={() => {
-                    runTextareaRef.current?.focus();
-                    runTextareaRef.current?.select();
-                  }}
-                  className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200"
-                >
-                  {t.editor.selectAllText}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRunDraft((d) => ({ ...d, text: '' }));
-                    runTextareaRef.current?.focus();
-                  }}
-                  className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200"
-                >
-                  {t.editor.clearText}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCopiedTextFormat({
-                      fontSize: runDraft.fontSize,
-                      fontFamily: runDraft.fontFamily,
-                      color: runDraft.color,
-                      bold: runDraft.bold,
-                      italic: runDraft.italic,
-                      underline: runDraft.underline,
-                      align: runDraft.align,
-                    });
-                    setFormatPainterActive(true);
-                    flashStatus(language === 'bn' ? 'স্টাইল কপি হয়েছে' : 'Format style copied', 1800);
-                  }}
-                  className="px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 text-[11px] font-semibold flex items-center gap-1"
-                >
-                  <Paintbrush className="w-3 h-3" />
-                  {language === 'bn' ? 'স্টাইল কপি' : 'Copy Style'}
-                </button>
-                {copiedTextFormat && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setRunDraft((d) => ({
-                        ...d,
-                        fontSize: copiedTextFormat.fontSize,
-                        fontFamily: copiedTextFormat.fontFamily,
-                        color: copiedTextFormat.color,
-                        bold: copiedTextFormat.bold,
-                        italic: copiedTextFormat.italic,
-                        underline: copiedTextFormat.underline,
-                        align: copiedTextFormat.align,
-                      }))
-                    }
-                    className="px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/50 text-[#2563EB] dark:text-cyan-300 text-[11px] font-semibold"
-                  >
-                    {language === 'bn' ? 'স্টাইল দিন' : 'Paste Style'}
-                  </button>
-                )}
-              </div>
-              {replacedRunIds.has(editingRun.id) && (
-                <button
-                  type="button"
-                  onClick={handleRestoreRunOriginal}
-                  className="px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 text-[11px] font-semibold"
-                >
-                  {t.editor.restoreOriginal}
-                </button>
-              )}
-            </div>
-
-            <textarea
-              ref={runTextareaRef}
-              rows={2}
-              lang={/[\u0980-\u09FF]/.test(runDraft.text) ? 'bn' : undefined}
-              value={runDraft.text}
-              onChange={(e) => setRunDraft((d) => ({ ...d, text: e.target.value }))}
-              placeholder={t.editor.textPlaceholder}
-              style={{ fontFamily: getFontCssStack(runDraft.fontFamily) }}
-              className="w-full p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm leading-relaxed text-slate-900 dark:text-white"
-            />
-
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={runDraft.fontFamily}
-                onChange={(e) =>
-                  setRunDraft((d) => ({ ...d, fontFamily: e.target.value as PdfFontFamily }))
-                }
-                style={{ fontFamily: getFontCssStack(runDraft.fontFamily) }}
-                className="h-10 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
-              >
-                {OFFICIAL_FONT_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value} style={{ fontFamily: opt.cssStack }}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-              <div className="flex items-center border border-slate-200 dark:border-slate-700 rounded-xl bg-slate-50 dark:bg-slate-800 overflow-hidden">
-                <button
-                  type="button"
-                  onClick={() => setRunDraft((d) => ({ ...d, fontSize: Math.max(6, d.fontSize - 1) }))}
-                  className="h-10 px-2 text-xs font-bold hover:bg-slate-200/60 dark:hover:bg-slate-700"
-                >
-                  A-
-                </button>
-                <input
-                  type="number"
-                  min={6}
-                  max={72}
-                  value={runDraft.fontSize}
-                  onChange={(e) => setRunDraft((d) => ({ ...d, fontSize: Number(e.target.value) || 12 }))}
-                  className="w-11 h-10 px-1 bg-transparent text-center text-xs font-mono-nums"
-                />
-                <button
-                  type="button"
-                  onClick={() => setRunDraft((d) => ({ ...d, fontSize: Math.min(72, d.fontSize + 1) }))}
-                  className="h-10 px-2 text-xs font-bold hover:bg-slate-200/60 dark:hover:bg-slate-700"
-                >
-                  A+
-                </button>
-              </div>
-              <button
-                onClick={() => setRunDraft((d) => ({ ...d, bold: !d.bold }))}
-                className={`h-10 w-10 rounded-xl flex items-center justify-center border ${
-                  runDraft.bold ? 'bg-[#2563EB] text-white border-[#2563EB]' : 'border-slate-200 dark:border-slate-700'
-                }`}
-              >
-                <Bold className="w-4 h-4" />
-              </button>
-              <button
-                onClick={() => setRunDraft((d) => ({ ...d, italic: !d.italic }))}
-                className={`h-10 w-10 rounded-xl flex items-center justify-center border ${
-                  runDraft.italic ? 'bg-[#2563EB] text-white border-[#2563EB]' : 'border-slate-200 dark:border-slate-700'
-                }`}
-              >
-                <Italic className="w-4 h-4" />
-              </button>
-              <button
-                onClick={() => setRunDraft((d) => ({ ...d, underline: !d.underline }))}
-                className={`h-10 w-10 rounded-xl flex items-center justify-center border ${
-                  runDraft.underline ? 'bg-[#2563EB] text-white border-[#2563EB]' : 'border-slate-200 dark:border-slate-700'
-                }`}
-              >
-                <Underline className="w-4 h-4" />
-              </button>
-              <div className="flex items-center gap-1">
-                {(['#0F172A', '#142B4A', '#2563EB', '#DC2626', '#16A34A'] as const).map((tc) => (
-                  <button
-                    key={`run_clr_${tc}`}
-                    type="button"
-                    onClick={() => setRunDraft((d) => ({ ...d, color: tc }))}
-                    style={{ backgroundColor: tc }}
-                    className={`w-6 h-6 rounded-full border-2 shrink-0 ${
-                      runDraft.color.toUpperCase() === tc ? 'border-slate-900 dark:border-white scale-110' : 'border-transparent'
-                    }`}
-                    aria-label={`Text color ${tc}`}
-                  />
-                ))}
-                <input
-                  type="color"
-                  title={language === 'bn' ? 'টেক্সট রঙ' : 'Text color'}
-                  value={runDraft.color}
-                  onChange={(e) => setRunDraft((d) => ({ ...d, color: e.target.value }))}
-                  className="w-9 h-9 rounded-xl border border-slate-200 dark:border-slate-700 cursor-pointer"
-                />
-              </div>
-            </div>
-
-            <div className="flex items-center justify-between gap-2 text-xs px-2.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
-              <span className="font-semibold text-slate-600 dark:text-slate-300">
-                {t.editor.bgColor}
-              </span>
-              <div className="flex items-center gap-1.5">
-                <input
-                  type="color"
-                  value={runDraft.backgroundColor}
-                  onChange={(e) => setRunDraft((d) => ({ ...d, backgroundColor: e.target.value }))}
-                  className="w-8 h-8 rounded-lg border border-slate-200 dark:border-slate-700 cursor-pointer"
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    editingRun &&
-                    setRunDraft((d) => ({ ...d, backgroundColor: sampleCanvasBgHex(editingRun) }))
-                  }
-                  className="px-2.5 h-8 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold"
-                >
-                  {t.editor.autoSampleBg}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRunDraft((d) => ({ ...d, backgroundColor: '#FFFFFF' }))}
-                  className="px-2 h-8 rounded-lg bg-white text-slate-800 border border-slate-200 font-semibold"
-                >
-                  #FFF
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRunDraft((d) => ({ ...d, backgroundColor: '#FEF9C3' }))}
-                  className="px-2 h-8 rounded-lg bg-[#FEF9C3] text-slate-800 border border-slate-200 font-semibold"
-                >
-                  #FEF
-                </button>
-              </div>
-            </div>
-
-            {/* Alignment, Spacing, and fine position nudge */}
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-1">
-                {(['left', 'center', 'right'] as const).map((al) => (
-                  <button
-                    key={al}
-                    type="button"
-                    onClick={() => setRunDraft((d) => ({ ...d, align: al }))}
-                    className={`h-8 w-8 rounded-lg flex items-center justify-center border ${
-                      runDraft.align === al
-                        ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                        : 'border-slate-200 dark:border-slate-700'
-                    }`}
-                  >
-                    {al === 'left' ? (
-                      <AlignLeft className="w-3.5 h-3.5" />
-                    ) : al === 'center' ? (
-                      <AlignCenter className="w-3.5 h-3.5" />
-                    ) : (
-                      <AlignRight className="w-3.5 h-3.5" />
-                    )}
-                  </button>
-                ))}
-              </div>
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => setRunDraft((d) => ({ ...d, dx: d.dx - 2 }))}
-                  className="h-8 w-7 rounded-lg border border-slate-200 dark:border-slate-700 font-bold"
-                  title="Nudge left"
-                >
-                  ←
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRunDraft((d) => ({ ...d, dy: d.dy - 2 }))}
-                  className="h-8 w-7 rounded-lg border border-slate-200 dark:border-slate-700 font-bold"
-                  title="Nudge up"
-                >
-                  ↑
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRunDraft((d) => ({ ...d, dy: d.dy + 2 }))}
-                  className="h-8 w-7 rounded-lg border border-slate-200 dark:border-slate-700 font-bold"
-                  title="Nudge down"
-                >
-                  ↓
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRunDraft((d) => ({ ...d, dx: d.dx + 2 }))}
-                  className="h-8 w-7 rounded-lg border border-slate-200 dark:border-slate-700 font-bold"
-                  title="Nudge right"
-                >
-                  →
-                </button>
-                {(runDraft.dx !== 0 || runDraft.dy !== 0) && (
-                  <button
-                    type="button"
-                    onClick={() => setRunDraft((d) => ({ ...d, dx: 0, dy: 0 }))}
-                    className="h-8 px-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-[10px] font-mono-nums"
-                  >
-                    {runDraft.dx},{runDraft.dy}
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              {t.editor.dragToMoveTip}
-            </p>
-
-            <label className="flex items-center gap-2 text-xs">
-              <span className="text-slate-500 whitespace-nowrap">
-                {language === 'bn' ? 'ফাঁক' : 'Spacing'}: {runDraft.letterSpacing}px
-              </span>
-              <input
-                type="range"
-                min={-1}
-                max={6}
-                step={0.5}
-                value={runDraft.letterSpacing}
-                onChange={(e) =>
-                  setRunDraft((d) => ({ ...d, letterSpacing: Number(e.target.value) }))
-                }
-                className="flex-1 accent-[#2563EB]"
-              />
-            </label>
-
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                onClick={() => handleApplyRunReplacement(true)}
-                className="min-h-[46px] rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-300 text-sm font-semibold"
-              >
-                {t.editor.deleteText}
-              </button>
-              <button
-                onClick={() => handleApplyRunReplacement(false)}
-                className="min-h-[46px] rounded-xl bg-[#2563EB] text-white text-sm font-semibold"
-              >
-                {t.editor.replaceText}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Add / Edit Text Box Modal */}
-      {addingBoxPos && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-t-3xl sm:rounded-3xl bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-3.5 max-h-[92vh] overflow-y-auto">
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-base font-bold text-[#142B4A] dark:text-white">
-                {editingBoxId ? t.editor.editTextBoxTitle : t.editor.addTextBoxTitle}
-              </h3>
-              <button
-                onClick={() => {
-                  const wasAdding = !editingBoxId;
-                  textSubmitLockRef.current = false;
-                  setAddingBoxPos(null);
-                  setEditingBoxId(null);
-                  if (wasAdding && !keepToolActive) setActiveTool('select');
-                }}
-                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <button
-                type="button"
-                onClick={() => {
-                  boxTextareaRef.current?.focus();
-                  boxTextareaRef.current?.select();
-                }}
-                className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200"
-              >
-                {t.editor.selectAllText}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setNewBoxDraft((d) => ({ ...d, text: '' }));
-                  boxTextareaRef.current?.focus();
-                }}
-                className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200"
-              >
-                {t.editor.clearText}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setCopiedTextFormat({
-                    fontSize: newBoxDraft.fontSize,
-                    fontFamily: newBoxDraft.fontFamily,
-                    color: newBoxDraft.color,
-                    bold: newBoxDraft.bold,
-                    italic: newBoxDraft.italic,
-                    underline: newBoxDraft.underline,
-                    align: newBoxDraft.align,
-                  });
-                  setFormatPainterActive(true);
-                  flashStatus(language === 'bn' ? 'স্টাইল কপি হয়েছে' : 'Format style copied', 1800);
-                }}
-                className="px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 text-[11px] font-semibold flex items-center gap-1"
-              >
-                <Paintbrush className="w-3 h-3" />
-                {language === 'bn' ? 'স্টাইল কপি' : 'Copy Style'}
-              </button>
-              {copiedTextFormat && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setNewBoxDraft((d) => ({
-                      ...d,
-                      fontSize: copiedTextFormat.fontSize,
-                      fontFamily: copiedTextFormat.fontFamily,
-                      color: copiedTextFormat.color,
-                      bold: copiedTextFormat.bold,
-                      italic: copiedTextFormat.italic,
-                      underline: copiedTextFormat.underline,
-                      align: copiedTextFormat.align,
-                    }))
-                  }
-                  className="px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/50 text-[#2563EB] dark:text-cyan-300 text-[11px] font-semibold"
-                >
-                  {language === 'bn' ? 'স্টাইল দিন' : 'Paste Style'}
-                </button>
-              )}
-            </div>
-            <textarea
-              ref={boxTextareaRef}
-              rows={3}
-              value={newBoxDraft.text}
-              onChange={(e) => setNewBoxDraft((d) => ({ ...d, text: e.target.value }))}
-              placeholder={t.editor.textPlaceholder}
-              style={{ fontFamily: getFontCssStack(newBoxDraft.fontFamily) }}
-              autoFocus
-              className="w-full p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
-            />
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={newBoxDraft.fontFamily}
-                onChange={(e) =>
-                  setNewBoxDraft((d) => ({ ...d, fontFamily: e.target.value as PdfFontFamily }))
-                }
-                style={{ fontFamily: getFontCssStack(newBoxDraft.fontFamily) }}
-                className="h-10 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
-              >
-                {OFFICIAL_FONT_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value} style={{ fontFamily: opt.cssStack }}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-              <div className="flex items-center border border-slate-200 dark:border-slate-700 rounded-xl bg-slate-50 dark:bg-slate-800 overflow-hidden">
-                <button
-                  type="button"
-                  onClick={() => setNewBoxDraft((d) => ({ ...d, fontSize: Math.max(8, d.fontSize - 1) }))}
-                  className="h-10 px-2 text-xs font-bold hover:bg-slate-200/60 dark:hover:bg-slate-700"
-                >
-                  A-
-                </button>
-                <input
-                  type="number"
-                  min={8}
-                  max={64}
-                  value={newBoxDraft.fontSize}
-                  onChange={(e) => setNewBoxDraft((d) => ({ ...d, fontSize: Number(e.target.value) || 14 }))}
-                  className="w-11 h-10 px-1 bg-transparent text-center text-xs font-mono-nums"
-                />
-                <button
-                  type="button"
-                  onClick={() => setNewBoxDraft((d) => ({ ...d, fontSize: Math.min(64, d.fontSize + 1) }))}
-                  className="h-10 px-2 text-xs font-bold hover:bg-slate-200/60 dark:hover:bg-slate-700"
-                >
-                  A+
-                </button>
-              </div>
-              <button
-                type="button"
-                onClick={() => setNewBoxDraft((d) => ({ ...d, bold: !d.bold }))}
-                className={`h-10 w-10 rounded-xl flex items-center justify-center border ${
-                  newBoxDraft.bold ? 'bg-[#2563EB] text-white border-[#2563EB]' : 'border-slate-200 dark:border-slate-700'
-                }`}
-              >
-                <Bold className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setNewBoxDraft((d) => ({ ...d, italic: !d.italic }))}
-                className={`h-10 w-10 rounded-xl flex items-center justify-center border ${
-                  newBoxDraft.italic ? 'bg-[#2563EB] text-white border-[#2563EB]' : 'border-slate-200 dark:border-slate-700'
-                }`}
-              >
-                <Italic className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setNewBoxDraft((d) => ({ ...d, underline: !d.underline }))}
-                className={`h-10 w-10 rounded-xl flex items-center justify-center border ${
-                  newBoxDraft.underline ? 'bg-[#2563EB] text-white border-[#2563EB]' : 'border-slate-200 dark:border-slate-700'
-                }`}
-              >
-                <Underline className="w-4 h-4" />
-              </button>
-              <div className="flex items-center gap-1">
-                {(['#0F172A', '#142B4A', '#2563EB', '#DC2626', '#16A34A'] as const).map((tc) => (
-                  <button
-                    key={`box_clr_${tc}`}
-                    type="button"
-                    onClick={() => setNewBoxDraft((d) => ({ ...d, color: tc }))}
-                    style={{ backgroundColor: tc }}
-                    className={`w-6 h-6 rounded-full border-2 shrink-0 ${
-                      newBoxDraft.color.toUpperCase() === tc ? 'border-slate-900 dark:border-white scale-110' : 'border-transparent'
-                    }`}
-                    aria-label={`Box text color ${tc}`}
-                  />
-                ))}
-                <input
-                  type="color"
-                  value={newBoxDraft.color}
-                  onChange={(e) => setNewBoxDraft((d) => ({ ...d, color: e.target.value }))}
-                  className="w-9 h-9 rounded-xl border border-slate-200 dark:border-slate-700 cursor-pointer"
-                />
-              </div>
-            </div>
-            <div className="flex items-center justify-between gap-2 text-xs flex-wrap">
-              <div className="flex items-center gap-1.5">
-                <span className="text-slate-500 whitespace-nowrap">{t.editor.boxBg}:</span>
-                {TEXTBOX_BG_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => setNewBoxDraft((d) => ({ ...d, backgroundColor: opt.value }))}
-                    title={opt.label}
-                    className={`h-7 px-2 rounded-lg border text-[11px] font-semibold ${
-                      newBoxDraft.backgroundColor === opt.value
-                        ? 'border-[#2563EB] ring-1 ring-[#2563EB]'
-                        : 'border-slate-200 dark:border-slate-700'
-                    }`}
-                    style={{
-                      backgroundColor: opt.value === 'transparent' ? undefined : opt.value,
-                      color: opt.value === 'transparent' ? undefined : '#0F172A',
-                    }}
-                  >
-                    {opt.value === 'transparent' ? '✕' : opt.label}
-                  </button>
-                ))}
-              </div>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setNewBoxDraft((d) => ({ ...d, border: !d.border }))}
-                  className={`h-7 px-2 rounded-lg border font-semibold ${
-                    newBoxDraft.border
-                      ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                      : 'border-slate-200 dark:border-slate-700'
-                  }`}
-                >
-                  {language === 'bn' ? 'বর্ডার' : 'Border'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setNewBoxDraft((d) => ({ ...d, rotation: (d.rotation + 90) % 360 }))
-                  }
-                  className="h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 flex items-center gap-1 font-semibold"
-                >
-                  <RotateCw className="w-3.5 h-3.5" /> {newBoxDraft.rotation}°
-                </button>
-              </div>
-            </div>
-            <div className="flex items-center justify-between gap-3 text-xs">
-              <div className="flex items-center gap-1">
-                {(['left', 'center', 'right'] as const).map((al) => (
-                  <button
-                    key={al}
-                    type="button"
-                    onClick={() => setNewBoxDraft((d) => ({ ...d, align: al }))}
-                    className={`h-9 w-9 rounded-lg flex items-center justify-center border ${
-                      newBoxDraft.align === al
-                        ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                        : 'border-slate-200 dark:border-slate-700'
-                    }`}
-                  >
-                    {al === 'left' ? (
-                      <AlignLeft className="w-4 h-4" />
-                    ) : al === 'center' ? (
-                      <AlignCenter className="w-4 h-4" />
-                    ) : (
-                      <AlignRight className="w-4 h-4" />
-                    )}
-                  </button>
-                ))}
-              </div>
-              <label className="flex items-center gap-2 flex-1">
-                <span className="text-slate-500 whitespace-nowrap">
-                  {language === 'bn' ? 'ফাঁক' : 'Spacing'}: {newBoxDraft.letterSpacing}px
-                </span>
-                <input
-                  type="range"
-                  min={-1}
-                  max={6}
-                  step={0.5}
-                  value={newBoxDraft.letterSpacing}
-                  onChange={(e) =>
-                    setNewBoxDraft((d) => ({ ...d, letterSpacing: Number(e.target.value) }))
-                  }
-                  className="flex-1 accent-[#2563EB]"
-                />
-              </label>
-            </div>
-            <div className={editingBoxId ? 'grid grid-cols-2 gap-2' : ''}>
-              {editingBoxId && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    commitState((prev) => ({
-                      ...prev,
-                      addedTexts: prev.addedTexts.filter((x) => x.id !== editingBoxId),
-                    }));
-                    setAddingBoxPos(null);
-                    setEditingBoxId(null);
-                  }}
-                  className="min-h-[46px] rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-300 text-sm font-semibold"
-                >
-                  {t.editor.deleteText}
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  if (textSubmitLockRef.current || !newBoxDraft.text.trim()) return;
-                  textSubmitLockRef.current = true;
-                  try {
-                    lastBoxPrefsRef.current = {
-                      fontSize: newBoxDraft.fontSize,
-                      fontFamily: newBoxDraft.fontFamily,
-                    };
-                    const wasAdding = !editingBoxId;
-                    if (editingBoxId) {
-                      commitState((prev) => ({
-                        ...prev,
-                        addedTexts: prev.addedTexts.map((tb) =>
-                          tb.id === editingBoxId
-                            ? {
-                                ...tb,
-                                text: newBoxDraft.text,
-                                fontSize: newBoxDraft.fontSize,
-                                fontFamily: newBoxDraft.fontFamily,
-                                color: newBoxDraft.color,
-                                backgroundColor: newBoxDraft.backgroundColor,
-                                borderColor: newBoxDraft.border ? newBoxDraft.color : undefined,
-                                rotation: newBoxDraft.rotation,
-                                bold: newBoxDraft.bold,
-                                italic: newBoxDraft.italic,
-                                underline: newBoxDraft.underline,
-                                align: newBoxDraft.align,
-                                letterSpacing: newBoxDraft.letterSpacing,
-                              }
-                            : tb
-                        ),
-                      }));
-                    } else {
-                      const newId = nextElementId('tb');
-                      commitState((prev) => ({
-                        ...prev,
-                        addedTexts: [
-                          ...prev.addedTexts,
-                          {
-                            id: newId,
-                            pageNumber,
-                            text: newBoxDraft.text,
-                            x: addingBoxPos.x,
-                            y: addingBoxPos.y,
-                            width: 260,
-                            fontSize: newBoxDraft.fontSize,
-                            fontFamily: newBoxDraft.fontFamily,
-                            color: newBoxDraft.color,
-                            backgroundColor: newBoxDraft.backgroundColor,
-                            borderColor: newBoxDraft.border ? newBoxDraft.color : undefined,
-                            rotation: newBoxDraft.rotation,
-                            bold: newBoxDraft.bold,
-                            italic: newBoxDraft.italic,
-                            underline: newBoxDraft.underline,
-                            align: newBoxDraft.align,
-                            letterSpacing: newBoxDraft.letterSpacing,
-                            zIndex: getNextTopZIndex(prev, pageNumber),
-                          },
-                        ],
-                      }));
-                      setSelectedElement({ kind: 'textBox', id: newId });
-                    }
-                    setAddingBoxPos(null);
-                    setEditingBoxId(null);
-                    if (wasAdding && !keepToolActive) setActiveTool('select');
-                  } finally {
-                    textSubmitLockRef.current = false;
-                  }
-                }}
-                className="w-full min-h-[46px] rounded-xl bg-[#2563EB] text-white text-sm font-semibold"
-              >
-                {editingBoxId ? t.editor.updateText : t.editor.placeText}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Sticky Note Modal */}
-      {stickyPos && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-t-3xl sm:rounded-3xl bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-3.5 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-base font-bold text-[#142B4A] dark:text-white">
-                {editingStickyId ? t.editor.editStickyTitle : t.editor.addStickyTitle}
-              </h3>
-              <button
-                onClick={() => {
-                  const wasAdding = !editingStickyId;
-                  setStickyPos(null);
-                  setEditingStickyId(null);
-                  if (wasAdding && !keepToolActive) setActiveTool('select');
-                }}
-                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  stickyTextareaRef.current?.focus();
-                  stickyTextareaRef.current?.select();
-                }}
-                className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200"
-              >
-                {t.editor.selectAllText}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setStickyText('');
-                  stickyTextareaRef.current?.focus();
-                }}
-                className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200"
-              >
-                {t.editor.clearText}
-              </button>
-            </div>
-            <textarea
-              ref={stickyTextareaRef}
-              rows={3}
-              value={stickyText}
-              onChange={(e) => setStickyText(e.target.value)}
-              placeholder={t.editor.stickyPlaceholder}
-              autoFocus
-              style={{ backgroundColor: stickyBgColor }}
-              className="w-full p-3 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-900 text-sm"
-            />
-
-            {/* Sticky Paper Color & Font Size */}
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-1.5">
-                <span className="text-slate-500 font-medium">{t.editor.stickyTheme}</span>
-                {STICKY_THEMES.map((th) => (
-                  <button
-                    key={th.id}
-                    type="button"
-                    onClick={() => {
-                      setStickyBgColor(th.bg);
-                      setStickyAccentColor(th.accent);
-                    }}
-                    title={th.name}
-                    style={{ backgroundColor: th.bg, borderColor: stickyBgColor === th.bg ? th.accent : '#CBD5E1' }}
-                    className={`w-6 h-6 rounded-full border-2 ${stickyBgColor === th.bg ? 'scale-115 shadow' : ''}`}
-                  />
-                ))}
-              </div>
-              <div className="flex items-center gap-1">
-                <span className="text-slate-500">{t.editor.stickyFontSize}:</span>
-                <button
-                  type="button"
-                  onClick={() => setStickyFontSize((f) => Math.max(7, f - 1))}
-                  className="h-7 w-7 rounded-lg border border-slate-200 dark:border-slate-700 font-bold"
-                >
-                  -
-                </button>
-                <span className="font-mono-nums w-6 text-center">{stickyFontSize}</span>
-                <button
-                  type="button"
-                  onClick={() => setStickyFontSize((f) => Math.min(20, f + 1))}
-                  className="h-7 w-7 rounded-lg border border-slate-200 dark:border-slate-700 font-bold"
-                >
-                  +
-                </button>
-              </div>
-            </div>
-
-            {/* 8-Way Corner 45° & Edge Pointer Grid + Length Slider */}
-            <div className="flex items-center justify-between gap-3 p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs">
-              <div className="grid grid-cols-3 gap-1 shrink-0">
-                {([
-                  { side: 'top-left', label: '↖' },
-                  { side: 'top', label: '↑' },
-                  { side: 'top-right', label: '↗' },
-                  { side: 'left', label: '←' },
-                  { side: 'none', label: '✕' },
-                  { side: 'right', label: '→' },
-                  { side: 'bottom-left', label: '↙' },
-                  { side: 'bottom', label: '↓' },
-                  { side: 'bottom-right', label: '↘' },
-                ] as const).map((item) => (
-                  <button
-                    key={item.side}
-                    type="button"
-                    onClick={() => setStickyArrow(item.side)}
-                    className={`w-8 h-8 rounded-lg font-bold border flex items-center justify-center ${
-                      stickyArrow === item.side
-                        ? 'bg-amber-500 text-white border-amber-500 shadow-sm'
-                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-              <div className="flex-1 space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-slate-600 dark:text-slate-300">{t.editor.arrowIndicator}</span>
-                </div>
-                {stickyArrow !== 'none' && (
-                  <label className="block space-y-1">
-                    <span className="flex justify-between text-[11px] text-slate-500">
-                      <span>{t.editor.arrowLength}</span>
-                      <span className="font-mono-nums">{stickyArrowLength}pt</span>
-                    </span>
-                    <input
-                      type="range"
-                      min={16}
-                      max={200}
-                      value={stickyArrowLength}
-                      onChange={(e) => setStickyArrowLength(Number(e.target.value))}
-                      className="w-full accent-amber-500"
-                    />
-                  </label>
-                )}
-                <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-snug">
-                  {t.editor.dragTipHint}
-                </p>
-              </div>
-            </div>
-
-            <button
-              onClick={() => {
-                if (!stickyText.trim()) return;
-                if (editingStickyId) {
-                  commitState((prev) => ({
-                    ...prev,
-                    annotations: prev.annotations.map((an) => {
-                      if (an.id !== editingStickyId) return an;
-                      const boxW = Math.max(84, an.width || 165);
-                      const boxH = Math.max(44, an.height || 76);
-                      let nextTip: { tipX?: number; tipY?: number } = {};
-                      if (stickyArrow !== 'none') {
-                        const prevGeo = computeStickyArrowGeometry(an);
-                        if (
-                          an.stickyArrow === stickyArrow &&
-                          an.stickyTipX !== undefined &&
-                          an.stickyTipY !== undefined &&
-                          prevGeo.hasArrow &&
-                          prevGeo.length > 1
-                        ) {
-                          const ux = (prevGeo.tipX - prevGeo.startX) / prevGeo.length;
-                          const uy = (prevGeo.tipY - prevGeo.startY) / prevGeo.length;
-                          nextTip = {
-                            tipX: Math.round(Math.max(8, Math.min(pageSize.width - 8, prevGeo.startX + ux * stickyArrowLength))),
-                            tipY: Math.round(Math.max(8, Math.min(pageSize.height - 8, prevGeo.startY + uy * stickyArrowLength))),
-                          };
-                        } else {
-                          nextTip = computeDefaultStickyTip(
-                            an.x,
-                            an.y,
-                            boxW,
-                            boxH,
-                            stickyArrow,
-                            stickyArrowLength,
-                            pageSize.width,
-                            pageSize.height
-                          );
-                        }
-                      }
-                      return {
-                        ...an,
-                        comment: stickyText.trim(),
-                        stickyArrow,
-                        stickyTipX: nextTip.tipX,
-                        stickyTipY: nextTip.tipY,
-                        fillColor: stickyBgColor,
-                        color: stickyAccentColor,
-                        fontSize: stickyFontSize,
-                      };
-                    }),
-                  }));
-                } else {
-                  const boxW = 165;
-                  const boxH = 76;
-                  const placedX = Math.max(12, Math.min(pageSize.width - boxW - 12, stickyPos.x));
-                  const placedY = Math.max(12, Math.min(pageSize.height - boxH - 12, stickyPos.y));
-                  const tip = computeDefaultStickyTip(
-                    placedX,
-                    placedY,
-                    boxW,
-                    boxH,
-                    stickyArrow,
-                    stickyArrowLength,
-                    pageSize.width,
-                    pageSize.height
-                  );
-                  const newId = nextElementId('sticky');
-                  commitState((prev) => ({
-                    ...prev,
-                    annotations: [
-                      ...prev.annotations,
-                      {
-                        id: newId,
-                        pageNumber,
-                        kind: 'sticky',
-                        x: placedX,
-                        y: placedY,
-                        width: boxW,
-                        height: boxH,
-                        color: stickyAccentColor,
-                        fillColor: stickyBgColor,
-                        fontSize: stickyFontSize,
-                        comment: stickyText.trim(),
-                        stickyArrow,
-                        stickyTipX: tip.tipX,
-                        stickyTipY: tip.tipY,
-                        zIndex: getNextTopZIndex(prev, pageNumber),
-                      },
-                    ],
-                  }));
-                  setSelectedElement({ kind: 'annotation', id: newId });
-                }
-                const wasAdding = !editingStickyId;
-                setStickyPos(null);
-                setEditingStickyId(null);
-                if (wasAdding && !keepToolActive) setActiveTool('select');
-              }}
-              className="w-full min-h-[46px] rounded-xl bg-[#2563EB] text-white text-sm font-semibold"
-            >
-              {editingStickyId ? t.editor.updateSticky : t.editor.addSticky}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Edit Stamp Modal */}
-      {editingStampId && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm">
-          <div className="w-full max-w-sm rounded-t-3xl sm:rounded-3xl bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-base font-bold text-[#142B4A] dark:text-white">
-                {t.editor.stampEditTitle}
-              </h3>
-              <button
-                onClick={() => setEditingStampId(null)}
-                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <input
-              type="text"
-              value={stampEditDraft.text}
-              onChange={(e) => setStampEditDraft((d) => ({ ...d, text: e.target.value }))}
-              className="w-full h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-bold"
-              autoFocus
-            />
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-1.5">
-                {PALETTE_COLORS.slice(0, 6).map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    onClick={() => setStampEditDraft((d) => ({ ...d, color: c }))}
-                    style={{ backgroundColor: c }}
-                    className={`w-6 h-6 rounded-full border-2 ${
-                      stampEditDraft.color === c ? 'border-slate-900 dark:border-white scale-110' : 'border-transparent'
-                    }`}
-                  />
-                ))}
-              </div>
-              <button
-                type="button"
-                onClick={() => setStampEditDraft((d) => ({ ...d, solidFill: !d.solidFill }))}
-                className={`px-2.5 py-1.5 rounded-lg font-semibold border ${
-                  stampEditDraft.solidFill
-                    ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                    : 'border-slate-200 dark:border-slate-700'
-                }`}
-              >
-                {stampEditDraft.solidFill ? t.editor.stampSolid : t.editor.stampOutline}
-              </button>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                const txt = stampEditDraft.text.trim() || 'APPROVED';
-                const nextW = Math.max(84, txt.length * (stampEditDraft.fontSize * 0.72) + 24);
-                commitState((prev) => ({
-                  ...prev,
-                  annotations: prev.annotations.map((an) =>
-                    an.id === editingStampId
-                      ? {
-                          ...an,
-                          comment: txt,
-                          color: stampEditDraft.color,
-                          fillColor: stampEditDraft.solidFill ? stampEditDraft.color : undefined,
-                          width: Math.round(nextW),
-                        }
-                      : an
-                  ),
-                }));
-                setEditingStampId(null);
-              }}
-              className="w-full min-h-[44px] rounded-xl bg-[#2563EB] text-white text-sm font-semibold"
-            >
-              {t.editor.updateText}
-            </button>
-          </div>
-        </div>
-      )}
+      {/* Inline text runs, text boxes, sticky notes, and stamps now edit directly on-canvas */}
 
       <SignatureModal
         open={showSigModal}
@@ -9394,709 +12277,13 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         }}
       />
 
-      {/* Crop Inserted Image Modal */}
-      {cropModalImg && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-t-3xl sm:rounded-3xl bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-3.5 max-h-[92vh] overflow-y-auto">
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-base font-bold text-[#142B4A] dark:text-white">
-                {t.editor.cropImageTitle}
-              </h3>
-              <button onClick={() => setCropModalImg(null)} className="min-h-[40px] min-w-[40px] flex items-center justify-center">
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            {/* Aspect Ratio Presets */}
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-              {[
-                { id: 'free', label: t.editor.cropFree, ratio: null },
-                { id: '1:1', label: '1:1', ratio: 1 },
-                { id: '3:4', label: '3:4 ID', ratio: 3 / 4 },
-                { id: '4:3', label: '4:3', ratio: 4 / 3 },
-                { id: '16:9', label: '16:9', ratio: 16 / 9 },
-              ].map((preset) => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  onClick={() => {
-                    if (!preset.ratio) {
-                      setCropInsets({ top: 0, right: 0, bottom: 0, left: 0 });
-                      return;
-                    }
-                    const natW = cropNaturalSize?.w || cropModalImg.width;
-                    const natH = cropNaturalSize?.h || cropModalImg.height;
-                    const curRatio = natW / Math.max(1, natH);
-                    if (curRatio > preset.ratio) {
-                      const keepWFrac = preset.ratio / curRatio;
-                      const insetPct = Math.min(40, Math.max(0, Math.round(((1 - keepWFrac) / 2) * 100)));
-                      setCropInsets({ top: 0, bottom: 0, left: insetPct, right: insetPct });
-                    } else {
-                      const keepHFrac = curRatio / preset.ratio;
-                      const insetPct = Math.min(40, Math.max(0, Math.round(((1 - keepHFrac) / 2) * 100)));
-                      setCropInsets({ left: 0, right: 0, top: insetPct, bottom: insetPct });
-                    }
-                  }}
-                  className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-[#2563EB] hover:text-white font-semibold transition-colors"
-                >
-                  {preset.label}
-                </button>
-              ))}
-              <button
-                type="button"
-                onClick={() => setCropInsets({ top: 0, right: 0, bottom: 0, left: 0 })}
-                className="ml-auto px-2 py-1 rounded-lg text-rose-500 font-semibold flex items-center gap-1"
-              >
-                <RotateCcw className="w-3 h-3" /> {t.editor.cropReset}
-              </button>
-            </div>
-
-            <div className="relative mx-auto w-fit max-h-52 overflow-hidden rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800">
-              <img
-                src={cropModalImg.dataUrl}
-                alt="Crop preview"
-                onLoad={(e) => {
-                  const el = e.currentTarget;
-                  if (el.naturalWidth && el.naturalHeight) {
-                    setCropNaturalSize({ w: el.naturalWidth, h: el.naturalHeight });
-                  }
-                }}
-                style={{
-                  clipPath: `inset(${cropInsets.top}% ${cropInsets.right}% ${cropInsets.bottom}% ${cropInsets.left}%)`,
-                }}
-                className="max-h-52 object-contain block"
-              />
-            </div>
-
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              {(['top', 'bottom', 'left', 'right'] as const).map((side) => (
-                <label key={side} className="space-y-1 capitalize">
-                  <span className="flex justify-between text-slate-500">
-                    <span>{side}</span>
-                    <span className="font-mono-nums">{cropInsets[side]}%</span>
-                  </span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={45}
-                    value={cropInsets[side]}
-                    onChange={(e) =>
-                      setCropInsets((prev) => ({ ...prev, [side]: Number(e.target.value) }))
-                    }
-                    className="w-full accent-[#2563EB]"
-                  />
-                </label>
-              ))}
-            </div>
-
-            <button
-              onClick={() => {
-                const img = new Image();
-                img.onerror = () => flashStatus('Unable to load image for cropping.', 2800);
-                img.onload = () => {
-                  const sx = Math.round((cropInsets.left / 100) * img.naturalWidth);
-                  const sy = Math.round((cropInsets.top / 100) * img.naturalHeight);
-                  const sw = Math.max(
-                    20,
-                    Math.round(((100 - cropInsets.left - cropInsets.right) / 100) * img.naturalWidth)
-                  );
-                  const sh = Math.max(
-                    20,
-                    Math.round(((100 - cropInsets.top - cropInsets.bottom) / 100) * img.naturalHeight)
-                  );
-                  const c = document.createElement('canvas');
-                  c.width = sw;
-                  c.height = sh;
-                  let croppedUrl = '';
-                  try {
-                    const ctx = c.getContext('2d');
-                    if (!ctx) {
-                      flashStatus('Unable to crop image on this device.', 2800);
-                      return;
-                    }
-                    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
-                    croppedUrl = c.toDataURL('image/png');
-                  } finally {
-                    c.width = 0;
-                    c.height = 0;
-                  }
-                  const newH = Math.round((cropModalImg.width / sw) * sh);
-                  commitState((prev) => ({
-                    ...prev,
-                    addedImages: prev.addedImages.map((im) =>
-                      im.id === cropModalImg.id
-                        ? { ...im, dataUrl: croppedUrl, height: newH }
-                        : im
-                    ),
-                  }));
-                  setCropModalImg(null);
-                };
-                img.src = cropModalImg.dataUrl;
-              }}
-              className="w-full min-h-[46px] rounded-xl bg-[#2563EB] text-white text-sm font-semibold"
-            >
-              {t.editor.applyCrop}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Adjust Picture Pro Modal */}
-      {showImageAdjustModal && selectedImg && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-t-3xl sm:rounded-3xl bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-3.5 max-h-[92vh] overflow-y-auto text-xs">
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-base font-bold text-[#142B4A] dark:text-white">
-                {t.editor.adjustImageTitle}
-              </h3>
-              <button
-                type="button"
-                onClick={() => {
-                  commitTransaction('Adjust image');
-                  setShowImageAdjustModal(false);
-                }}
-                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-full"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            {/* Live Compact Picture Preview */}
-            <div className="h-28 rounded-2xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 flex items-center justify-center overflow-hidden p-2">
-              <div
-                style={{
-                  opacity: selectedImg.opacity ?? 1,
-                  transform: `rotate(${selectedImg.rotation || 0}deg)`,
-                  borderRadius: `${Math.min(72, 72 * ((selectedImg.borderRadius || 0) / 100))}px`,
-                  border:
-                    selectedImg.borderWidth && selectedImg.borderWidth > 0
-                      ? `${selectedImg.borderWidth}px solid ${selectedImg.borderColor || '#142B4A'}`
-                      : undefined,
-                  overflow: 'hidden',
-                }}
-                className="max-h-24 flex items-center justify-center"
-              >
-                <img
-                  src={selectedImg.dataUrl}
-                  alt="Adjust preview"
-                  style={{
-                    transform: `scale(${selectedImg.flipX ? -1 : 1}, ${selectedImg.flipY ? -1 : 1})`,
-                    filter: [
-                      (selectedImg.brightness ?? 100) !== 100 ? `brightness(${selectedImg.brightness}%)` : '',
-                      (selectedImg.contrast ?? 100) !== 100 ? `contrast(${selectedImg.contrast}%)` : '',
-                      selectedImg.grayscale ? 'grayscale(100%)' : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' ') || undefined,
-                  }}
-                  className="max-h-24 max-w-[200px] object-contain block"
-                />
-              </div>
-            </div>
-
-            {/* Dimensions + Aspect Ratio Lock + Align */}
-            <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2.5">
-              <div className="grid grid-cols-3 gap-2 items-end">
-                <label className="block">
-                  <span className="text-[11px] font-semibold text-slate-500">W (pt)</span>
-                  <input
-                    type="number"
-                    min={20}
-                    max={Math.round(pageSize.width)}
-                    value={Math.round(selectedImg.width)}
-                    onChange={(e) => {
-                      const nextW = Math.max(20, Math.min(pageSize.width, Number(e.target.value) || 20));
-                      const ratio = selectedImg.width / Math.max(1, selectedImg.height);
-                      const nextH =
-                        selectedImg.lockAspect !== false ? Math.max(20, Math.round(nextW / ratio)) : selectedImg.height;
-                      updateStateLive((prev) => ({
-                        ...prev,
-                        addedImages: prev.addedImages.map((im) =>
-                          im.id === selectedImg.id ? { ...im, width: nextW, height: nextH } : im
-                        ),
-                      }));
-                    }}
-                    className="w-full h-9 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono-nums"
-                  />
-                </label>
-                <label className="block">
-                  <span className="text-[11px] font-semibold text-slate-500">H (pt)</span>
-                  <input
-                    type="number"
-                    min={20}
-                    max={Math.round(pageSize.height)}
-                    value={Math.round(selectedImg.height)}
-                    onChange={(e) => {
-                      const nextH = Math.max(20, Math.min(pageSize.height, Number(e.target.value) || 20));
-                      const ratio = selectedImg.width / Math.max(1, selectedImg.height);
-                      const nextW =
-                        selectedImg.lockAspect !== false ? Math.max(20, Math.round(nextH * ratio)) : selectedImg.width;
-                      updateStateLive((prev) => ({
-                        ...prev,
-                        addedImages: prev.addedImages.map((im) =>
-                          im.id === selectedImg.id ? { ...im, width: nextW, height: nextH } : im
-                        ),
-                      }));
-                    }}
-                    className="w-full h-9 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono-nums"
-                  />
-                </label>
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateStateLive((prev) => ({
-                      ...prev,
-                      addedImages: prev.addedImages.map((im) =>
-                        im.id === selectedImg.id ? { ...im, lockAspect: im.lockAspect === false } : im
-                      ),
-                    }))
-                  }
-                  className={`h-9 px-2 rounded-lg font-semibold border flex items-center justify-center gap-1 ${
-                    selectedImg.lockAspect !== false
-                      ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
-                  }`}
-                >
-                  {selectedImg.lockAspect !== false ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
-                  <span className="truncate">{selectedImg.lockAspect !== false ? t.editor.lockAspect : t.editor.freeAspect}</span>
-                </button>
-              </div>
-
-              <div className="grid grid-cols-3 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateStateLive((prev) => ({
-                      ...prev,
-                      addedImages: prev.addedImages.map((im) =>
-                        im.id === selectedImg.id
-                          ? { ...im, x: Math.max(0, Math.round((pageSize.width - im.width) / 2)) }
-                          : im
-                      ),
-                    }))
-                  }
-                  className="h-8 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold"
-                >
-                  {t.editor.centerH}
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateStateLive((prev) => ({
-                      ...prev,
-                      addedImages: prev.addedImages.map((im) =>
-                        im.id === selectedImg.id
-                          ? { ...im, y: Math.max(0, Math.round((pageSize.height - im.height) / 2)) }
-                          : im
-                      ),
-                    }))
-                  }
-                  className="h-8 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold"
-                >
-                  {t.editor.centerV}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const targetW = Math.max(80, Math.round(pageSize.width - 48));
-                    const targetH = Math.max(
-                      24,
-                      Math.round((targetW / Math.max(1, selectedImg.width)) * selectedImg.height)
-                    );
-                    updateStateLive((prev) => ({
-                      ...prev,
-                      addedImages: prev.addedImages.map((im) =>
-                        im.id === selectedImg.id ? { ...im, x: 24, width: targetW, height: targetH } : im
-                      ),
-                    }));
-                  }}
-                  className="h-8 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold"
-                >
-                  {t.editor.fitPageWidth}
-                </button>
-              </div>
-
-              {/* Fine Nudge D-Pad */}
-              <div className="flex items-center justify-between pt-1">
-                <span className="text-[11px] font-semibold text-slate-500">{t.editor.nudgePosition}</span>
-                <div className="flex items-center gap-1">
-                  {[
-                    { icon: ArrowLeft, dx: -2, dy: 0, label: 'Nudge left' },
-                    { icon: ArrowUp, dx: 0, dy: -2, label: 'Nudge up' },
-                    { icon: ArrowDown, dx: 0, dy: 2, label: 'Nudge down' },
-                    { icon: ArrowRight, dx: 2, dy: 0, label: 'Nudge right' },
-                  ].map((btn, i) => {
-                    const Icon = btn.icon;
-                    return (
-                      <button
-                        key={i}
-                        type="button"
-                        aria-label={btn.label}
-                        onClick={() =>
-                          updateStateLive((prev) => ({
-                            ...prev,
-                            addedImages: prev.addedImages.map((im) =>
-                              im.id === selectedImg.id
-                                ? {
-                                    ...im,
-                                    x: Math.max(0, Math.min(pageSize.width - 10, im.x + btn.dx)),
-                                    y: Math.max(0, Math.min(pageSize.height - 10, im.y + btn.dy)),
-                                  }
-                                : im
-                            ),
-                          }))
-                        }
-                        className="w-8 h-8 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 flex items-center justify-center"
-                      >
-                        <Icon className="w-3.5 h-3.5" />
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-
-            {/* Smooth Rotation & Flip */}
-            <div className="space-y-2">
-              <label className="block">
-                <span className="flex justify-between text-slate-500 font-semibold mb-1">
-                  <span>{t.editor.fineRotate}</span>
-                  <span className="font-mono-nums">{selectedImg.rotation || 0}°</span>
-                </span>
-                <input
-                  type="range"
-                  min={-180}
-                  max={180}
-                  value={selectedImg.rotation > 180 ? selectedImg.rotation - 360 : selectedImg.rotation}
-                  onChange={(e) => {
-                    const val = Number(e.target.value);
-                    updateStateLive((prev) => ({
-                      ...prev,
-                      addedImages: prev.addedImages.map((im) =>
-                        im.id === selectedImg.id ? { ...im, rotation: val } : im
-                      ),
-                    }));
-                  }}
-                  className="w-full accent-[#2563EB]"
-                />
-              </label>
-              <div className="flex flex-wrap gap-1.5">
-                {[-90, 0, 90].map((deg) => (
-                  <button
-                    key={deg}
-                    type="button"
-                    onClick={() =>
-                      updateStateLive((prev) => ({
-                        ...prev,
-                        addedImages: prev.addedImages.map((im) =>
-                          im.id === selectedImg.id ? { ...im, rotation: deg } : im
-                        ),
-                      }))
-                    }
-                    className={`px-2.5 py-1 rounded-lg font-mono-nums font-semibold border ${
-                      (selectedImg.rotation || 0) === deg
-                        ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                        : 'border-slate-200 dark:border-slate-700'
-                    }`}
-                  >
-                    {deg}°
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateStateLive((prev) => ({
-                      ...prev,
-                      addedImages: prev.addedImages.map((im) =>
-                        im.id === selectedImg.id ? { ...im, flipX: !im.flipX } : im
-                      ),
-                    }))
-                  }
-                  className={`px-2.5 py-1 rounded-lg font-semibold border flex items-center gap-1 ${
-                    selectedImg.flipX
-                      ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                      : 'border-slate-200 dark:border-slate-700'
-                  }`}
-                >
-                  <FlipHorizontal2 className="w-3.5 h-3.5" /> {t.editor.flipH}
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateStateLive((prev) => ({
-                      ...prev,
-                      addedImages: prev.addedImages.map((im) =>
-                        im.id === selectedImg.id ? { ...im, flipY: !im.flipY } : im
-                      ),
-                    }))
-                  }
-                  className={`px-2.5 py-1 rounded-lg font-semibold border flex items-center gap-1 ${
-                    selectedImg.flipY
-                      ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                      : 'border-slate-200 dark:border-slate-700'
-                  }`}
-                >
-                  <FlipVertical2 className="w-3.5 h-3.5" /> {t.editor.flipV}
-                </button>
-              </div>
-            </div>
-
-            {/* Opacity, Brightness, Contrast */}
-            <div className="grid grid-cols-1 gap-2">
-              <label className="block">
-                <span className="flex justify-between text-slate-500 font-semibold">
-                  <span>{t.editor.opacity}</span>
-                  <span className="font-mono-nums">{Math.round((selectedImg.opacity ?? 1) * 100)}%</span>
-                </span>
-                <input
-                  type="range"
-                  min={10}
-                  max={100}
-                  value={Math.round((selectedImg.opacity ?? 1) * 100)}
-                  onChange={(e) => {
-                    const op = Number(e.target.value) / 100;
-                    updateStateLive((prev) => ({
-                      ...prev,
-                      addedImages: prev.addedImages.map((im) =>
-                        im.id === selectedImg.id ? { ...im, opacity: op } : im
-                      ),
-                    }));
-                  }}
-                  className="w-full accent-[#2563EB]"
-                />
-              </label>
-              <div className="grid grid-cols-2 gap-3">
-                <label className="block">
-                  <span className="flex justify-between text-slate-500 font-semibold">
-                    <span>{t.editor.brightness}</span>
-                    <span className="font-mono-nums">{selectedImg.brightness ?? 100}%</span>
-                  </span>
-                  <input
-                    type="range"
-                    min={50}
-                    max={150}
-                    value={selectedImg.brightness ?? 100}
-                    onChange={(e) => {
-                      const val = Number(e.target.value);
-                      updateStateLive((prev) => ({
-                        ...prev,
-                        addedImages: prev.addedImages.map((im) =>
-                          im.id === selectedImg.id ? { ...im, brightness: val } : im
-                        ),
-                      }));
-                    }}
-                    className="w-full accent-[#2563EB]"
-                  />
-                </label>
-                <label className="block">
-                  <span className="flex justify-between text-slate-500 font-semibold">
-                    <span>{t.editor.contrast}</span>
-                    <span className="font-mono-nums">{selectedImg.contrast ?? 100}%</span>
-                  </span>
-                  <input
-                    type="range"
-                    min={50}
-                    max={150}
-                    value={selectedImg.contrast ?? 100}
-                    onChange={(e) => {
-                      const val = Number(e.target.value);
-                      updateStateLive((prev) => ({
-                        ...prev,
-                        addedImages: prev.addedImages.map((im) =>
-                          im.id === selectedImg.id ? { ...im, contrast: val } : im
-                        ),
-                      }));
-                    }}
-                    className="w-full accent-[#2563EB]"
-                  />
-                </label>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateStateLive((prev) => ({
-                      ...prev,
-                      addedImages: prev.addedImages.map((im) =>
-                        im.id === selectedImg.id ? { ...im, grayscale: !im.grayscale } : im
-                      ),
-                    }))
-                  }
-                  className={`px-3 py-1.5 rounded-xl font-semibold border ${
-                    selectedImg.grayscale
-                      ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                      : 'border-slate-200 dark:border-slate-700'
-                  }`}
-                >
-                  {t.editor.grayscale}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const img = new Image();
-                    img.onerror = () => flashStatus('Unable to process selected image.', 2800);
-                    img.onload = () => {
-                      const c = document.createElement('canvas');
-                      c.width = img.naturalWidth || 200;
-                      c.height = img.naturalHeight || 200;
-                      let cleanUrl = '';
-                      try {
-                        const ctx = c.getContext('2d');
-                        if (!ctx) {
-                          flashStatus('Unable to remove white background.', 2800);
-                          return;
-                        }
-                        ctx.drawImage(img, 0, 0);
-                        const imgData = ctx.getImageData(0, 0, c.width, c.height);
-                        const d = imgData.data;
-                        for (let i = 0; i < d.length; i += 4) {
-                          const r = d[i];
-                          const g = d[i + 1];
-                          const b = d[i + 2];
-                          if (r > 228 && g > 228 && b > 228) {
-                            d[i + 3] = 0;
-                          } else if (r > 205 && g > 205 && b > 205) {
-                            d[i + 3] = Math.round(d[i + 3] * 0.35);
-                          }
-                        }
-                        ctx.putImageData(imgData, 0, 0);
-                        cleanUrl = c.toDataURL('image/png');
-                      } finally {
-                        c.width = 0;
-                        c.height = 0;
-                      }
-                      commitState((prev) => ({
-                        ...prev,
-                        addedImages: prev.addedImages.map((im) =>
-                          im.id === selectedImg.id ? { ...im, dataUrl: cleanUrl } : im
-                        ),
-                      }));
-                    };
-                    img.src = selectedImg.dataUrl;
-                  }}
-                  className="px-3 py-1.5 rounded-xl font-semibold border border-slate-200 dark:border-slate-700 hover:border-[#2563EB] text-[#142B4A] dark:text-slate-200"
-                >
-                  {t.editor.removeWhiteBg}
-                </button>
-              </div>
-            </div>
-
-            {/* Rounded Corners & Frame Border */}
-            <div className="grid grid-cols-2 gap-3 pt-1 border-t border-slate-100 dark:border-slate-800">
-              <label className="block">
-                <span className="flex justify-between text-slate-500 font-semibold">
-                  <span>{t.editor.cornerRadius}</span>
-                  <span className="font-mono-nums">{selectedImg.borderRadius ?? 0}%</span>
-                </span>
-                <input
-                  type="range"
-                  min={0}
-                  max={50}
-                  value={selectedImg.borderRadius ?? 0}
-                  onChange={(e) => {
-                    const val = Number(e.target.value);
-                    updateStateLive((prev) => ({
-                      ...prev,
-                      addedImages: prev.addedImages.map((im) =>
-                        im.id === selectedImg.id ? { ...im, borderRadius: val } : im
-                      ),
-                    }));
-                  }}
-                  className="w-full accent-[#2563EB]"
-                />
-              </label>
-              <div>
-                <span className="flex justify-between text-slate-500 font-semibold mb-1">
-                  <span>{t.editor.frameBorder}</span>
-                  <span className="font-mono-nums">{selectedImg.borderWidth ?? 0}pt</span>
-                </span>
-                <div className="flex items-center gap-1">
-                  {[0, 1.5, 3, 5].map((bw) => (
-                    <button
-                      key={bw}
-                      type="button"
-                      onClick={() =>
-                        updateStateLive((prev) => ({
-                          ...prev,
-                          addedImages: prev.addedImages.map((im) =>
-                            im.id === selectedImg.id ? { ...im, borderWidth: bw } : im
-                          ),
-                        }))
-                      }
-                      className={`flex-1 h-7 rounded-lg font-mono-nums font-semibold border ${
-                        (selectedImg.borderWidth ?? 0) === bw
-                          ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                          : 'border-slate-200 dark:border-slate-700'
-                      }`}
-                    >
-                      {bw === 0 ? '0' : bw}
-                    </button>
-                  ))}
-                  <input
-                    type="color"
-                    value={selectedImg.borderColor || '#142B4A'}
-                    onChange={(e) =>
-                      updateStateLive((prev) => ({
-                        ...prev,
-                        addedImages: prev.addedImages.map((im) =>
-                          im.id === selectedImg.id ? { ...im, borderColor: e.target.value } : im
-                        ),
-                      }))
-                    }
-                    className="w-7 h-7 rounded-lg shrink-0"
-                  />
-                </div>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() =>
-                  updateStateLive((prev) => ({
-                    ...prev,
-                    addedImages: prev.addedImages.map((im) =>
-                      im.id === selectedImg.id
-                        ? {
-                            ...im,
-                            rotation: 0,
-                            opacity: 1,
-                            flipX: false,
-                            flipY: false,
-                            brightness: 100,
-                            contrast: 100,
-                            grayscale: false,
-                            borderRadius: 0,
-                            borderWidth: 0,
-                            lockAspect: true,
-                          }
-                        : im
-                    ),
-                  }))
-                }
-                className="min-h-[42px] rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold"
-              >
-                {t.editor.resetImage}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  commitTransaction('Adjust image');
-                  setShowImageAdjustModal(false);
-                }}
-                className="min-h-[42px] rounded-xl bg-[#2563EB] text-white font-semibold"
-              >
-                {t.editor.applyChanges}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* In-place image crop & adjustments happen directly on canvas and in the Objects properties panel */}
 
       {/* Interactive Layer & Z-Order Panel */}
       <EditorLayerPanel
         open={showLayerPanel}
         language={language}
+        dockSide={panelDockSide}
         pageNumber={pageNumber}
         frontItems={frontPageItems}
         behindItems={behindPageItems}
@@ -10113,146 +12300,7 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
         onDeleteSelected={batchDeleteSelected}
       />
 
-      {/* AcroForm Field Configuration Modal */}
-      {editingFormFieldId && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-t-3xl sm:rounded-3xl bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-3.5 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-base font-bold text-[#142B4A] dark:text-white flex items-center gap-2">
-                <FormInput className="w-4 h-4 text-indigo-600" />
-                {language === 'bn' ? 'ফর্ম ফিল্ড সেটিংস (AcroForm)' : 'Interactive Form Field'}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setEditingFormFieldId(null)}
-                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-full"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-3 gap-1.5 text-xs">
-              {(['text', 'checkbox', 'dropdown'] as const).map((ft) => (
-                <button
-                  key={ft}
-                  type="button"
-                  onClick={() => setFormFieldDraft((d) => ({ ...d, fieldType: ft }))}
-                  className={`py-2 rounded-xl font-semibold border ${
-                    formFieldDraft.fieldType === ft
-                      ? 'bg-indigo-600 text-white border-indigo-600'
-                      : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
-                  }`}
-                >
-                  {ft === 'text' ? 'Text Input' : ft === 'checkbox' ? 'Checkbox' : 'Dropdown'}
-                </button>
-              ))}
-            </div>
-
-            <div className="space-y-2 text-xs">
-              <label className="block space-y-1">
-                <span className="font-semibold text-slate-600 dark:text-slate-300">
-                  {language === 'bn' ? 'ফিল্ডের নাম (অভ্যন্তরীণ ID)' : 'Field Name'}
-                </span>
-                <input
-                  type="text"
-                  value={formFieldDraft.fieldName}
-                  onChange={(e) => setFormFieldDraft((d) => ({ ...d, fieldName: e.target.value }))}
-                  placeholder="full_name"
-                  className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-                />
-              </label>
-
-              {formFieldDraft.fieldType === 'checkbox' ? (
-                <label className="flex items-center gap-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={formFieldDraft.fieldDefault === 'true'}
-                    onChange={(e) =>
-                      setFormFieldDraft((d) => ({ ...d, fieldDefault: e.target.checked ? 'true' : 'false' }))
-                    }
-                    className="w-4 h-4 accent-indigo-600"
-                  />
-                  <span className="font-medium">
-                    {language === 'bn' ? 'ডিফল্ট হিসেবে টিক দেওয়া থাকবে' : 'Checked by default'}
-                  </span>
-                </label>
-              ) : (
-                <label className="block space-y-1">
-                  <span className="font-semibold text-slate-600 dark:text-slate-300">
-                    {language === 'bn' ? 'ডিফল্ট মান / প্লেসহোল্ডার' : 'Default Value'}
-                  </span>
-                  <input
-                    type="text"
-                    value={formFieldDraft.fieldDefault}
-                    onChange={(e) => setFormFieldDraft((d) => ({ ...d, fieldDefault: e.target.value }))}
-                    placeholder={language === 'bn' ? 'ঐচ্ছিক পূর্বনির্ধারিত মান' : 'Optional pre-filled text'}
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-                  />
-                </label>
-              )}
-
-              {formFieldDraft.fieldType === 'dropdown' && (
-                <label className="block space-y-1">
-                  <span className="font-semibold text-slate-600 dark:text-slate-300">
-                    {language === 'bn' ? 'ড্রপডাউন অপশন (প্রতি লাইনে একটি)' : 'Dropdown Options (one per line)'}
-                  </span>
-                  <textarea
-                    rows={3}
-                    value={formFieldDraft.fieldOptionsText}
-                    onChange={(e) => setFormFieldDraft((d) => ({ ...d, fieldOptionsText: e.target.value }))}
-                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-                  />
-                </label>
-              )}
-            </div>
-
-            <div className="grid grid-cols-2 gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  commitState((prev) => ({
-                    ...prev,
-                    annotations: prev.annotations.filter((a) => a.id !== editingFormFieldId),
-                  }), 'Delete form field');
-                  setEditingFormFieldId(null);
-                  setSelectedElements([]);
-                }}
-                className="min-h-[44px] rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-300 text-xs font-semibold"
-              >
-                {t.editor.deleteText}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const opts = formFieldDraft.fieldOptionsText
-                    .split(/\r?\n/)
-                    .map((s) => s.trim())
-                    .filter(Boolean);
-                  commitState((prev) => ({
-                    ...prev,
-                    annotations: prev.annotations.map((an) =>
-                      an.id === editingFormFieldId
-                        ? {
-                            ...an,
-                            fieldType: formFieldDraft.fieldType,
-                            fieldName: formFieldDraft.fieldName.trim() || `field_${an.id.slice(-4)}`,
-                            fieldDefault: formFieldDraft.fieldDefault,
-                            fieldOptions: formFieldDraft.fieldType === 'dropdown' ? opts : undefined,
-                            fontSize: formFieldDraft.fontSize,
-                          }
-                        : an
-                    ),
-                  }), 'Update form field');
-                  setEditingFormFieldId(null);
-                }}
-                className="min-h-[44px] rounded-xl bg-indigo-600 text-white text-xs font-semibold"
-              >
-                {t.editor.applyChanges}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Interactive form fields edit directly on-canvas and in the Objects properties panel */}
 
       {/* Document-Wide Find, Replace & Pattern Redact Modal (Ctrl+H) */}
       {showFindModal && (
@@ -10481,6 +12529,71 @@ export const PdfEditorView: React.FC<PdfEditorViewProps> = ({
           </div>
         </div>
       )}
+      {/* Interactive Zoom Viewport Mini-Map */}
+      <ZoomMiniMap
+        scrollContainerRef={canvasScrollRef}
+        scale={scale}
+        pageWidthPt={pageSize.width}
+        pageHeightPt={pageSize.height}
+        dockSide={panelDockSide}
+        currentPage={pageNumber}
+        totalPages={doc.pageCount}
+        bottomOffsetClass="bottom-24"
+      />
+
+      {/* Stylus & Touch Radial Quick-Tool Palette */}
+      <StylusRadialPalette
+        open={Boolean(radialMenu?.open)}
+        x={radialMenu?.x || 0}
+        y={radialMenu?.y || 0}
+        actions={
+          [
+            {
+              id: 'select',
+              label: t.editor.tools.select,
+              icon: <MousePointer2 className="w-4 h-4" />,
+              active: activeTool === 'select',
+              onSelect: () => setActiveTool('select'),
+            },
+            {
+              id: 'editText',
+              label: t.editor.tools.selectText,
+              icon: <ScanText className="w-4 h-4" />,
+              active: activeTool === 'editText',
+              onSelect: () => setActiveTool('editText'),
+            },
+            {
+              id: 'draw',
+              label: t.editor.tools.draw,
+              icon: <Pen className="w-4 h-4" />,
+              active: activeTool === 'draw',
+              onSelect: () => setActiveTool('draw'),
+            },
+            {
+              id: 'highlight',
+              label: t.editor.tools.highlight,
+              icon: <Highlighter className="w-4 h-4" />,
+              active: activeTool === 'highlight',
+              onSelect: () => setActiveTool('highlight'),
+            },
+            {
+              id: 'sticky',
+              label: t.editor.tools.sticky,
+              icon: <MessageSquare className="w-4 h-4" />,
+              active: activeTool === 'sticky',
+              onSelect: () => setActiveTool('sticky'),
+            },
+            {
+              id: 'eraser',
+              label: t.editor.tools.eraser,
+              icon: <Eraser className="w-4 h-4" />,
+              active: activeTool === 'eraser',
+              onSelect: () => setActiveTool('eraser'),
+            },
+          ] as RadialToolAction[]
+        }
+        onClose={() => setRadialMenu(null)}
+      />
     </div>
   );
 };

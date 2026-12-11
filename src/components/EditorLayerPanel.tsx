@@ -65,6 +65,7 @@ interface EditorLayerPanelProps {
   onUngroupSelected: () => void;
   onDuplicateSelected: () => void;
   onDeleteSelected: () => void;
+  dockSide?: 'left' | 'right';
 }
 
 function getLayerKey(kind: SelectedElementRef['kind'], id: string): string {
@@ -262,6 +263,7 @@ export const EditorLayerPanel: React.FC<EditorLayerPanelProps> = ({
   onUngroupSelected,
   onDuplicateSelected,
   onDeleteSelected,
+  dockSide = 'right',
 }) => {
   const t = getT(language);
 
@@ -691,12 +693,18 @@ export const EditorLayerPanel: React.FC<EditorLayerPanelProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/35 backdrop-blur-[1px]">
-      <div className="flex-1" onClick={onClose} aria-hidden="true" />
+    <div
+      className={`fixed inset-0 z-50 flex ${
+        dockSide === 'left' ? 'justify-start' : 'justify-end'
+      } bg-black/35 backdrop-blur-[1px]`}
+    >
+      {dockSide === 'right' && <div className="flex-1" onClick={onClose} aria-hidden="true" />}
       <aside
         role="dialog"
         aria-label={t.editor.layersPanel}
-        className="w-full max-w-[360px] h-full bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col"
+        className={`w-full max-w-[360px] h-full bg-white dark:bg-slate-900 ${
+          dockSide === 'left' ? 'border-r' : 'border-l'
+        } border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col`}
       >
         {/* Header */}
         <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-slate-200 dark:border-slate-800 shrink-0">
@@ -788,6 +796,7 @@ export const EditorLayerPanel: React.FC<EditorLayerPanelProps> = ({
           )}
         </div>
       </aside>
+      {dockSide === 'left' && <div className="flex-1" onClick={onClose} aria-hidden="true" />}
     </div>
   );
 };

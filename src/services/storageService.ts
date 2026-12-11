@@ -36,6 +36,15 @@ export const DEFAULT_SETTINGS: AppSettings = {
   exportQuality: 'high',
   localOnlyMode: false,
   autoBackupIntervalDays: 7,
+  panelDockSide: 'left',
+  stylusPalmRejection: false,
+  restoreLastSession: true,
+  toolbarDensity: 'compact',
+  viewerPreset: 'reader',
+  pinnedViewerTools: ['markup', 'measure', 'loupe', 'split', 'reflow', 'print', 'edit'],
+  showRulers: false,
+  showGrid: false,
+  orthoSnap: false,
 };
 
 const FIRST_SEEN_KEY = 'pdf_master_first_seen_v1';

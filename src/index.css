@@ -25,17 +25,27 @@
     scroll-behavior: auto;
   }
 
-  /* Reserve top & bottom space for Desktop Title/Menu Bar + Status Bar strictly in Desktop Mode */
+  /* Reserve top & bottom space for Windows Ribbon Shell OR Android 10-Tab Touch Shell */
   html.pm-mode-desktop,
   html.pm-electron-shell.pm-mode-desktop {
-    --pm-desktop-top: 64px;
-    --pm-desktop-bottom: 24px;
+    --pm-desktop-top: 172px;
+    --pm-desktop-bottom: 28px;
+  }
+
+  html.pm-mode-desktop.pm-ribbon-collapsed,
+  html.pm-electron-shell.pm-mode-desktop.pm-ribbon-collapsed {
+    --pm-desktop-top: 100px;
   }
 
   html.pm-mode-tablet,
   html.pm-mode-mobile {
-    --pm-desktop-top: 0px;
+    --pm-desktop-top: 138px;
     --pm-desktop-bottom: 0px;
+  }
+
+  html.pm-mode-tablet.pm-ribbon-collapsed,
+  html.pm-mode-mobile.pm-ribbon-collapsed {
+    --pm-desktop-top: 82px;
   }
 
   input[type="range"] {

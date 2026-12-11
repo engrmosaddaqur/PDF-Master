@@ -1,91 +1,76 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Archive,
-  BookOpen,
   Camera,
-  Check,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   Clock,
-  Columns2,
-  Crop,
+  Copy,
   Edit3,
-  Eraser,
-  FileCheck2,
+  FileDown,
   FilePlus2,
-  FileSpreadsheet,
   FileText,
-  Folder,
   FolderOpen,
-  Gauge,
-  GitCompare,
-  Globe,
-  Hash,
-  HelpCircle,
-  Home,
   Image as ImageIcon,
   Info,
-  Keyboard,
-  Layers,
   LayoutGrid,
-  Lock,
   Maximize2,
-  Monitor,
-  MonitorSmartphone,
   Moon,
-  PanelLeft,
-  PanelRight,
   Plus,
-  PlusCircle,
-  Presentation,
   Printer,
   Redo2,
-  RefreshCw,
-  RotateCw,
   Save,
-  ScanText,
-  Scissors,
   Search,
-  Settings as SettingsIcon,
   Share2,
-  Smartphone,
-  Stamp,
   Sun,
-  Tablet,
-  Terminal,
   Trash2,
-  Unlock,
   Undo2,
   X,
-  ZoomIn,
-  ZoomOut,
 } from 'lucide-react';
 import type {
   ActiveWorkspace,
   AppLanguage,
+  AppSettings,
   DocumentRecord,
   NavTab,
+  RibbonTabId,
   ThemeMode,
 } from '../types';
 import { useUiMode } from '../hooks/useUiMode';
 import {
   dispatchWorkspaceCommand,
   getDesktopBridge,
+  type ActiveWorkspaceTelemetry,
   type DesktopRecentFile,
   type DesktopTabItem,
   type DesktopWindowState,
 } from '../services/desktopBridge';
+import {
+  getRibbonTabLabel,
+  RIBBON_TAB_GROUPS,
+  RIBBON_TABS,
+  type RibbonItemDef,
+} from './RibbonConfig';
+import { RibbonIcon } from './RibbonIcon';
 
 interface DesktopAcrobatChromeProps {
   language: AppLanguage;
   theme: ThemeMode;
   isDarkResolved: boolean;
   activeTab: NavTab;
+  activeRibbonTab: RibbonTabId;
+  ribbonCollapsed: boolean;
   workspace: ActiveWorkspace;
   openTabs: DesktopTabItem[];
   activeTabId: string | null;
   recentVaultDocs: DocumentRecord[];
+  telemetry: ActiveWorkspaceTelemetry | null;
+  settings: AppSettings;
   isDesktopApp: boolean;
   onSelectTab: (tab: NavTab) => void;
+  onSelectRibbonTab: (tab: RibbonTabId) => void;
+  onToggleRibbonCollapsed: () => void;
   onSelectDocumentTab: (tabId: string) => void;
   onCloseDocumentTab: (tabId: string) => void;
   onCloseAllTabsToHome: () => void;
@@ -97,21 +82,20 @@ interface DesktopAcrobatChromeProps {
   onExportBackupZip: () => void;
   onToggleLanguage: () => void;
   onSetTheme: (theme: ThemeMode) => void;
+  onUpdateSettings: (partial: Partial<AppSettings>) => void;
+  onExecuteAction: (actionId: string) => void;
   onOpenShortcuts: () => void;
   onOpenAbout: () => void;
   onOpenProperties: () => void;
   onOpenCommandPalette: () => void;
 }
 
-type MenuKey = 'file' | 'edit' | 'view' | 'tools' | 'window' | 'help';
-
-interface MenuItemDef {
+interface FileMenuEntry {
   id: string;
   label?: string;
   shortcut?: string;
   icon?: React.ReactNode;
   disabled?: boolean;
-  checked?: boolean;
   divider?: boolean;
   danger?: boolean;
   submenuItems?: Array<{
@@ -128,12 +112,18 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
   theme,
   isDarkResolved,
   activeTab,
+  activeRibbonTab,
+  ribbonCollapsed,
   workspace,
   openTabs,
   activeTabId,
   recentVaultDocs,
+  telemetry,
+  settings,
   isDesktopApp,
   onSelectTab,
+  onSelectRibbonTab,
+  onToggleRibbonCollapsed,
   onSelectDocumentTab,
   onCloseDocumentTab,
   onCloseAllTabsToHome,
@@ -141,29 +131,24 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
   onOpenRecentDiskFile,
   onCreateBlankPdf,
   onOpenWorkspace,
-  onPickDocForWorkspace,
   onExportBackupZip,
   onToggleLanguage,
   onSetTheme,
-  onOpenShortcuts,
-  onOpenAbout,
+  onExecuteAction,
   onOpenProperties,
   onOpenCommandPalette,
 }) => {
   const isBn = language === 'bn';
   const bridge = getDesktopBridge();
-  const { selectedUiMode, isDesktopMode, setUiMode } = useUiMode();
-  const [openMenu, setOpenMenu] = useState<MenuKey | null>(null);
+  const { isDesktopMode, selectedUiMode } = useUiMode();
+  const [fileMenuOpen, setFileMenuOpen] = useState(false);
   const [openSubmenuId, setOpenSubmenuId] = useState<string | null>(null);
-  const [focusedItemIdx, setFocusedItemIdx] = useState<number>(-1);
   const [recentDiskFiles, setRecentDiskFiles] = useState<DesktopRecentFile[]>([]);
   const [windowState, setWindowState] = useState<DesktopWindowState>({
     isMaximized: false,
     isFullscreen: false,
   });
-  const menuContainerRef = useRef<HTMLDivElement | null>(null);
-
-  const menuKeys: MenuKey[] = ['file', 'edit', 'view', 'tools', 'window', 'help'];
+  const containerRef = useRef<HTMLDivElement | null>(null);
 
   // Sync Electron window state & load recent disk files
   useEffect(() => {
@@ -188,9 +173,8 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
     };
   }, [isDesktopApp, bridge, workspace.type, openTabs.length]);
 
-  // Refresh recent files whenever File menu opens
   useEffect(() => {
-    if (openMenu === 'file' && isDesktopApp && bridge?.getRecentFiles) {
+    if (fileMenuOpen && isDesktopApp && bridge?.getRecentFiles) {
       void bridge
         .getRecentFiles()
         .then((list) => {
@@ -198,710 +182,20 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
         })
         .catch(() => {});
     }
-    setOpenSubmenuId(null);
-    setFocusedItemIdx(-1);
-  }, [openMenu, isDesktopApp, bridge]);
+    if (!fileMenuOpen) setOpenSubmenuId(null);
+  }, [fileMenuOpen, isDesktopApp, bridge]);
 
-  // Alt+Letter mnemonics (Alt+F, Alt+E, Alt+V, Alt+T, Alt+W, Alt+H)
+  // Close File menu on outside click or Escape
   useEffect(() => {
-    const onAltMenuKey = (e: KeyboardEvent) => {
-      if (!e.altKey || e.ctrlKey || e.metaKey) return;
-      const k = e.key.toLowerCase();
-      const map: Record<string, MenuKey> = {
-        f: 'file',
-        e: 'edit',
-        v: 'view',
-        t: 'tools',
-        w: 'window',
-        h: 'help',
-      };
-      if (map[k]) {
-        e.preventDefault();
-        setOpenMenu((prev) => (prev === map[k] ? null : map[k]));
-      }
-    };
-    window.addEventListener('keydown', onAltMenuKey);
-    return () => window.removeEventListener('keydown', onAltMenuKey);
-  }, []);
-
-  const isViewer = workspace.type === 'viewer';
-  const isEditor = workspace.type === 'editor';
-  const isPdfActive = isViewer || isEditor;
-
-  const runTool = (toolId: string) => {
-    setOpenMenu(null);
-    onOpenWorkspace({
-      type: 'toolRunner',
-      toolId,
-      preselectedDocId: 'docId' in workspace ? workspace.docId : undefined,
-    });
-  };
-
-  const recentEntries: NonNullable<MenuItemDef['submenuItems']> = [
-    ...recentDiskFiles.map((rf) => ({
-      id: `disk_${rf.path}`,
-      label: rf.name,
-      subtitle: rf.path,
-      onClick: () => onOpenRecentDiskFile(rf.path),
-    })),
-    ...recentVaultDocs
-      .filter((d) => !d.isTrashed && !d.isVaultLocked)
-      .slice(0, 6)
-      .map((d) => ({
-        id: `vault_${d.id}`,
-        label: d.name,
-        subtitle: `${d.pageCount}p`,
-        onClick: () => onOpenWorkspace({ type: 'viewer', docId: d.id }),
-      })),
-  ];
-
-  const menus: Record<MenuKey, { label: string; mnemonic: string; items: MenuItemDef[] }> = {
-    file: {
-      label: isBn ? 'ফাইল' : 'File',
-      mnemonic: 'f',
-      items: [
-        {
-          id: 'open',
-          label: isBn ? 'পিডিএফ খুলুন...' : 'Open PDF...',
-          shortcut: 'Ctrl+O',
-          icon: <FolderOpen className="w-3.5 h-3.5 text-[#DC2626]" />,
-          onClick: onOpenPdfFile,
-        },
-        {
-          id: 'recent-files',
-          label: isBn ? 'সাম্প্রতিক ফাইল' : 'Open Recent File',
-          icon: <Clock className="w-3.5 h-3.5 text-slate-500" />,
-          disabled: recentEntries.length === 0,
-          submenuItems: recentEntries,
-        },
-        {
-          id: 'new-blank',
-          label: isBn ? 'নতুন খালি পিডিএফ' : 'New Blank PDF',
-          icon: <FileText className="w-3.5 h-3.5 text-[#2563EB]" />,
-          onClick: onCreateBlankPdf,
-        },
-        {
-          id: 'new-word',
-          label: isBn ? 'নতুন ওয়ার্ড ডকুমেন্ট' : 'New Word Document',
-          shortcut: 'Ctrl+N',
-          icon: <FilePlus2 className="w-3.5 h-3.5 text-emerald-500" />,
-          onClick: () => onOpenWorkspace({ type: 'wordCreator' }),
-        },
-        {
-          id: 'scan',
-          label: isBn ? 'ডকুমেন্ট স্ক্যান করুন' : 'Create PDF from Scanner',
-          icon: <Camera className="w-3.5 h-3.5 text-cyan-500" />,
-          onClick: () => onOpenWorkspace({ type: 'scanner' }),
-        },
-        { id: 'div-f1', divider: true },
-        {
-          id: 'save',
-          label: isEditor
-            ? isBn
-              ? 'ভল্টে সেভ করুন'
-              : 'Save Changes to Vault'
-            : isBn
-            ? 'ডকুমেন্ট সেভ করুন'
-            : 'Save Document',
-          shortcut: 'Ctrl+S',
-          icon: <Save className="w-3.5 h-3.5" />,
-          disabled: !isEditor,
-          onClick: () => dispatchWorkspaceCommand('saveVersion'),
-        },
-        {
-          id: 'save-as',
-          label: isBn ? 'পিডিএফ হিসেবে সংরক্ষণ...' : 'Save As PDF Copy...',
-          icon: <FileCheck2 className="w-3.5 h-3.5" />,
-          disabled: !isPdfActive,
-          onClick: () => dispatchWorkspaceCommand('saveCopy'),
-        },
-        {
-          id: 'share',
-          label: isBn ? 'ফাইল শেয়ার' : 'Share File',
-          icon: <Share2 className="w-3.5 h-3.5" />,
-          disabled: !isViewer,
-          onClick: () => dispatchWorkspaceCommand('share'),
-        },
-        {
-          id: 'print',
-          label: isBn ? 'প্রিন্ট পিডিএফ...' : 'Print...',
-          shortcut: 'Ctrl+P',
-          icon: <Printer className="w-3.5 h-3.5" />,
-          disabled: !isViewer,
-          onClick: () => dispatchWorkspaceCommand('print'),
-        },
-        {
-          id: 'properties',
-          label: isBn ? 'ডকুমেন্ট প্রোপার্টিজ...' : 'Properties...',
-          shortcut: 'Ctrl+D',
-          icon: <Info className="w-3.5 h-3.5" />,
-          disabled: !('docId' in workspace && workspace.docId),
-          onClick: onOpenProperties,
-        },
-        { id: 'div-f2', divider: true },
-        {
-          id: 'backup',
-          label: isBn ? 'ভল্ট ব্যাকআপ এক্সপোর্ট (.zip)' : 'Export Vault Backup (.zip)',
-          icon: <Archive className="w-3.5 h-3.5" />,
-          onClick: onExportBackupZip,
-        },
-        ...(activeTabId
-          ? [
-              {
-                id: 'close-tab',
-                label: isBn ? 'বর্তমান ট্যাব বন্ধ করুন' : 'Close Active Tab',
-                shortcut: 'Ctrl+W',
-                icon: <X className="w-3.5 h-3.5" />,
-                onClick: () => onCloseDocumentTab(activeTabId),
-              },
-            ]
-          : []),
-        ...(isDesktopApp
-          ? [
-              { id: 'div-f3', divider: true },
-              {
-                id: 'exit',
-                label: isBn ? 'বন্ধ করুন' : 'Exit',
-                shortcut: 'Alt+F4',
-                danger: true,
-                icon: <X className="w-3.5 h-3.5" />,
-                onClick: () => void bridge?.windowClose?.(),
-              },
-            ]
-          : []),
-      ],
-    },
-    edit: {
-      label: isBn ? 'এডিট' : 'Edit',
-      mnemonic: 'e',
-      items: [
-        {
-          id: 'undo',
-          label: isBn ? 'আনডু' : 'Undo',
-          shortcut: 'Ctrl+Z',
-          icon: <Undo2 className="w-3.5 h-3.5" />,
-          disabled: !isEditor,
-          onClick: () => dispatchWorkspaceCommand('undo'),
-        },
-        {
-          id: 'redo',
-          label: isBn ? 'রিডু' : 'Redo',
-          shortcut: 'Ctrl+Y',
-          icon: <Redo2 className="w-3.5 h-3.5" />,
-          disabled: !isEditor,
-          onClick: () => dispatchWorkspaceCommand('redo'),
-        },
-        { id: 'div-e1', divider: true },
-        {
-          id: 'edit-pdf',
-          label: isBn ? 'পিডিএফ টেক্সট ও অবজেক্ট এডিট' : 'Edit PDF Text & Objects',
-          icon: <Edit3 className="w-3.5 h-3.5 text-[#2563EB]" />,
-          onClick: () => {
-            if ('docId' in workspace && workspace.docId) {
-              onOpenWorkspace({ type: 'editor', docId: workspace.docId });
-            } else {
-              onPickDocForWorkspace('editor');
-            }
-          },
-        },
-        {
-          id: 'organize',
-          label: isBn ? 'পৃষ্ঠা সাজান ও পরিচালনা' : 'Organize Pages',
-          icon: <Layers className="w-3.5 h-3.5 text-indigo-500" />,
-          onClick: () => {
-            if ('docId' in workspace && workspace.docId) {
-              onOpenWorkspace({ type: 'organizer', docId: workspace.docId });
-            } else {
-              onPickDocForWorkspace('organizer');
-            }
-          },
-        },
-        {
-          id: 'crop',
-          label: isBn ? 'পৃষ্ঠা ক্রপ করুন' : 'Crop Pages',
-          icon: <Crop className="w-3.5 h-3.5 text-cyan-500" />,
-          onClick: () => {
-            if (isViewer) {
-              dispatchWorkspaceCommand('crop');
-            } else {
-              runTool('cropPdf');
-            }
-          },
-        },
-        {
-          id: 'rotate',
-          label: isBn ? 'পৃষ্ঠা ৯০° ঘোরান' : 'Rotate Pages 90°',
-          icon: <RotateCw className="w-3.5 h-3.5" />,
-          onClick: () => {
-            if (isViewer) {
-              dispatchWorkspaceCommand('rotate');
-            } else {
-              runTool('rotate');
-            }
-          },
-        },
-        { id: 'div-e2', divider: true },
-        {
-          id: 'find',
-          label: isBn ? 'পিডিএফ-এ খুঁজুন...' : 'Find in PDF...',
-          shortcut: 'Ctrl+F',
-          icon: <Search className="w-3.5 h-3.5" />,
-          disabled: !isViewer,
-          onClick: () => dispatchWorkspaceCommand('search'),
-        },
-        {
-          id: 'prefs',
-          label: isBn ? 'প্রেফারেন্স / সেটিংস...' : 'Preferences...',
-          shortcut: 'Ctrl+,',
-          icon: <SettingsIcon className="w-3.5 h-3.5" />,
-          onClick: () => {
-            onCloseAllTabsToHome();
-            onSelectTab('settings');
-          },
-        },
-      ],
-    },
-    view: {
-      label: isBn ? 'ভিউ' : 'View',
-      mnemonic: 'v',
-      items: [
-        {
-          id: 'zoom-in',
-          label: isBn ? 'জুম ইন' : 'Zoom In',
-          shortcut: 'Ctrl+=',
-          icon: <ZoomIn className="w-3.5 h-3.5" />,
-          disabled: !isPdfActive,
-          onClick: () => dispatchWorkspaceCommand('zoomIn'),
-        },
-        {
-          id: 'zoom-out',
-          label: isBn ? 'জুম আউট' : 'Zoom Out',
-          shortcut: 'Ctrl+-',
-          icon: <ZoomOut className="w-3.5 h-3.5" />,
-          disabled: !isPdfActive,
-          onClick: () => dispatchWorkspaceCommand('zoomOut'),
-        },
-        {
-          id: 'fit-width',
-          label: isBn ? 'প্রস্থ অনুযায়ী ফিট' : 'Fit Width',
-          shortcut: 'Ctrl+1',
-          disabled: !isPdfActive,
-          onClick: () => dispatchWorkspaceCommand('fitWidth'),
-        },
-        {
-          id: 'fit-page',
-          label: isBn ? 'সম্পূর্ণ পৃষ্ঠা ফিট' : 'Fit Page',
-          shortcut: 'Ctrl+0',
-          disabled: !isViewer,
-          onClick: () => dispatchWorkspaceCommand('fitPage'),
-        },
-        { id: 'div-v1', divider: true },
-        {
-          id: 'left-rail',
-          label: isBn ? 'বাম নেভিগেশন প্যানেল টগল' : 'Toggle Left Navigation Rail',
-          icon: <PanelLeft className="w-3.5 h-3.5" />,
-          disabled: !isViewer,
-          onClick: () => dispatchWorkspaceCommand('toggleLeftRail'),
-        },
-        {
-          id: 'right-rail',
-          label: isBn ? 'ডান টুলস প্যানেল টগল' : 'Toggle Right Tools Pane',
-          icon: <PanelRight className="w-3.5 h-3.5" />,
-          disabled: !isViewer,
-          onClick: () => dispatchWorkspaceCommand('toggleRightRail'),
-        },
-        {
-          id: 'continuous',
-          label: isBn ? 'একটানা স্ক্রল' : 'Continuous Scrolling',
-          icon: <FileText className="w-3.5 h-3.5" />,
-          disabled: !isViewer,
-          onClick: () => dispatchWorkspaceCommand('viewContinuous'),
-        },
-        {
-          id: 'single',
-          label: isBn ? 'একক পৃষ্ঠা ভিউ' : 'Single Page View',
-          disabled: !isViewer,
-          onClick: () => dispatchWorkspaceCommand('viewSingle'),
-        },
-        {
-          id: 'double',
-          label: isBn ? '২-পৃষ্ঠা বইয়ের মতো ভিউ' : 'Two-Page Spread View',
-          icon: <Columns2 className="w-3.5 h-3.5" />,
-          disabled: !isViewer,
-          onClick: () => dispatchWorkspaceCommand('viewDouble'),
-        },
-        {
-          id: 'reading-mode',
-          label: isBn ? 'রিডিং মোড বদলান (দিন / সেপিয়া / রাত)' : 'Cycle Reading Mode (Day / Sepia / Night)',
-          icon: <BookOpen className="w-3.5 h-3.5" />,
-          disabled: !isViewer,
-          onClick: () => dispatchWorkspaceCommand('cycleReadingMode'),
-        },
-        { id: 'div-v2', divider: true },
-        {
-          id: 'theme-light',
-          label: isBn ? 'থিম: হালকা (Light)' : 'Theme: Light',
-          icon: <Sun className="w-3.5 h-3.5" />,
-          checked: theme === 'light',
-          onClick: () => onSetTheme('light'),
-        },
-        {
-          id: 'theme-dark',
-          label: isBn ? 'থিম: গাঢ় (Dark)' : 'Theme: Dark Slate',
-          icon: <Moon className="w-3.5 h-3.5" />,
-          checked: theme === 'dark',
-          onClick: () => onSetTheme('dark'),
-        },
-        {
-          id: 'theme-auto',
-          label: isBn ? 'থিম: সিস্টেম অটো' : 'Theme: System Auto',
-          checked: theme === 'auto',
-          onClick: () => onSetTheme('auto'),
-        },
-        { id: 'div-v2b', divider: true },
-        {
-          id: 'ui-auto',
-          label: isBn ? 'লেআউট: অটো (রেসপনসিভ)' : 'Layout: Auto (Responsive)',
-          icon: <MonitorSmartphone className="w-3.5 h-3.5" />,
-          checked: selectedUiMode === 'auto',
-          onClick: () => setUiMode('auto'),
-        },
-        {
-          id: 'ui-desktop',
-          label: isBn ? 'লেআউট: ডেস্কটপ মোড' : 'Layout: Desktop Mode',
-          icon: <Monitor className="w-3.5 h-3.5" />,
-          checked: selectedUiMode === 'desktop',
-          onClick: () => setUiMode('desktop'),
-        },
-        {
-          id: 'ui-tablet',
-          label: isBn ? 'লেআউট: ট্যাবলেট মোড' : 'Layout: Tablet Mode',
-          icon: <Tablet className="w-3.5 h-3.5" />,
-          checked: selectedUiMode === 'tablet',
-          onClick: () => setUiMode('tablet'),
-        },
-        {
-          id: 'ui-mobile',
-          label: isBn ? 'লেআউট: মোবাইল মোড' : 'Layout: Mobile Mode',
-          icon: <Smartphone className="w-3.5 h-3.5" />,
-          checked: selectedUiMode === 'mobile',
-          onClick: () => setUiMode('mobile'),
-        },
-        { id: 'div-v3', divider: true },
-        {
-          id: 'fullscreen',
-          label: isBn ? 'পূর্ণ স্ক্রিন' : 'Full Screen Mode',
-          shortcut: 'F11',
-          icon: <Maximize2 className="w-3.5 h-3.5" />,
-          onClick: () => {
-            if (isDesktopApp) {
-              void bridge?.invokeShellAction?.('toggleFullscreen');
-            } else if (document.fullscreenElement) {
-              void document.exitFullscreen?.().catch(() => {});
-            } else {
-              void document.documentElement.requestFullscreen?.().catch(() => {});
-            }
-          },
-        },
-        ...(isDesktopApp
-          ? [
-              {
-                id: 'reload',
-                label: isBn ? 'অ্যাপ রিলোড' : 'Reload Window',
-                shortcut: 'Ctrl+Shift+R',
-                icon: <RefreshCw className="w-3.5 h-3.5" />,
-                onClick: () => void bridge?.invokeShellAction?.('reload'),
-              },
-              {
-                id: 'devtools',
-                label: isBn ? 'ডেভেলপার টুলস' : 'Developer Tools',
-                shortcut: 'F12',
-                icon: <Terminal className="w-3.5 h-3.5" />,
-                onClick: () => void bridge?.invokeShellAction?.('toggleDevTools'),
-              },
-            ]
-          : []),
-      ],
-    },
-    tools: {
-      label: isBn ? 'টুলস' : 'Tools',
-      mnemonic: 't',
-      items: [
-        {
-          id: 'cmd-palette',
-          label: isBn ? 'সকল টুল ও কমান্ড খুঁজুন...' : 'Find Tool or Command...',
-          shortcut: 'Ctrl+K',
-          icon: <Search className="w-3.5 h-3.5 text-[#DC2626]" />,
-          onClick: onOpenCommandPalette,
-        },
-        { id: 'div-t0', divider: true },
-        {
-          id: 'merge',
-          label: isBn ? 'পিডিএফ একত্রিত (Merge)' : 'Combine / Merge PDF',
-          icon: <Layers className="w-3.5 h-3.5 text-[#2563EB]" />,
-          onClick: () => runTool('merge'),
-        },
-        {
-          id: 'split',
-          label: isBn ? 'পিডিএফ বিভক্ত (Split)' : 'Split PDF',
-          icon: <Scissors className="w-3.5 h-3.5 text-orange-500" />,
-          onClick: () => runTool('split'),
-        },
-        {
-          id: 'split-by-size',
-          label: isBn ? 'ফাইল সাইজ অনুযায়ী ভাগ' : 'Split by File Size',
-          icon: <Scissors className="w-3.5 h-3.5 text-amber-500" />,
-          onClick: () => runTool('splitBySize'),
-        },
-        {
-          id: 'compress',
-          label: isBn ? 'পিডিএফ সংকুচিত (Compress)' : 'Compress PDF',
-          icon: <Gauge className="w-3.5 h-3.5 text-emerald-500" />,
-          onClick: () => runTool('compress'),
-        },
-        {
-          id: 'crop-tool',
-          label: isBn ? 'পৃষ্ঠা ক্রপ ও মার্জিন' : 'Crop Pages',
-          icon: <Crop className="w-3.5 h-3.5 text-cyan-500" />,
-          onClick: () => runTool('cropPdf'),
-        },
-        {
-          id: 'nup-print',
-          label: isBn ? 'N-Up ও বুকলেট ইমপোজিশন' : 'N-Up & Booklet Imposition',
-          icon: <BookOpen className="w-3.5 h-3.5 text-blue-500" />,
-          onClick: () => runTool('nUpPrint'),
-        },
-        { id: 'div-t1', divider: true },
-        {
-          id: 'img-to-pdf',
-          label: isBn ? 'ছবি থেকে পিডিএফ' : 'Images to PDF',
-          icon: <ImageIcon className="w-3.5 h-3.5 text-indigo-500" />,
-          onClick: () => runTool('imagesToPdf'),
-        },
-        {
-          id: 'pdf-to-img',
-          label: isBn ? 'পিডিএফ থেকে ছবি' : 'Export PDF as Images',
-          icon: <ImageIcon className="w-3.5 h-3.5 text-purple-500" />,
-          onClick: () => runTool('extractImages'),
-        },
-        {
-          id: 'pdf-to-word',
-          label: isBn ? 'পিডিএফ থেকে ওয়ার্ড (.docx)' : 'Export PDF to Word (.docx)',
-          icon: <FileText className="w-3.5 h-3.5 text-blue-600" />,
-          onClick: () => runTool('pdfToDocx'),
-        },
-        {
-          id: 'pdf-to-excel',
-          label: isBn ? 'পিডিএফ থেকে এক্সেল (.xlsx)' : 'Export PDF to Excel (.xlsx)',
-          icon: <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />,
-          onClick: () => runTool('pdfToXlsx'),
-        },
-        {
-          id: 'pdf-to-pptx',
-          label: isBn ? 'পিডিএফ থেকে পাওয়ারপয়েন্ট (.pptx)' : 'Export PDF to PowerPoint (.pptx)',
-          icon: <Presentation className="w-3.5 h-3.5 text-orange-500" />,
-          onClick: () => runTool('pdfToPptx'),
-        },
-        { id: 'div-t2', divider: true },
-        {
-          id: 'ocr',
-          label: isBn ? 'OCR টেক্সট রিকগনিশন' : 'Scan & OCR Text',
-          icon: <ScanText className="w-3.5 h-3.5 text-amber-500" />,
-          onClick: () => onOpenWorkspace({ type: 'ocr' }),
-        },
-        {
-          id: 'compare',
-          label: isBn ? 'দুটি পিডিএফ তুলনা' : 'Compare Files',
-          icon: <GitCompare className="w-3.5 h-3.5 text-cyan-600" />,
-          onClick: () => onOpenWorkspace({ type: 'compare' }),
-        },
-        {
-          id: 'bates',
-          label: isBn ? 'বেটস নাম্বারিং (আইনি)' : 'Bates Numbering (Legal)',
-          icon: <Hash className="w-3.5 h-3.5 text-violet-500" />,
-          onClick: () => runTool('batesNumbering'),
-        },
-        {
-          id: 'watermark',
-          label: isBn ? 'ওয়াটারমার্ক যোগ' : 'Add Watermark',
-          icon: <Stamp className="w-3.5 h-3.5 text-rose-500" />,
-          onClick: () => runTool('watermark'),
-        },
-        {
-          id: 'flatten-pdf',
-          label: isBn ? 'ফ্ল্যাটেন পিডিএফ (ফর্ম ও মন্তব্য)' : 'Flatten Forms & Annotations',
-          icon: <Layers className="w-3.5 h-3.5 text-amber-600" />,
-          onClick: () => runTool('flattenPdf'),
-        },
-        {
-          id: 'sanitize-pdf',
-          label: isBn ? 'ডকুমেন্ট স্যানিটাইজ ও তথ্য মুছুন' : 'Sanitize & Strip Metadata',
-          icon: <Eraser className="w-3.5 h-3.5 text-rose-500" />,
-          onClick: () => runTool('sanitizePdf'),
-        },
-        {
-          id: 'protect',
-          label: isBn ? 'পাসওয়ার্ড সুরক্ষা' : 'Protect with Password',
-          icon: <Lock className="w-3.5 h-3.5 text-slate-500" />,
-          onClick: () => runTool('protectVault'),
-        },
-        {
-          id: 'unlock',
-          label: isBn ? 'পাসওয়ার্ড আনলক' : 'Unlock PDF',
-          icon: <Unlock className="w-3.5 h-3.5 text-slate-500" />,
-          onClick: () => runTool('unlockPdf'),
-        },
-      ],
-    },
-    window: {
-      label: isBn ? 'উইন্ডো' : 'Window',
-      mnemonic: 'w',
-      items: [
-        {
-          id: 'tab-home',
-          label: isBn ? 'হোম ওয়ার্কস্পেস' : 'Home Workspace',
-          icon: <Home className="w-3.5 h-3.5" />,
-          checked: workspace.type === 'none' && activeTab === 'home',
-          onClick: () => {
-            onCloseAllTabsToHome();
-            onSelectTab('home');
-          },
-        },
-        {
-          id: 'tab-files',
-          label: isBn ? 'ডকুমেন্ট ভল্ট (ফাইল)' : 'Document Vault (Files)',
-          icon: <Folder className="w-3.5 h-3.5" />,
-          checked: workspace.type === 'none' && activeTab === 'files',
-          onClick: () => {
-            onCloseAllTabsToHome();
-            onSelectTab('files');
-          },
-        },
-        {
-          id: 'tab-tools',
-          label: isBn ? 'সকল পিডিএফ টুলস' : 'All Tools Center',
-          icon: <LayoutGrid className="w-3.5 h-3.5" />,
-          checked: workspace.type === 'none' && activeTab === 'tools',
-          onClick: () => {
-            onCloseAllTabsToHome();
-            onSelectTab('tools');
-          },
-        },
-        {
-          id: 'tab-create',
-          label: isBn ? 'ডকুমেন্ট তৈরি স্টুডিও' : 'Create Studio',
-          icon: <PlusCircle className="w-3.5 h-3.5" />,
-          checked: workspace.type === 'none' && activeTab === 'create',
-          onClick: () => {
-            onCloseAllTabsToHome();
-            onSelectTab('create');
-          },
-        },
-        ...(openTabs.length > 0
-          ? [
-              { id: 'div-w1', divider: true },
-              ...openTabs.map((tab) => ({
-                id: `switch_${tab.id}`,
-                label: tab.title,
-                checked: tab.id === activeTabId,
-                onClick: () => onSelectDocumentTab(tab.id),
-              })),
-            ]
-          : []),
-        ...(isDesktopApp
-          ? [
-              { id: 'div-w2', divider: true },
-              {
-                id: 'win-min',
-                label: isBn ? 'মিনিমাইজ' : 'Minimize',
-                onClick: () => void bridge?.windowMinimize?.(),
-              },
-              {
-                id: 'win-max',
-                label: windowState.isMaximized
-                  ? isBn
-                    ? 'রিস্টোর ডাউন'
-                    : 'Restore Window'
-                  : isBn
-                  ? 'ম্যাক্সিমাইজ'
-                  : 'Maximize Window',
-                onClick: () => void bridge?.windowToggleMaximize?.(),
-              },
-            ]
-          : []),
-      ],
-    },
-    help: {
-      label: isBn ? 'সহায়তা' : 'Help',
-      mnemonic: 'h',
-      items: [
-        {
-          id: 'shortcuts',
-          label: isBn ? 'কীবোর্ড শর্টকাট' : 'Keyboard Shortcuts',
-          icon: <Keyboard className="w-3.5 h-3.5 text-[#2563EB]" />,
-          onClick: onOpenShortcuts,
-        },
-        {
-          id: 'lang-switch',
-          label: isBn ? 'ভাষা: English-এ পরিবর্তন করুন' : 'Switch Language to বাংলা',
-          icon: <Globe className="w-3.5 h-3.5 text-emerald-500" />,
-          onClick: onToggleLanguage,
-        },
-        { id: 'div-h1', divider: true },
-        {
-          id: 'about',
-          label: isBn ? 'PDF MASTER সম্পর্কে' : 'About PDF MASTER',
-          icon: <HelpCircle className="w-3.5 h-3.5 text-[#DC2626]" />,
-          onClick: onOpenAbout,
-        },
-      ],
-    },
-  };
-
-  // Close open menu & handle keyboard arrows inside open menu
-  useEffect(() => {
-    if (!openMenu) return;
+    if (!fileMenuOpen) return;
     const onMouseDown = (e: MouseEvent) => {
-      if (
-        menuContainerRef.current &&
-        !menuContainerRef.current.contains(e.target as Node)
-      ) {
-        setOpenMenu(null);
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setFileMenuOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      const currentItems = menus[openMenu].items
-        .map((item, idx) => ({ item, idx }))
-        .filter(({ item }) => !item.divider && !item.disabled);
       if (e.key === 'Escape') {
-        e.preventDefault();
-        setOpenMenu(null);
-      } else if (e.key === 'ArrowRight') {
-        e.preventDefault();
-        const curIdx = menuKeys.indexOf(openMenu);
-        setOpenMenu(menuKeys[(curIdx + 1) % menuKeys.length]);
-      } else if (e.key === 'ArrowLeft') {
-        e.preventDefault();
-        const curIdx = menuKeys.indexOf(openMenu);
-        setOpenMenu(menuKeys[(curIdx - 1 + menuKeys.length) % menuKeys.length]);
-      } else if (e.key === 'ArrowDown' && currentItems.length > 0) {
-        e.preventDefault();
-        const pos = currentItems.findIndex((x) => x.idx === focusedItemIdx);
-        const next = currentItems[(pos + 1) % currentItems.length];
-        setFocusedItemIdx(next.idx);
-      } else if (e.key === 'ArrowUp' && currentItems.length > 0) {
-        e.preventDefault();
-        const pos = currentItems.findIndex((x) => x.idx === focusedItemIdx);
-        const prev =
-          currentItems[(pos - 1 + currentItems.length) % currentItems.length];
-        setFocusedItemIdx(prev.idx);
-      } else if (e.key === 'Enter' && focusedItemIdx >= 0) {
-        const chosen = menus[openMenu].items[focusedItemIdx];
-        if (chosen && !chosen.divider && !chosen.disabled && chosen.onClick) {
-          e.preventDefault();
-          setOpenMenu(null);
-          chosen.onClick();
-        }
+        setFileMenuOpen(false);
       }
     };
     window.addEventListener('mousedown', onMouseDown);
@@ -910,221 +204,461 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
       window.removeEventListener('mousedown', onMouseDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [openMenu, focusedItemIdx]);
-
-  const getTabModeTag = (tab: DesktopTabItem): string | null => {
-    if (tab.workspaceType === 'viewer') return isBn ? 'রিডার' : 'Reader';
-    if (tab.workspaceType === 'editor') return isBn ? 'এডিট' : 'Edit';
-    if (tab.workspaceType === 'organizer') return isBn ? 'পেজ' : 'Pages';
-    return null;
-  };
+  }, [fileMenuOpen]);
 
   if (!isDesktopMode) return null;
 
+  const isViewer = workspace.type === 'viewer';
+  const isEditor = workspace.type === 'editor';
+  const isPdfActive = isViewer || isEditor;
+  const activeDocTab = openTabs.find((t) => t.id === activeTabId) || null;
+
+  const runTool = (toolId: string) => {
+    setFileMenuOpen(false);
+    onOpenWorkspace({
+      type: 'toolRunner',
+      toolId,
+      preselectedDocId: 'docId' in workspace ? workspace.docId : undefined,
+    });
+  };
+
+  const recentEntries: NonNullable<FileMenuEntry['submenuItems']> = [
+    ...recentDiskFiles.map((rf) => ({
+      id: `disk_${rf.path}`,
+      label: rf.name,
+      subtitle: rf.path,
+      onClick: () => onOpenRecentDiskFile(rf.path),
+    })),
+    ...recentVaultDocs
+      .filter((d) => !d.isTrashed && !d.isVaultLocked)
+      .slice(0, 8)
+      .map((d) => ({
+        id: `vault_${d.id}`,
+        label: d.name,
+        subtitle: `${d.pageCount} ${isBn ? 'পৃষ্ঠা' : 'pages'}`,
+        onClick: () => onOpenWorkspace({ type: 'viewer', docId: d.id }),
+      })),
+  ];
+
+  const fileMenuItems: FileMenuEntry[] = [
+    {
+      id: 'open-pdf',
+      label: isBn ? 'পিডিএফ খুলুন...' : 'Open PDF...',
+      shortcut: 'Ctrl+O',
+      icon: <FolderOpen className="w-4 h-4 text-indigo-400" />,
+      onClick: onOpenPdfFile,
+    },
+    {
+      id: 'recent-files',
+      label: isBn ? 'সাম্প্রতিক ফাইল' : 'Recent Files',
+      icon: <Clock className="w-4 h-4 text-slate-400" />,
+      disabled: recentEntries.length === 0,
+      submenuItems: recentEntries,
+    },
+    { id: 'div-f1', divider: true },
+    {
+      id: 'new-blank',
+      label: isBn ? 'নতুন ফাঁকা পিডিএফ' : 'New Blank PDF',
+      shortcut: 'Ctrl+N',
+      icon: <FilePlus2 className="w-4 h-4 text-emerald-400" />,
+      onClick: onCreateBlankPdf,
+    },
+    {
+      id: 'new-word',
+      label: isBn ? 'নতুন ওয়ার্ড ডকুমেন্ট' : 'Create Word Document',
+      icon: <FileText className="w-4 h-4 text-blue-400" />,
+      onClick: () => onOpenWorkspace({ type: 'wordCreator' }),
+    },
+    {
+      id: 'scan-cam',
+      label: isBn ? 'ডকুমেন্ট স্ক্যান (ক্যামেরা)' : 'Scan Document (Camera)',
+      icon: <Camera className="w-4 h-4 text-cyan-400" />,
+      onClick: () => onOpenWorkspace({ type: 'scanner' }),
+    },
+    {
+      id: 'img-to-pdf',
+      label: isBn ? 'ছবি থেকে পিডিএফ' : 'Images to PDF',
+      icon: <ImageIcon className="w-4 h-4 text-amber-400" />,
+      onClick: () => runTool('imagesToPdf'),
+    },
+    { id: 'div-f2', divider: true },
+    {
+      id: 'save-doc',
+      label: isEditor
+        ? isBn
+          ? 'ভল্টে সেভ করুন'
+          : 'Save Changes to Vault'
+        : isBn
+        ? 'নতুন কপি সেভ করুন'
+        : 'Save',
+      shortcut: 'Ctrl+S',
+      icon: <Save className="w-4 h-4 text-indigo-400" />,
+      disabled: !isPdfActive,
+      onClick: () => dispatchWorkspaceCommand(isEditor ? 'saveVersion' : 'saveCopy'),
+    },
+    {
+      id: 'save-as',
+      label: isBn ? 'পিডিএফ হিসেবে সংরক্ষণ...' : 'Save As PDF Copy...',
+      icon: <FileDown className="w-4 h-4 text-slate-400" />,
+      disabled: !isPdfActive,
+      onClick: () => dispatchWorkspaceCommand('saveCopy'),
+    },
+    {
+      id: 'export-sub',
+      label: isBn ? 'এক্সপোর্ট করুন' : 'Export To',
+      icon: <Copy className="w-4 h-4 text-slate-400" />,
+      submenuItems: [
+        {
+          id: 'exp-word',
+          label: isBn ? 'মাইক্রোসফট ওয়ার্ড (.docx)' : 'Microsoft Word (.docx)',
+          onClick: () => runTool('pdfToDocx'),
+        },
+        {
+          id: 'exp-excel',
+          label: isBn ? 'মাইক্রোসফট এক্সেল (.xlsx)' : 'Microsoft Excel (.xlsx)',
+          onClick: () => runTool('pdfToXlsx'),
+        },
+        {
+          id: 'exp-ppt',
+          label: isBn ? 'পাওয়ারপয়েন্ট (.pptx)' : 'PowerPoint (.pptx)',
+          onClick: () => runTool('pdfToPptx'),
+        },
+        {
+          id: 'exp-img',
+          label: isBn ? 'ছবি সমূহ (PNG/JPG)' : 'Extract All Images',
+          onClick: () => runTool('extractImages'),
+        },
+        {
+          id: 'exp-txt',
+          label: isBn ? 'টেক্সট (.txt)' : 'Extract Text',
+          onClick: () => runTool('extractText'),
+        },
+        {
+          id: 'exp-pdfa',
+          label: isBn ? 'PDF/A আর্কাইভ' : 'PDF/A Archive Preflight',
+          onClick: () => runTool('pdfAExport'),
+        },
+      ],
+    },
+    { id: 'div-f3', divider: true },
+    {
+      id: 'print-doc',
+      label: isBn ? 'প্রিন্ট...' : 'Print...',
+      shortcut: 'Ctrl+P',
+      icon: <Printer className="w-4 h-4 text-slate-400" />,
+      disabled: !isPdfActive,
+      onClick: () => dispatchWorkspaceCommand('print'),
+    },
+    {
+      id: 'nup-print',
+      label: isBn ? 'এন-আপ / বুকলেট প্রিন্ট' : 'N-Up / Booklet Layout',
+      icon: <LayoutGrid className="w-4 h-4 text-slate-400" />,
+      onClick: () => runTool('nUpPrint'),
+    },
+    {
+      id: 'share-doc',
+      label: isBn ? 'শেয়ার / পাঠান...' : 'Share / Send File...',
+      icon: <Share2 className="w-4 h-4 text-slate-400" />,
+      disabled: !isPdfActive,
+      onClick: () => dispatchWorkspaceCommand('share'),
+    },
+    {
+      id: 'doc-props',
+      label: isBn ? 'ডকুমেন্ট প্রোপার্টিজ...' : 'Document Properties...',
+      shortcut: 'Ctrl+D',
+      icon: <Info className="w-4 h-4 text-slate-400" />,
+      onClick: onOpenProperties,
+    },
+    {
+      id: 'backup-vault',
+      label: isBn ? 'ভল্ট ব্যাকআপ এক্সপোর্ট (.zip)' : 'Export Vault Backup (.zip)',
+      icon: <Archive className="w-4 h-4 text-emerald-400" />,
+      onClick: onExportBackupZip,
+    },
+    { id: 'div-f4', divider: true },
+    {
+      id: 'close-tab',
+      label: isBn ? 'বর্তমান ট্যাব বন্ধ করুন' : 'Close Active Tab',
+      shortcut: 'Ctrl+W',
+      icon: <X className="w-4 h-4 text-slate-400" />,
+      disabled: !activeTabId,
+      onClick: () => {
+        if (activeTabId) onCloseDocumentTab(activeTabId);
+      },
+    },
+    ...(isDesktopApp
+      ? [
+          {
+            id: 'exit-app',
+            label: isBn ? 'অ্যাপ থেকে বের হন' : 'Exit PDF Master',
+            shortcut: 'Alt+F4',
+            danger: true,
+            onClick: () => void bridge?.windowClose?.(),
+          },
+        ]
+      : []),
+  ];
+
+  // Determine active highlight state for ribbon items
+  const isItemActive = (id: string): boolean => {
+    if (id === 'nav_home') return workspace.type === 'none' && activeTab === 'home';
+    if (id === 'nav_files') return workspace.type === 'none' && activeTab === 'files';
+    if (id === 'nav_tools') return workspace.type === 'none' && activeTab === 'tools';
+    if (id === 'nav_settings') return workspace.type === 'none' && activeTab === 'settings';
+    if (id === 'open_word_creator') return workspace.type === 'wordCreator';
+    if (id === 'open_scanner') return workspace.type === 'scanner';
+    if (id === 'open_ocr') return workspace.type === 'ocr';
+    if (id === 'open_compare') return workspace.type === 'compare';
+    if (id === 'open_organizer') return workspace.type === 'organizer';
+    if (id === 'open_batch') {
+      return workspace.type === 'toolRunner' && workspace.toolId === 'batchPipeline';
+    }
+    if (id === 'theme_dark') return theme === 'dark';
+    if (id === 'theme_light') return theme === 'light';
+    if (id === 'theme_auto') return theme === 'auto';
+    if (id === 'ui_auto') return selectedUiMode === 'auto';
+    if (id === 'ui_desktop') return selectedUiMode === 'desktop';
+    if (id === 'ui_tablet') return selectedUiMode === 'tablet';
+    if (id === 'ui_mobile') return selectedUiMode === 'mobile';
+    if (id === 'dock_left') return settings.panelDockSide === 'left';
+    if (id === 'dock_right') return settings.panelDockSide === 'right';
+    if (id === 'toggle_palm') return Boolean(settings.stylusPalmRejection);
+    if (id === 'toggle_density') return settings.toolbarDensity === 'compact';
+
+    if (telemetry) {
+      if (id === 'toggle_rulers') return Boolean(telemetry.showRulers);
+      if (id === 'toggle_grid') return Boolean(telemetry.showGrid);
+      if (id === 'toggle_ortho') return Boolean(telemetry.orthoSnap);
+      if (id === 'toggle_pages_panel') return Boolean(telemetry.leftRailOpen);
+      if (id === 'open_info_panel') return Boolean(telemetry.rightPaneOpen);
+      if (id === 'toggle_split_view') return Boolean(telemetry.splitViewEnabled);
+      if (id === 'view_continuous') return telemetry.viewMode === 'continuous';
+      if (id === 'view_single') return telemetry.viewMode === 'single';
+      if (id === 'view_double') return telemetry.viewMode === 'double';
+      if (id === 'form_toggle_fill') return Boolean(telemetry.formFillMode);
+
+      const tTool = telemetry.activeTool;
+      if (isViewer) {
+        if (id === 'viewer_hand') return tTool === 'hand';
+        if (id === 'viewer_select_text') return Boolean(telemetry.textSelectEnabled) || tTool === 'selectText';
+        if (id === 'viewer_loupe') return tTool === 'loupe';
+        if (id === 'comment_highlight') return tTool === 'highlight';
+        if (id === 'comment_underline') return tTool === 'underline';
+        if (id === 'comment_strikeout') return tTool === 'strikeout';
+        if (id === 'comment_note') return tTool === 'note';
+        if (id === 'comment_pen') return tTool === 'pen';
+        if (id === 'comment_eraser') return tTool === 'eraser';
+        if (id === 'comment_whiteout') return tTool === 'whiteout';
+        if (id === 'comment_text') return tTool === 'text';
+        if (id === 'comment_rect') return tTool === 'rect';
+        if (id === 'comment_circle') return tTool === 'circle';
+        if (id === 'comment_arrow') return tTool === 'arrow';
+        if (id === 'comment_stamp') return tTool === 'stamp';
+        if (id === 'viewer_redact_area') return tTool === 'redact';
+        if (id === 'measure_distance') return tTool === 'measure_distance';
+        if (id === 'measure_area') return tTool === 'measure_area';
+      }
+      if (isEditor) {
+        if (id === 'edit_select') return tTool === 'select';
+        if (id === 'edit_text_mode' || id === 'enter_edit_text') return tTool === 'selectText';
+        if (id === 'edit_add_text') return tTool === 'text';
+        if (id === 'edit_objects_mode' || id === 'enter_edit_objects') return tTool === 'select';
+        if (id === 'edit_shape_rect') return tTool === 'rect';
+        if (id === 'edit_shape_circle') return tTool === 'circle';
+        if (id === 'edit_shape_line') return tTool === 'line';
+        if (id === 'edit_shape_arrow') return tTool === 'arrow';
+        if (id === 'form_add_text') return tTool === 'formText';
+        if (id === 'form_add_check') return tTool === 'formCheck';
+        if (id === 'form_add_dropdown') return tTool === 'formDropdown';
+      }
+    }
+    return false;
+  };
+
+  const activeGroups =
+    activeRibbonTab === 'file' ? RIBBON_TAB_GROUPS.home : RIBBON_TAB_GROUPS[activeRibbonTab];
+
+  const docTitleText = activeDocTab
+    ? `${activeDocTab.title} - PDF Master`
+    : 'PDF Master';
+
+  const renderRibbonButton = (item: RibbonItemDef, compact = false) => {
+    const active = isItemActive(item.id);
+    const label = isBn ? item.labelBn : item.labelEn;
+    const singleLineTitle = label.replace(/\n/g, ' ');
+
+    if (compact) {
+      return (
+        <button
+          key={item.id}
+          type="button"
+          onClick={() => onExecuteAction(item.id)}
+          title={singleLineTitle}
+          className={`h-[24px] px-1.5 rounded-[5px] flex items-center justify-center gap-1 text-[10.5px] font-medium transition-colors whitespace-nowrap ${
+            active
+              ? 'bg-[#4F46E5]/18 dark:bg-[#4F46E5]/30 text-[#4338CA] dark:text-[#C7D2FE] ring-1 ring-[#6366F1]/50'
+              : item.tone === 'danger'
+              ? 'text-rose-600 dark:text-rose-400 hover:bg-rose-500/12'
+              : 'text-slate-700 dark:text-slate-200 hover:bg-black/6 dark:hover:bg-white/8'
+          }`}
+        >
+          <RibbonIcon name={item.icon} className="w-[14px] h-[14px] shrink-0" />
+        </button>
+      );
+    }
+
+    return (
+      <button
+        key={item.id}
+        type="button"
+        onClick={() => onExecuteAction(item.id)}
+        title={singleLineTitle}
+        className={`h-[52px] min-w-[46px] max-w-[66px] px-1.5 rounded-[6px] flex flex-col items-center justify-center gap-1 transition-all shrink-0 ${
+          active
+            ? 'bg-[#4F46E5]/15 dark:bg-[#4F46E5]/28 text-[#4338CA] dark:text-[#C7D2FE] ring-1 ring-[#6366F1]/55 shadow-2xs'
+            : item.tone === 'danger'
+            ? 'text-rose-600 dark:text-rose-400 hover:bg-rose-500/10'
+            : item.tone === 'success'
+            ? 'text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10'
+            : 'text-slate-700 dark:text-slate-200 hover:bg-black/6 dark:hover:bg-white/8 hover:text-slate-950 dark:hover:text-white'
+        }`}
+      >
+        <RibbonIcon name={item.icon} className="w-[17px] h-[17px] shrink-0 stroke-[1.75]" />
+        <span className="text-[10px] leading-[1.1] font-medium text-center whitespace-pre-line line-clamp-2">
+          {label}
+        </span>
+      </button>
+    );
+  };
+
   return (
     <div
-      ref={menuContainerRef}
-      className="flex fixed top-0 left-0 right-0 z-[70] flex-col select-none shadow-xs"
+      ref={containerRef}
+      className="flex fixed top-0 left-0 right-0 z-[70] flex-col select-none bg-[#F3F5F9] dark:bg-[#0D1118]"
     >
-      {/* 1. Custom Adobe Acrobat-Style Window Title & Multi-Document Tab Bar (36px) */}
-      <div className="pm-drag-region h-[36px] flex items-center justify-between gap-2 overflow-hidden bg-[#E5E9F0] dark:bg-[#141820] border-b border-slate-300/80 dark:border-[#242A36] pl-2.5 pr-0">
-        {/* Left: Acrobat Brand Mark + Quick Access Toolbar */}
+      {/* ROW 1: Windows Title Bar & Quick Access Toolbar (36px) */}
+      <div className="pm-drag-region h-[36px] px-2.5 pr-0 bg-[#E6EAF2] dark:bg-[#0D1118] border-b border-slate-300/80 dark:border-[#1E2534] flex items-center justify-between gap-3">
+        {/* Left: Indigo PDF Master Brand + Quick Access Icons */}
         <div className="pm-no-drag flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={() => {
               onCloseAllTabsToHome();
               onSelectTab('home');
+              onSelectRibbonTab('home');
             }}
-            title="PDF MASTER Home"
-            className="flex items-center gap-1.5 pr-1.5 py-0.5 rounded-[4px] hover:bg-black/5 dark:hover:bg-white/8 transition-colors"
+            className="flex items-center gap-2 pr-1.5 py-0.5 rounded-[5px] hover:bg-black/5 dark:hover:bg-white/8 transition-colors"
           >
-            <span className="w-5 h-5 rounded-[4px] bg-[#DC2626] text-white flex items-center justify-center shadow-xs shrink-0">
+            <span className="w-[22px] h-[22px] rounded-[6px] bg-gradient-to-br from-[#6366F1] to-[#4338CA] text-white flex items-center justify-center shadow-xs shrink-0">
               <FileText className="w-3.5 h-3.5 stroke-[2.2]" />
             </span>
-            <span className="font-display text-[11.5px] font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
-              PDF MASTER
+            <span className="font-display text-[12.5px] font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
+              PDF Master
             </span>
           </button>
 
-          <span className="h-4 w-px bg-slate-300 dark:bg-[#2C3444]" />
+          <span className="h-4 w-px bg-slate-300 dark:bg-[#242C3D]" />
 
           <div className="flex items-center gap-0.5">
             <button
               type="button"
               onClick={onOpenPdfFile}
-              title={isBn ? 'পিডিএফ খুলুন (Ctrl+O)' : 'Open PDF (Ctrl+O)'}
+              title={isBn ? 'খুলুন (Ctrl+O)' : 'Open PDF (Ctrl+O)'}
               aria-label="Open PDF"
-              className="w-7 h-7 rounded-[4px] flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-black/8 dark:hover:bg-white/10 transition-colors"
+              className="w-7 h-7 rounded-[5px] flex items-center justify-center text-slate-700 dark:text-slate-300 hover:bg-black/8 dark:hover:bg-white/10 transition-colors"
             >
               <FolderOpen className="w-3.5 h-3.5" />
             </button>
-
-            {isEditor ? (
-              <>
-                <button
-                  type="button"
-                  onClick={() => dispatchWorkspaceCommand('saveVersion')}
-                  title={isBn ? 'সেভ করুন (Ctrl+S)' : 'Save (Ctrl+S)'}
-                  aria-label="Save Document"
-                  className="w-7 h-7 rounded-[4px] flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-black/8 dark:hover:bg-white/10 transition-colors"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => dispatchWorkspaceCommand('undo')}
-                  title={isBn ? 'আনডু (Ctrl+Z)' : 'Undo (Ctrl+Z)'}
-                  aria-label="Undo"
-                  className="w-7 h-7 rounded-[4px] flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-black/8 dark:hover:bg-white/10 transition-colors"
-                >
-                  <Undo2 className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => dispatchWorkspaceCommand('redo')}
-                  title={isBn ? 'রিডু (Ctrl+Y)' : 'Redo (Ctrl+Y)'}
-                  aria-label="Redo"
-                  className="w-7 h-7 rounded-[4px] flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-black/8 dark:hover:bg-white/10 transition-colors"
-                >
-                  <Redo2 className="w-3.5 h-3.5" />
-                </button>
-              </>
-            ) : isViewer ? (
-              <>
-                <button
-                  type="button"
-                  onClick={() => dispatchWorkspaceCommand('saveCopy')}
-                  title={isBn ? 'সেভ অ্যাজ...' : 'Save As...'}
-                  aria-label="Save As PDF"
-                  className="w-7 h-7 rounded-[4px] flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-black/8 dark:hover:bg-white/10 transition-colors"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => dispatchWorkspaceCommand('print')}
-                  title={isBn ? 'প্রিন্ট (Ctrl+P)' : 'Print (Ctrl+P)'}
-                  aria-label="Print PDF"
-                  className="w-7 h-7 rounded-[4px] flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-black/8 dark:hover:bg-white/10 transition-colors"
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                onClick={onExportBackupZip}
-                title={isBn ? 'ভল্ট ব্যাকআপ এক্সপোর্ট' : 'Backup Vault (.zip)'}
-                aria-label="Backup Vault"
-                className="w-7 h-7 rounded-[4px] flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-black/8 dark:hover:bg-white/10 transition-colors"
-              >
-                <Archive className="w-3.5 h-3.5" />
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={!isPdfActive}
+              onClick={() => dispatchWorkspaceCommand(isEditor ? 'saveVersion' : 'saveCopy')}
+              title={isBn ? 'সেভ (Ctrl+S)' : 'Save (Ctrl+S)'}
+              aria-label="Save"
+              className="w-7 h-7 rounded-[5px] flex items-center justify-center text-slate-700 dark:text-slate-300 hover:bg-black/8 dark:hover:bg-white/10 disabled:opacity-35 transition-colors"
+            >
+              <Save className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={!isEditor}
+              onClick={() => dispatchWorkspaceCommand('undo')}
+              title={isBn ? 'আনডু (Ctrl+Z)' : 'Undo (Ctrl+Z)'}
+              aria-label="Undo"
+              className="w-7 h-7 rounded-[5px] flex items-center justify-center text-slate-700 dark:text-slate-300 hover:bg-black/8 dark:hover:bg-white/10 disabled:opacity-35 transition-colors"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={!isEditor}
+              onClick={() => dispatchWorkspaceCommand('redo')}
+              title={isBn ? 'রিডু (Ctrl+Y)' : 'Redo (Ctrl+Y)'}
+              aria-label="Redo"
+              className="w-7 h-7 rounded-[5px] flex items-center justify-center text-slate-700 dark:text-slate-300 hover:bg-black/8 dark:hover:bg-white/10 disabled:opacity-35 transition-colors"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={!isPdfActive}
+              onClick={() => dispatchWorkspaceCommand('print')}
+              title={isBn ? 'প্রিন্ট (Ctrl+P)' : 'Print (Ctrl+P)'}
+              aria-label="Print"
+              className="w-7 h-7 rounded-[5px] flex items-center justify-center text-slate-700 dark:text-slate-300 hover:bg-black/8 dark:hover:bg-white/10 disabled:opacity-35 transition-colors"
+            >
+              <Printer className="w-3.5 h-3.5" />
+            </button>
           </div>
         </div>
 
-        {/* Center: Multi-Document Tab Strip */}
-        <div className="flex items-end h-full gap-1 pl-3 pr-2 min-w-0 flex-1 overflow-x-auto no-scrollbar">
-          <button
-            type="button"
-            onClick={() => {
-              onCloseAllTabsToHome();
-              onSelectTab('home');
-            }}
-            className={`pm-no-drag h-[29px] px-3 rounded-t-[6px] flex items-center gap-1.5 text-[11.5px] font-semibold whitespace-nowrap shrink-0 transition-colors border-t border-x ${
-              workspace.type === 'none'
-                ? 'bg-[#F5F6F8] dark:bg-[#1E232D] text-slate-900 dark:text-white border-slate-300 dark:border-[#2E3544] translate-y-[1px]'
-                : 'bg-slate-200/60 dark:bg-[#1A1F29] text-slate-600 dark:text-slate-400 border-transparent hover:bg-slate-200 dark:hover:bg-[#222834]'
-            }`}
-          >
-            <Home className="w-3.5 h-3.5 text-[#DC2626]" />
-            <span>{isBn ? 'হোম' : 'Home'}</span>
-          </button>
-
-          {openTabs.map((tab) => {
-            const isTabActive = workspace.type !== 'none' && activeTabId === tab.id;
-            const modeTag = getTabModeTag(tab);
-            return (
-              <div
-                key={tab.id}
-                onMouseDown={(e) => {
-                  if (e.button === 1) {
-                    e.preventDefault();
-                    onCloseDocumentTab(tab.id);
-                  }
-                }}
-                className={`pm-no-drag h-[29px] pl-2.5 pr-1.5 rounded-t-[6px] flex items-center gap-1.5 text-[11.5px] font-semibold max-w-[220px] shrink-0 transition-colors border-t border-x cursor-pointer ${
-                  isTabActive
-                    ? 'bg-[#F5F6F8] dark:bg-[#1E232D] text-slate-900 dark:text-white border-slate-300 dark:border-[#2E3544] translate-y-[1px]'
-                    : 'bg-slate-200/60 dark:bg-[#1A1F29] text-slate-600 dark:text-slate-400 border-transparent hover:bg-slate-200 dark:hover:bg-[#222834]'
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => onSelectDocumentTab(tab.id)}
-                  className="flex items-center gap-1.5 min-w-0 flex-1 text-left"
-                >
-                  <span className="w-3.5 h-3.5 rounded-[2px] bg-[#DC2626]/15 text-[#DC2626] flex items-center justify-center shrink-0">
-                    <FileText className="w-2.5 h-2.5" />
-                  </span>
-                  <span className="truncate">{tab.title}</span>
-                  {tab.dirty && (
-                    <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />
-                  )}
-                  {modeTag && (
-                    <span className="text-[9.5px] font-mono-nums uppercase px-1 py-px rounded bg-slate-200/80 dark:bg-[#2A3140] text-slate-600 dark:text-slate-300 shrink-0">
-                      {modeTag}
-                    </span>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onCloseDocumentTab(tab.id);
-                  }}
-                  title={isBn ? 'ট্যাব বন্ধ করুন (Ctrl+W)' : 'Close Tab (Ctrl+W)'}
-                  aria-label={`Close ${tab.title}`}
-                  className="w-4 h-4 rounded-[3px] flex items-center justify-center text-slate-400 hover:text-slate-900 hover:bg-slate-300/60 dark:hover:text-white dark:hover:bg-slate-700 shrink-0"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </div>
-            );
-          })}
-
-          <button
-            type="button"
-            onClick={onOpenPdfFile}
-            title={isBn ? 'নতুন ট্যাবে পিডিএফ খুলুন (Ctrl+O)' : 'Open PDF in New Tab (Ctrl+O)'}
-            aria-label="Open PDF in new tab"
-            className="pm-no-drag w-6 h-6 mb-[3px] rounded-[4px] flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-black/8 dark:text-slate-400 dark:hover:text-white dark:hover:bg-white/10 shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5" />
-          </button>
+        {/* Center: Document Title Readout */}
+        <div className="min-w-0 flex-1 flex items-center justify-center px-2">
+          <span className="text-[11.5px] font-medium text-slate-600 dark:text-slate-300 truncate">
+            {docTitleText}
+          </span>
         </div>
 
-        {/* Right: Quick Controls + Native Windows Caption Buttons */}
-        <div className="pm-no-drag flex items-center h-full shrink-0 bg-[#E5E9F0] dark:bg-[#141820] pl-1">
+        {/* Right: Quick Controls + Native Caption Buttons */}
+        <div className="pm-no-drag flex items-center h-full shrink-0">
           <div className="flex items-center gap-0.5 pr-1.5">
             <button
               type="button"
               onClick={onToggleLanguage}
               title={isBn ? 'Switch to English' : 'বাংলায় পরিবর্তন করুন'}
-              className="h-6 px-1.5 rounded-[4px] text-[10.5px] font-bold text-slate-600 dark:text-slate-300 hover:bg-black/8 dark:hover:bg-white/10 transition-colors"
+              className="h-6 px-1.5 rounded-[4px] text-[10.5px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-black/8 dark:hover:bg-white/10 transition-colors"
             >
               {isBn ? 'EN' : 'বাংলা'}
             </button>
             <button
               type="button"
               onClick={() => onSetTheme(isDarkResolved ? 'light' : 'dark')}
-              title={isDarkResolved ? 'Switch to Light Theme' : 'Switch to Dark Theme'}
+              title={isDarkResolved ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
               aria-label="Toggle Light/Dark theme"
               className="w-7 h-6 rounded-[4px] flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/8 dark:hover:bg-white/10 transition-colors"
             >
               {isDarkResolved ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+            </button>
+            <button
+              type="button"
+              onClick={onToggleRibbonCollapsed}
+              title={
+                ribbonCollapsed
+                  ? isBn
+                    ? 'রিবন খুলুন'
+                    : 'Expand Ribbon'
+                  : isBn
+                  ? 'রিবন ভাঁজ করুন'
+                  : 'Collapse Ribbon'
+              }
+              aria-label="Toggle Ribbon Collapse"
+              className="w-7 h-6 rounded-[4px] flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/8 dark:hover:bg-white/10 transition-colors"
+            >
+              {ribbonCollapsed ? (
+                <ChevronDown className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronUp className="w-3.5 h-3.5" />
+              )}
             </button>
             {!isDesktopApp && (
               <button
@@ -1146,13 +680,12 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
           </div>
 
           {isDesktopApp && (
-            <div className="flex items-stretch h-full border-l border-slate-300/70 dark:border-[#242A36]">
+            <div className="flex items-stretch h-full border-l border-slate-300/70 dark:border-[#1E2534]">
               <button
                 type="button"
                 onClick={() => void bridge?.windowMinimize?.()}
-                title={isBn ? 'মিনিমাইজ' : 'Minimize'}
                 aria-label="Minimize window"
-                className="w-[44px] h-full flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-black/8 dark:hover:bg-white/10 transition-colors"
+                className="w-[42px] h-full flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-black/8 dark:hover:bg-white/10 transition-colors"
               >
                 <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
                   <rect x="1" y="5" width="8" height="1" fill="currentColor" />
@@ -1161,17 +694,8 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
               <button
                 type="button"
                 onClick={() => void bridge?.windowToggleMaximize?.()}
-                title={
-                  windowState.isMaximized
-                    ? isBn
-                      ? 'রিস্টোর'
-                      : 'Restore Down'
-                    : isBn
-                    ? 'ম্যাক্সিমাইজ'
-                    : 'Maximize'
-                }
                 aria-label={windowState.isMaximized ? 'Restore window' : 'Maximize window'}
-                className="w-[44px] h-full flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-black/8 dark:hover:bg-white/10 transition-colors"
+                className="w-[42px] h-full flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-black/8 dark:hover:bg-white/10 transition-colors"
               >
                 {windowState.isMaximized ? (
                   <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
@@ -1190,9 +714,8 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
               <button
                 type="button"
                 onClick={() => void bridge?.windowClose?.()}
-                title={isBn ? 'বন্ধ করুন' : 'Close'}
                 aria-label="Close window"
-                className="w-[46px] h-full flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-[#C42B1C] hover:text-white transition-colors"
+                className="w-[44px] h-full flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-[#C42B1C] hover:text-white transition-colors"
               >
                 <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
                   <path
@@ -1207,157 +730,168 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
         </div>
       </div>
 
-      {/* 2. Classic Adobe Acrobat Menu Bar Strip (28px) */}
-      <div className="h-[28px] px-2 bg-[#F5F6F8] dark:bg-[#1E232D] border-b border-slate-200 dark:border-[#2B3240] flex items-center justify-between gap-2">
-        <div className="flex items-center gap-0.5 relative">
-          {menuKeys.map((key) => {
-            const def = menus[key];
-            const isActive = openMenu === key;
-            return (
-              <div key={key} className="relative">
-                <button
-                  type="button"
-                  onClick={() => setOpenMenu(isActive ? null : key)}
-                  onMouseEnter={() => {
-                    if (openMenu && openMenu !== key) setOpenMenu(key);
-                  }}
-                  aria-expanded={isActive}
-                  className={`h-[22px] px-1.5 sm:px-2.5 rounded-[4px] text-[12px] font-medium transition-colors whitespace-nowrap ${
-                    isActive
-                      ? 'bg-[#2563EB]/12 text-[#1D4ED8] dark:bg-[#3B82F6]/20 dark:text-white'
-                      : 'text-slate-700 dark:text-slate-200 hover:bg-black/6 dark:hover:bg-white/8'
-                  }`}
-                >
-                  {def.label}
-                </button>
+      {/* ROW 2: 10-Tab Ribbon Strip (34px): File, Home, View, Comment, Edit, Page, Form, Project, Setting, Help */}
+      <div className="h-[34px] px-2.5 bg-[#F1F4F9] dark:bg-[#121722] border-b border-slate-200 dark:border-[#1F2737] flex items-center justify-between gap-2 relative">
+        <div className="flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar">
+          {/* Primary Filled File Button */}
+          <div className="relative shrink-0 mr-1">
+            <button
+              type="button"
+              onClick={() => setFileMenuOpen((v) => !v)}
+              aria-expanded={fileMenuOpen}
+              className={`h-[24px] px-3.5 rounded-[5px] text-[12px] font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                fileMenuOpen
+                  ? 'bg-[#3730A3] text-white'
+                  : 'bg-[#4F46E5] hover:bg-[#4338CA] text-white shadow-2xs'
+              }`}
+            >
+              <span>{getRibbonTabLabel('file', language)}</span>
+            </button>
 
-                {isActive && (
-                  <div className="absolute left-0 top-full mt-0.5 z-[80] min-w-[260px] py-1 rounded-[6px] bg-white dark:bg-[#1A1F29] border border-slate-200 dark:border-[#2E3646] shadow-xl">
-                    {def.items.map((item, idx) => {
-                      if (item.divider) {
-                        return (
-                          <div
-                            key={item.id}
-                            className="my-1 border-t border-slate-100 dark:border-[#282F3D]"
-                          />
-                        );
-                      }
-                      const hasSubmenu = Boolean(item.submenuItems && item.submenuItems.length > 0);
-                      const isSubOpen = hasSubmenu && openSubmenuId === item.id;
-                      const isKeyFocused = focusedItemIdx === idx;
-                      return (
-                        <div
-                          key={item.id}
-                          className="relative"
-                          onMouseEnter={() => {
-                            setFocusedItemIdx(idx);
-                            setOpenSubmenuId(hasSubmenu ? item.id : null);
-                          }}
-                        >
-                          <button
-                            type="button"
-                            disabled={item.disabled}
-                            onClick={() => {
-                              if (item.disabled) return;
-                              if (hasSubmenu) {
-                                setOpenSubmenuId(isSubOpen ? null : item.id);
-                                return;
-                              }
-                              setOpenMenu(null);
-                              item.onClick?.();
-                            }}
-                            className={`w-full px-3 py-1.5 text-left text-[12px] flex items-center justify-between gap-4 transition-colors ${
-                              item.disabled
-                                ? 'opacity-40 cursor-not-allowed text-slate-400'
-                                : item.danger
-                                ? 'text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30'
-                                : isKeyFocused
-                                ? 'bg-[#2563EB]/12 dark:bg-[#3B82F6]/20 text-slate-950 dark:text-white'
-                                : 'text-slate-700 dark:text-slate-200 hover:bg-[#2563EB]/10 dark:hover:bg-[#3B82F6]/15 hover:text-slate-950 dark:hover:text-white'
-                            }`}
-                          >
-                            <span className="flex items-center gap-2 min-w-0">
-                              <span className="w-4 h-4 flex items-center justify-center shrink-0 text-slate-500 dark:text-slate-400">
-                                {item.checked ? (
-                                  <Check className="w-3.5 h-3.5 text-[#2563EB]" />
-                                ) : (
-                                  item.icon || null
-                                )}
-                              </span>
-                              <span className="truncate font-medium">{item.label}</span>
-                            </span>
-                            {hasSubmenu ? (
-                              <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                            ) : item.shortcut ? (
-                              <span className="text-[10.5px] font-mono-nums text-slate-400 dark:text-slate-500 shrink-0">
-                                {item.shortcut}
-                              </span>
-                            ) : null}
-                          </button>
+            {fileMenuOpen && (
+              <div className="fixed left-2.5 top-[70px] z-[90] w-[272px] py-1.5 rounded-[8px] bg-white dark:bg-[#161C28] border border-slate-200 dark:border-[#2A3346] shadow-2xl">
+                {fileMenuItems.map((item) => {
+                  if (item.divider) {
+                    return (
+                      <div
+                        key={item.id}
+                        className="my-1 border-t border-slate-100 dark:border-[#242C3D]"
+                      />
+                    );
+                  }
+                  const hasSub = Boolean(item.submenuItems && item.submenuItems.length > 0);
+                  const isSubOpen = hasSub && openSubmenuId === item.id;
+                  return (
+                    <div
+                      key={item.id}
+                      className="relative"
+                      onMouseEnter={() => setOpenSubmenuId(hasSub ? item.id : null)}
+                    >
+                      <button
+                        type="button"
+                        disabled={item.disabled}
+                        onClick={() => {
+                          if (item.disabled) return;
+                          if (hasSub) {
+                            setOpenSubmenuId(isSubOpen ? null : item.id);
+                            return;
+                          }
+                          setFileMenuOpen(false);
+                          item.onClick?.();
+                        }}
+                        className={`w-full px-3 py-1.5 text-left text-[12px] flex items-center justify-between gap-3 transition-colors ${
+                          item.disabled
+                            ? 'opacity-40 cursor-not-allowed text-slate-400'
+                            : item.danger
+                            ? 'text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30'
+                            : 'text-slate-700 dark:text-slate-200 hover:bg-[#4F46E5]/10 dark:hover:bg-[#4F46E5]/20 hover:text-slate-950 dark:hover:text-white'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <span className="w-4 h-4 flex items-center justify-center shrink-0">
+                            {item.icon}
+                          </span>
+                          <span className="truncate font-medium">{item.label}</span>
+                        </span>
+                        {hasSub ? (
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        ) : item.shortcut ? (
+                          <span className="text-[10.5px] font-mono-nums text-slate-400 dark:text-slate-500 shrink-0">
+                            {item.shortcut}
+                          </span>
+                        ) : null}
+                      </button>
 
-                          {isSubOpen && item.submenuItems && (
-                            <div className="absolute left-full top-0 ml-0.5 z-[85] min-w-[260px] max-w-[340px] py-1 rounded-[6px] bg-white dark:bg-[#1A1F29] border border-slate-200 dark:border-[#2E3646] shadow-xl">
-                              {item.submenuItems.map((sub) => (
-                                <button
-                                  key={sub.id}
-                                  type="button"
-                                  onClick={() => {
-                                    setOpenMenu(null);
-                                    sub.onClick();
-                                  }}
-                                  className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB]/10 dark:hover:bg-[#3B82F6]/15 flex flex-col"
-                                >
-                                  <span className="text-[12px] font-medium text-slate-800 dark:text-slate-100 truncate">
-                                    {sub.label}
-                                  </span>
-                                  {sub.subtitle && (
-                                    <span className="text-[10px] font-mono-nums text-slate-400 truncate">
-                                      {sub.subtitle}
-                                    </span>
-                                  )}
-                                </button>
-                              ))}
-                              {isDesktopApp && recentDiskFiles.length > 0 && (
-                                <>
-                                  <div className="my-1 border-t border-slate-100 dark:border-[#282F3D]" />
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenMenu(null);
-                                      void bridge?.clearRecentFiles?.().then(() => {
-                                        setRecentDiskFiles([]);
-                                      });
-                                    }}
-                                    className="w-full px-3 py-1.5 text-left text-[11px] font-medium text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 flex items-center gap-1.5"
-                                  >
-                                    <Trash2 className="w-3 h-3" />
-                                    <span>
-                                      {isBn ? 'সাম্প্রতিক তালিকা মুছুন' : 'Clear Recent Files'}
-                                    </span>
-                                  </button>
-                                </>
+                      {isSubOpen && item.submenuItems && (
+                        <div className="absolute left-full top-0 ml-1 z-[95] min-w-[260px] max-w-[330px] py-1.5 rounded-[8px] bg-white dark:bg-[#161C28] border border-slate-200 dark:border-[#2A3346] shadow-2xl">
+                          {item.submenuItems.map((sub) => (
+                            <button
+                              key={sub.id}
+                              type="button"
+                              onClick={() => {
+                                setFileMenuOpen(false);
+                                sub.onClick();
+                              }}
+                              className="w-full px-3 py-1.5 text-left hover:bg-[#4F46E5]/10 dark:hover:bg-[#4F46E5]/20 flex flex-col"
+                            >
+                              <span className="text-[12px] font-medium text-slate-800 dark:text-slate-100 truncate">
+                                {sub.label}
+                              </span>
+                              {sub.subtitle && (
+                                <span className="text-[10px] font-mono-nums text-slate-400 truncate">
+                                  {sub.subtitle}
+                                </span>
                               )}
-                            </div>
+                            </button>
+                          ))}
+                          {item.id === 'recent-files' && isDesktopApp && recentDiskFiles.length > 0 && (
+                            <>
+                              <div className="my-1 border-t border-slate-100 dark:border-[#242C3D]" />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setFileMenuOpen(false);
+                                  void bridge?.clearRecentFiles?.().then(() => {
+                                    setRecentDiskFiles([]);
+                                  });
+                                }}
+                                className="w-full px-3 py-1.5 text-left text-[11px] font-medium text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 flex items-center gap-1.5"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>{isBn ? 'সাম্প্রতিক তালিকা মুছুন' : 'Clear Recent Files'}</span>
+                              </button>
+                            </>
                           )}
                         </div>
-                      );
-                    })}
-                  </div>
-                )}
+                      )}
+                    </div>
+                  );
+                })}
               </div>
+            )}
+          </div>
+
+          {/* Tabs: Home, View, Comment, Edit, Page, Form, Project, Setting, Help */}
+          {RIBBON_TABS.filter((t) => t.id !== 'file').map((tab) => {
+            const active = activeRibbonTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => {
+                  setFileMenuOpen(false);
+                  if (active && ribbonCollapsed) {
+                    onToggleRibbonCollapsed();
+                  } else {
+                    onSelectRibbonTab(tab.id);
+                    if (ribbonCollapsed) onToggleRibbonCollapsed();
+                  }
+                }}
+                onDoubleClick={onToggleRibbonCollapsed}
+                className={`relative h-[34px] px-2.5 text-[12px] font-medium whitespace-nowrap shrink-0 flex items-center transition-colors ${
+                  active
+                    ? 'text-[#4F46E5] dark:text-[#A5B4FC] font-semibold'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-black/4 dark:hover:bg-white/5'
+                }`}
+              >
+                <span>{isBn ? tab.labelBn : tab.labelEn}</span>
+                {active && (
+                  <span className="absolute bottom-0 left-1.5 right-1.5 h-[2px] rounded-t-full bg-[#4F46E5] dark:bg-[#818CF8]" />
+                )}
+              </button>
             );
           })}
         </div>
 
-        {/* Right: Quick Find Tool Search Trigger + Contextual Switch */}
-        <div className="flex items-center gap-1.5 text-[11px]">
+        {/* Right: Quick Search & Mode Action */}
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={onOpenCommandPalette}
-            className="h-[21px] px-2 rounded-[4px] bg-white/80 dark:bg-[#131720] border border-slate-200/90 dark:border-[#2D3546] hover:border-[#2563EB]/50 text-slate-500 dark:text-slate-300 flex items-center gap-2 transition-colors"
+            className="h-[24px] px-2.5 rounded-[5px] bg-white dark:bg-[#0D1118] border border-slate-200 dark:border-[#262F42] hover:border-[#6366F1]/60 text-slate-500 dark:text-slate-300 flex items-center gap-2 text-[11px] transition-colors whitespace-nowrap"
           >
             <Search className="w-3 h-3 text-slate-400" />
-            <span className="hidden sm:inline">
+            <span className="hidden lg:inline">
               {isBn ? 'টুল বা ফাইল খুঁজুন...' : 'Find tool or document...'}
             </span>
             <kbd className="text-[9.5px] font-mono-nums text-slate-400">Ctrl+K</kbd>
@@ -1371,7 +905,7 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
                   onOpenWorkspace({ type: 'editor', docId: workspace.docId });
                 }
               }}
-              className="h-[21px] px-2.5 rounded-[4px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-semibold flex items-center gap-1 transition-colors"
+              className="h-[24px] px-2.5 rounded-[5px] bg-[#4F46E5] hover:bg-[#4338CA] text-white text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap transition-colors"
             >
               <Edit3 className="w-3 h-3" />
               <span>{isBn ? 'এডিট মোড' : 'Edit PDF'}</span>
@@ -1381,13 +915,119 @@ export const DesktopAcrobatChrome: React.FC<DesktopAcrobatChromeProps> = ({
             <button
               type="button"
               onClick={() => dispatchWorkspaceCommand('saveVersion')}
-              className="h-[21px] px-2.5 rounded-[4px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-semibold flex items-center gap-1 transition-colors"
+              className="h-[24px] px-2.5 rounded-[5px] bg-[#4F46E5] hover:bg-[#4338CA] text-white text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap transition-colors"
             >
               <Save className="w-3 h-3" />
-              <span>{isBn ? 'ভল্টে সেভ' : 'Save Changes'}</span>
+              <span>{isBn ? 'সেভ' : 'Save Changes'}</span>
             </button>
           )}
         </div>
+      </div>
+
+      {/* ROW 3: Contextual Ribbon Toolbar (72px, Collapsible) */}
+      {!ribbonCollapsed && (
+        <div className="h-[72px] px-3 bg-[#F8FAFC] dark:bg-[#161C28] border-b border-slate-200 dark:border-[#242C3D] flex items-stretch overflow-x-auto no-scrollbar">
+          {activeGroups.map((group, idx) => (
+            <React.Fragment key={group.id}>
+              {idx > 0 && (
+                <div className="w-px my-2 mx-2 bg-slate-200 dark:bg-[#252E40] shrink-0" />
+              )}
+              <div className="flex flex-col justify-between py-1 shrink-0">
+                {group.layout === 'compact2x2' ? (
+                  <div className="grid grid-cols-2 gap-0.5 my-auto">
+                    {group.items.map((item) => renderRibbonButton(item, true))}
+                  </div>
+                ) : group.layout === 'compact3x2' ? (
+                  <div className="grid grid-cols-3 gap-0.5 my-auto">
+                    {group.items.map((item) => renderRibbonButton(item, true))}
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-0.5">
+                    {group.items.map((item) => renderRibbonButton(item, false))}
+                  </div>
+                )}
+                <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400 text-center leading-none truncate px-1">
+                  {isBn ? group.labelBn : group.labelEn}
+                </span>
+              </div>
+            </React.Fragment>
+          ))}
+        </div>
+      )}
+
+      {/* ROW 4: Open Document Tab Strip (30px) */}
+      <div className="h-[30px] px-2.5 bg-[#ECEFF6] dark:bg-[#0F141E] border-b border-slate-200 dark:border-[#222A3A] flex items-end gap-1 overflow-x-auto no-scrollbar">
+        <button
+          type="button"
+          onClick={() => {
+            onCloseAllTabsToHome();
+            onSelectTab('home');
+          }}
+          className={`h-[26px] px-3 rounded-t-[6px] flex items-center gap-1.5 text-[11.5px] font-semibold whitespace-nowrap shrink-0 border-t border-x transition-colors ${
+            workspace.type === 'none'
+              ? 'bg-white dark:bg-[#1B2230] text-slate-900 dark:text-white border-slate-200 dark:border-[#2B354A] translate-y-[1px]'
+              : 'bg-transparent text-slate-500 dark:text-slate-400 border-transparent hover:bg-black/5 dark:hover:bg-white/6 hover:text-slate-900 dark:hover:text-white'
+          }`}
+        >
+          <RibbonIcon name="home" className="w-3.5 h-3.5 text-[#6366F1]" />
+          <span>{isBn ? 'হোম' : 'Home'}</span>
+        </button>
+
+        {openTabs.map((tab) => {
+          const isTabActive = workspace.type !== 'none' && activeTabId === tab.id;
+          return (
+            <div
+              key={tab.id}
+              onMouseDown={(e) => {
+                if (e.button === 1) {
+                  e.preventDefault();
+                  onCloseDocumentTab(tab.id);
+                }
+              }}
+              className={`h-[26px] pl-2.5 pr-1.5 rounded-t-[6px] flex items-center gap-1.5 text-[11.5px] font-medium max-w-[230px] shrink-0 border-t border-x cursor-pointer transition-colors ${
+                isTabActive
+                  ? 'bg-white dark:bg-[#1B2230] text-slate-900 dark:text-white border-slate-200 dark:border-[#2B354A] translate-y-[1px] font-semibold'
+                  : 'bg-slate-200/50 dark:bg-[#151B27] text-slate-600 dark:text-slate-400 border-transparent hover:bg-slate-200 dark:hover:bg-[#1A2130]'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => onSelectDocumentTab(tab.id)}
+                className="flex items-center gap-1.5 min-w-0 flex-1 text-left"
+              >
+                <span className="w-3.5 h-3.5 rounded-[3px] bg-[#4F46E5]/18 text-[#6366F1] dark:text-[#818CF8] flex items-center justify-center shrink-0">
+                  <FileText className="w-2.5 h-2.5" />
+                </span>
+                <span className="truncate">{tab.title}</span>
+                {tab.dirty && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCloseDocumentTab(tab.id);
+                }}
+                title={isBn ? 'ট্যাব বন্ধ করুন (Ctrl+W)' : 'Close Tab (Ctrl+W)'}
+                aria-label={`Close ${tab.title}`}
+                className="w-4 h-4 rounded-[4px] flex items-center justify-center text-slate-400 hover:text-slate-900 hover:bg-slate-300/60 dark:hover:text-white dark:hover:bg-slate-700 shrink-0"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          );
+        })}
+
+        <button
+          type="button"
+          onClick={onOpenPdfFile}
+          title={isBn ? 'নতুন ট্যাবে পিডিএফ খুলুন (Ctrl+O)' : 'Open PDF in New Tab (Ctrl+O)'}
+          aria-label="Open PDF in new tab"
+          className="w-6 h-6 mb-[2px] rounded-[5px] flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-black/8 dark:text-slate-400 dark:hover:text-white dark:hover:bg-white/10 shrink-0"
+        >
+          <Plus className="w-3.5 h-3.5" />
+        </button>
       </div>
     </div>
   );

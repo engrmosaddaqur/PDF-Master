@@ -1,3 +1,5 @@
+import type { MeasurementUnit } from '../types';
+
 export interface DesktopWindowState {
   isMaximized: boolean;
   isFullscreen: boolean;
@@ -35,7 +37,27 @@ export interface ActiveWorkspaceTelemetry {
   readingMode: 'normal' | 'sepia' | 'night';
   pageWidthPt?: number;
   pageHeightPt?: number;
+  fileSizeBytes?: number;
   hasUnsavedChanges?: boolean;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  activeTool?: string;
+  selectionCount?: number;
+  leftRailOpen?: boolean;
+  rightPaneOpen?: boolean;
+  splitViewEnabled?: boolean;
+  formFillMode?: boolean;
+  formFieldCount?: number;
+  textSelectEnabled?: boolean;
+  showRulers?: boolean;
+  showGrid?: boolean;
+  orthoSnap?: boolean;
+  cadScaleLabel?: string;
+  ocgTotalCount?: number;
+  ocgHiddenCount?: number;
+  signatureStatus?: 'valid' | 'tampered' | 'unsigned';
+  cursorUnitPos?: { x: number; y: number; unit: MeasurementUnit } | null;
+  activePreset?: 'reader' | 'reviewer' | 'cad' | 'forms';
 }
 
 export type DesktopShellAction =
@@ -96,9 +118,13 @@ export type WorkspaceCommandType =
   | 'fitWidth'
   | 'fitPage'
   | 'setScale'
+  | 'jumpPage'
   | 'print'
   | 'search'
+  | 'findReplace'
   | 'rotate'
+  | 'rotateLeft'
+  | 'rotateRight'
   | 'crop'
   | 'share'
   | 'saveCopy'
@@ -109,11 +135,62 @@ export type WorkspaceCommandType =
   | 'viewSingle'
   | 'viewDouble'
   | 'cycleReadingMode'
-  | 'toggleBookmarks'
+  | 'toggleSplitView'
+  | 'copyPageText'
+  | 'openReflow'
+  | 'toggleBookmark'
   | 'toggleLeftRail'
   | 'toggleRightRail'
+  | 'openInfoTab'
+  | 'openOutlineTab'
+  | 'openMarksTab'
   | 'openProperties'
-  | 'toggleFullscreen';
+  | 'toggleFullscreen'
+  | 'toggleRulers'
+  | 'toggleGrid'
+  | 'toggleOrthoSnap'
+  | 'openMeasureCalibrate'
+  | 'openLayersTab'
+  | 'openReviewTab'
+  | 'openCustomizeRibbon'
+  | 'setViewerTool'
+  | 'setEditorTool'
+  | 'toggleMultiSelect'
+  | 'selectAllOnPage'
+  | 'alignSelected'
+  | 'arrangeSelected'
+  | 'groupSelected'
+  | 'ungroupSelected'
+  | 'insertBlankPage'
+  | 'insertPdfPage'
+  | 'insertImagePage'
+  | 'deleteCurrentPage'
+  | 'extractCurrentPage'
+  | 'toggleFormFill'
+  | 'openFormList'
+  | 'saveFilledForm'
+  | 'flattenForm'
+  | 'openWatermark'
+  | 'openHeaderFooter'
+  | 'openBates'
+  | 'openPageSetup'
+  | 'openSignatureModal'
+  | 'openImagePicker'
+  | 'ocrCurrentPage'
+  | 'applyPreset'
+  | 'prevPage'
+  | 'nextPage';
+
+export interface WorkspaceCommandPayload {
+  scale?: number;
+  page?: number;
+  pageNumber?: number;
+  tool?: string;
+  align?: 'left' | 'center' | 'right' | 'top' | 'middle' | 'bottom';
+  arrange?: 'front' | 'back' | 'forward' | 'backward';
+  preset?: 'reader' | 'reviewer' | 'cad' | 'forms';
+  formFieldType?: 'text' | 'checkbox' | 'dropdown';
+}
 
 export function getDesktopBridge(): DesktopPdfBridge | undefined {
   if (typeof window === 'undefined') return undefined;
@@ -131,7 +208,7 @@ export function isElectronDesktop(): boolean {
 
 export function dispatchWorkspaceCommand(
   command: WorkspaceCommandType,
-  payload?: { scale?: number }
+  payload?: WorkspaceCommandPayload
 ): void {
   if (typeof window === 'undefined') return;
   window.dispatchEvent(

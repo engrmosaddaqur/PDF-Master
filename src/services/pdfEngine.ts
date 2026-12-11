@@ -405,9 +405,11 @@ export async function renderUnicodeTextPng(opts: {
   bold: boolean;
   italic: boolean;
   underline: boolean;
-  align: 'left' | 'center' | 'right';
+  strikethrough?: boolean;
+  align: 'left' | 'center' | 'right' | 'justify';
   letterSpacing?: number;
   maxWidth?: number;
+  lineHeightRatio?: number;
 }): Promise<{ pngBytes: Uint8Array; widthPt: number; heightPt: number }> {
   if (typeof document !== 'undefined' && document.fonts?.ready) {
     await Promise.race([
@@ -482,7 +484,7 @@ export async function renderUnicodeTextPng(opts: {
     widest = Math.max(widest, measureInkWidth(l));
   }
   const hasBengali = /[\u0980-\u09FF]/.test(normalizedText);
-  const lineHeight = opts.fontSize * (hasBengali ? 1.48 : 1.38);
+  const lineHeight = opts.fontSize * (opts.lineHeightRatio || (hasBengali ? 1.48 : 1.38));
   const padTop = Math.max(4, Math.ceil(opts.fontSize * (hasBengali ? 0.24 : 0.14)));
   const padBottom = Math.max(6, Math.ceil(opts.fontSize * (hasBengali ? 0.28 : 0.18)));
   const padX = 16;
@@ -514,13 +516,37 @@ export async function renderUnicodeTextPng(opts: {
       let x = 4;
       if (opts.align === 'center') x = (widthPt - lw) / 2;
       if (opts.align === 'right') x = widthPt - lw - 4;
-      ctx.fillText(line, x, y);
+      const isLastLine = idx === wrappedLines.length - 1 || wrappedLines[idx + 1] === '';
+      if (opts.align === 'justify' && !isLastLine && line.includes(' ') && opts.maxWidth && opts.maxWidth > lw + 12) {
+        const words = line.trim().split(/\s+/);
+        if (words.length > 1) {
+          const totalWordW = words.reduce((sum, w) => sum + measureInkWidth(w), 0);
+          const extraSpace = Math.max(0, Math.min((opts.maxWidth - 8 - totalWordW) / (words.length - 1), opts.fontSize * 1.8));
+          let curX = 4;
+          for (const w of words) {
+            ctx.fillText(w, curX, y);
+            curX += measureInkWidth(w) + extraSpace;
+          }
+        } else {
+          ctx.fillText(line, x, y);
+        }
+      } else {
+        ctx.fillText(line, x, y);
+      }
       if (opts.underline && lw > 0) {
         ctx.strokeStyle = opts.color;
         ctx.lineWidth = Math.max(1, opts.fontSize * 0.07);
         ctx.beginPath();
         ctx.moveTo(x, y + opts.fontSize * 1.12);
         ctx.lineTo(x + lw, y + opts.fontSize * 1.12);
+        ctx.stroke();
+      }
+      if (opts.strikethrough && lw > 0) {
+        ctx.strokeStyle = opts.color;
+        ctx.lineWidth = Math.max(1, opts.fontSize * 0.07);
+        ctx.beginPath();
+        ctx.moveTo(x, y + opts.fontSize * 0.56);
+        ctx.lineTo(x + lw, y + opts.fontSize * 0.56);
         ctx.stroke();
       }
     });
@@ -615,7 +641,8 @@ export async function renderPageToCanvas(
   canvas: HTMLCanvasElement,
   scale = 1.5,
   extraRotation = 0,
-  transparentBackground = false
+  transparentBackground = false,
+  hiddenOcgGroupIds?: string[]
 ): Promise<{ width: number; height: number; unscaledWidth: number; unscaledHeight: number }> {
   // Cancel any in-flight PDF.js render on this exact canvas so transforms never stack/flip
   cancelCanvasRender(canvas);
@@ -652,11 +679,29 @@ export async function renderPageToCanvas(
         ctx.fillRect(0, 0, canvas.width, canvas.height);
       }
 
+      let optionalContentConfigPromise:
+        | ReturnType<pdfjsLib.PDFDocumentProxy['getOptionalContentConfig']>
+        | undefined;
+      if (hiddenOcgGroupIds && hiddenOcgGroupIds.length > 0) {
+        try {
+          const ocg = await pdf.getOptionalContentConfig();
+          if (ocg) {
+            for (const gid of hiddenOcgGroupIds) {
+              ocg.setVisibility(gid, false);
+            }
+            optionalContentConfigPromise = Promise.resolve(ocg);
+          }
+        } catch {
+          // Ignore OCG config failure on PDFs without optional content groups
+        }
+      }
+
       const renderTask = page.render({
         canvasContext: ctx,
         viewport,
         canvas,
         ...(transparentBackground ? { background: 'rgba(0,0,0,0)' } : {}),
+        ...(optionalContentConfigPromise ? { optionalContentConfigPromise } : {}),
       });
       activeCanvasTasks.set(canvas, renderTask);
       try {
@@ -954,6 +999,159 @@ export async function extractPageTextRuns(
   const result = { runs: mergedRuns, pageWidth: viewport.width, pageHeight: viewport.height };
   docMap.set(pageNumber, result);
   return result;
+}
+
+/**
+ * Group extracted single-line runs into multi-line paragraph / section blocks
+ * for Acrobat/Foxit-style in-place section text editing and reflow.
+ */
+export function groupTextRunsIntoSections(runs: ExtractedTextRun[]): ExtractedTextRun[] {
+  if (!runs || runs.length <= 1) {
+    return (runs || []).map((r) => ({ ...r, lineCount: 1 }));
+  }
+
+  const sorted = [...runs].sort((a, b) => a.y - b.y || a.x - b.x);
+  const styleSig = (r: ExtractedTextRun) => {
+    const fam = inferOfficialFontFromPdfName(r.fontName, r.str);
+    const n = (r.fontName || '').toLowerCase();
+    const isBold = /(bold|black|heavy|demi|semibold|700|800)/.test(n) ? 'B' : 'R';
+    const isItalic = /(italic|oblique|slant)/.test(n) ? 'I' : 'N';
+    return `${fam}:${isBold}:${isItalic}`;
+  };
+
+  const hasColumnConflict = (block: ExtractedTextRun[], cand: ExtractedTextRun): boolean => {
+    const minX = Math.min(...block.map((b) => b.x), cand.x);
+    const maxR = Math.max(...block.map((b) => b.x + b.width), cand.x + cand.width);
+    const minY = block[0].y;
+    const maxB = cand.y + cand.height;
+    const blockIds = new Set(block.map((b) => b.id));
+    for (const other of sorted) {
+      if (other.id === cand.id || blockIds.has(other.id)) continue;
+      // Same horizontal band as block/candidate?
+      const yOverlap = Math.min(maxB, other.y + other.height) - Math.max(minY, other.y);
+      if (yOverlap <= Math.min(other.height, cand.height) * 0.3) continue;
+      const xOverlap = Math.min(maxR, other.x + other.width) - Math.max(minX, other.x);
+      if (xOverlap > 2) return true;
+    }
+    return false;
+  };
+
+  const consumed = new Set<string>();
+  const sections: ExtractedTextRun[] = [];
+
+  for (let i = 0; i < sorted.length; i++) {
+    const first = sorted[i];
+    if (consumed.has(first.id)) continue;
+    consumed.add(first.id);
+
+    const block: ExtractedTextRun[] = [first];
+    const firstSig = styleSig(first);
+
+    let lastStepY: number | null = null;
+
+    for (let j = i + 1; j < sorted.length; j++) {
+      const cand = sorted[j];
+      if (consumed.has(cand.id) || cand.pageNumber !== first.pageNumber) continue;
+
+      const prev = block[block.length - 1];
+      const maxFs = Math.max(prev.fontSize, cand.fontSize);
+      const minFs = Math.min(prev.fontSize, cand.fontSize);
+
+      // Stop scanning far below
+      if (cand.y - (prev.y + prev.height) > maxFs * 1.1) break;
+
+      if (maxFs > minFs * 1.16) continue;
+      if (styleSig(cand) !== firstSig) continue;
+
+      const stepY = cand.y - prev.y;
+      const vGap = cand.y - (prev.y + prev.height);
+      if (stepY <= minFs * 0.55 || vGap < -minFs * 0.35 || vGap > maxFs * 0.92 || stepY > maxFs * 2.05) {
+        continue;
+      }
+      // Consistent paragraph leading: if gap jumps significantly compared to previous lines, split section
+      if (lastStepY !== null && stepY > lastStepY * 1.48 && stepY - lastStepY > maxFs * 0.35) {
+        continue;
+      }
+
+      const bLeft = Math.min(...block.map((l) => l.x));
+      const bRight = Math.max(...block.map((l) => l.x + l.width));
+      const bCenter = (bLeft + bRight) / 2;
+      const cLeft = cand.x;
+      const cRight = cand.x + cand.width;
+      const cCenter = (cLeft + cRight) / 2;
+
+      const xOverlap = Math.min(bRight, cRight) - Math.max(bLeft, cLeft);
+      const minLineW = Math.min(bRight - bLeft, cRight - cLeft);
+      if (xOverlap < Math.min(minLineW * 0.25, maxFs * 1.8)) continue;
+
+      const leftAligned = Math.abs(cLeft - bLeft) <= maxFs * 1.75;
+      const centerAligned = Math.abs(cCenter - bCenter) <= maxFs * 1.75;
+      const rightAligned = Math.abs(cRight - bRight) <= maxFs * 1.75;
+      if (!leftAligned && !centerAligned && !rightAligned) continue;
+
+      // Avoid merging into a separate column or table cell
+      if (hasColumnConflict(block, cand)) continue;
+
+      // Avoid merging an apparent standalone heading line into body text if previous line is very short and doesn't reach right margin
+      if (block.length === 1 && prev.width < cand.width * 0.45 && cand.width > maxFs * 10) {
+        continue;
+      }
+
+      consumed.add(cand.id);
+      block.push(cand);
+      lastStepY = lastStepY === null ? stepY : (lastStepY + stepY) / 2;
+    }
+
+    if (block.length === 1) {
+      sections.push({ ...first, lineCount: 1 });
+    } else {
+      const minX = Math.min(...block.map((l) => l.x));
+      const minY = Math.min(...block.map((l) => l.y));
+      const maxR = Math.max(...block.map((l) => l.x + l.width));
+      const maxB = Math.max(...block.map((l) => l.y + l.height));
+      const avgFs =
+        block.reduce((sum, l) => sum + l.fontSize, 0) / Math.max(1, block.length);
+      const avgStep = (block[block.length - 1].y - block[0].y) / (block.length - 1);
+      const lineHeightRatio = Math.max(
+        1.12,
+        Math.min(1.75, Number((avgStep / Math.max(1, avgFs)).toFixed(2)))
+      );
+
+      let combined = block[0].str;
+      for (let k = 1; k < block.length; k++) {
+        const pLine = block[k - 1];
+        const cLine = block[k];
+        const pRight = pLine.x + pLine.width;
+        const reachedRightEdge = maxR - pRight <= avgFs * 2.6;
+        const startsBullet = /^([•●◦▪▫\-*]|\d+[.)]|\([a-zA-Z0-9]+\))\s+/.test(cLine.str);
+        if (reachedRightEdge && !startsBullet) {
+          if (combined.endsWith('-') && !combined.endsWith(' -')) {
+            combined = `${combined.slice(0, -1)}${cLine.str}`;
+          } else {
+            combined = `${combined} ${cLine.str}`;
+          }
+        } else {
+          combined = `${combined}\n${cLine.str}`;
+        }
+      }
+
+      sections.push({
+        id: `sec_${first.id}`,
+        pageNumber: first.pageNumber,
+        str: combined,
+        x: minX,
+        y: minY,
+        width: Math.max(12, maxR - minX),
+        height: Math.max(12, maxB - minY),
+        fontSize: avgFs,
+        fontName: first.fontName,
+        lineHeightRatio,
+        lineCount: block.length,
+      });
+    }
+  }
+
+  return sections;
 }
 
 const pageTextBoxCache = new WeakMap<ArrayBuffer, Map<string, ExtractedTextRun[]>>();
@@ -1472,23 +1670,28 @@ export async function applyPdfEditsToBytes(
     const maskY = rep.maskY ?? rep.y;
     const maskW = rep.maskWidth ?? rep.width;
     const maskH = rep.maskHeight ?? rep.height;
-    const maskPt = vm.mapRect(
-      Math.max(0, maskX - 1.5),
-      Math.max(0, maskY - 1.5),
-      maskW + 4,
-      maskH + 4,
-      0
-    );
-    page.drawRectangle({
-      x: maskPt.x,
-      y: maskPt.y,
-      width: maskW + 4,
-      height: maskH + 4,
-      color: rep.backgroundColor ? hexToRgb(rep.backgroundColor) : rgb(1, 1, 1),
-      ...(maskPt.angleDeg !== 0 ? { rotate: degrees(maskPt.angleDeg) } : {}),
-    });
+    const fillAlpha = rep.fillOpacity ?? 1;
+    if (fillAlpha > 0.01 && rep.backgroundColor !== 'transparent') {
+      const maskPt = vm.mapRect(
+        Math.max(0, maskX - 1.5),
+        Math.max(0, maskY - 1.5),
+        maskW + 4,
+        maskH + 4,
+        0
+      );
+      page.drawRectangle({
+        x: maskPt.x,
+        y: maskPt.y,
+        width: maskW + 4,
+        height: maskH + 4,
+        color: rep.backgroundColor ? hexToRgb(rep.backgroundColor) : rgb(1, 1, 1),
+        opacity: fillAlpha,
+        ...(maskPt.angleDeg !== 0 ? { rotate: degrees(maskPt.angleDeg) } : {}),
+      });
+    }
 
     if (!rep.deleted && rep.newText.trim()) {
+      const lhRatio = rep.lineHeightRatio || 1.34;
       let drewVectorBengali = false;
       if (
         canUseNotoBengaliVector(rep.newText, rep.fontFamily) &&
@@ -1500,7 +1703,7 @@ export async function applyPdfEditsToBytes(
             const col = hexToRgb(rep.color);
             const spacing = rep.letterSpacing || 0;
             const rawLines = rep.newText.split('\n');
-            const maxLineW = Math.max(rep.width + 40, vm.visW - rep.x - 12);
+            const maxLineW = Math.max(24, rep.width > 16 ? rep.width : vm.visW - rep.x - 12);
             const wrappedLines: string[] = [];
             for (const rawLine of rawLines) {
               if (!rawLine.trim()) {
@@ -1521,7 +1724,7 @@ export async function applyPdfEditsToBytes(
               if (cur) wrappedLines.push(cur);
             }
 
-            const lineStep = rep.fontSize * 1.38;
+            const lineStep = rep.fontSize * Math.max(1.25, lhRatio);
             wrappedLines.forEach((ln, idx) => {
               if (!ln) return;
               const tw = bnFont.widthOfTextAtSize(ln, rep.fontSize) + Math.max(0, ln.length - 1) * spacing;
@@ -1549,6 +1752,16 @@ export async function applyPdfEditsToBytes(
                   color: col,
                 });
               }
+              if (rep.strikethrough && tw > 0) {
+                const s1 = vm.mapPoint(drawX, baselineTop - rep.fontSize * 0.32);
+                const s2 = vm.mapPoint(drawX + tw, baselineTop - rep.fontSize * 0.32);
+                page.drawLine({
+                  start: { x: s1.x, y: s1.y },
+                  end: { x: s2.x, y: s2.y },
+                  thickness: Math.max(0.8, rep.fontSize * 0.07),
+                  color: col,
+                });
+              }
             });
             drewVectorBengali = true;
           } catch {
@@ -1559,9 +1772,7 @@ export async function applyPdfEditsToBytes(
 
       if (!drewVectorBengali) {
         if (hasNonWinAnsiChars(rep.newText) || hasArabicCjkOrEmoji(rep.newText)) {
-          const availableW = rep.newText.includes('\n')
-            ? Math.max(rep.width + 24, 320)
-            : Math.max(rep.width + 40, vm.visW - rep.x - 12);
+          const availableW = Math.max(24, rep.width > 16 ? rep.width : vm.visW - rep.x - 12);
           const rendered = await renderUnicodeTextPng({
             text: rep.newText,
             fontSize: rep.fontSize,
@@ -1570,9 +1781,11 @@ export async function applyPdfEditsToBytes(
             bold: rep.bold,
             italic: rep.italic,
             underline: rep.underline,
+            strikethrough: rep.strikethrough,
             align: rep.align,
             letterSpacing: rep.letterSpacing,
             maxWidth: availableW,
+            lineHeightRatio: lhRatio,
           });
           const img = await doc.embedPng(rendered.pngBytes);
           const imgPt = vm.mapRect(rep.x, rep.y, rendered.widthPt, rendered.heightPt, 0);
@@ -1584,13 +1797,11 @@ export async function applyPdfEditsToBytes(
             ...(imgPt.angleDeg !== 0 ? { rotate: degrees(imgPt.angleDeg) } : {}),
           });
         } else {
-          // True vector rendering for Latin & custom desktop fonts, including multiline & letterSpacing
+          // True vector rendering for Latin & custom desktop fonts, including section width wrapping, justify, strikethrough & letterSpacing
           const font = pickStandardFont(rep.fontFamily, rep.bold, rep.italic);
           const col = hexToRgb(rep.color);
           const spacing = rep.letterSpacing || 0;
-          const maxLineW = rep.newText.includes('\n')
-            ? Math.max(rep.width + 24, 320)
-            : Math.max(rep.width + 40, vm.visW - rep.x - 12);
+          const maxLineW = Math.max(24, rep.width > 16 ? rep.width : vm.visW - rep.x - 12);
           const outLines: string[] = [];
           for (const rawLine of rep.newText.split('\n')) {
             if (!rawLine.trim()) {
@@ -1612,7 +1823,7 @@ export async function applyPdfEditsToBytes(
             if (cur) outLines.push(cur);
           }
 
-          const lineStep = rep.fontSize * 1.32;
+          const lineStep = rep.fontSize * lhRatio;
           outLines.forEach((line, idx) => {
             if (!line) return;
             const tw = font.widthOfTextAtSize(line, rep.fontSize) + Math.max(0, line.length - 1) * spacing;
@@ -1621,8 +1832,28 @@ export async function applyPdfEditsToBytes(
             if (rep.align === 'center') drawX = rep.x + (boxW - tw) / 2;
             if (rep.align === 'right') drawX = rep.x + boxW - tw;
             const baselineTop = rep.y + rep.fontSize * 0.9 + idx * lineStep;
+            const isLastLine = idx === outLines.length - 1 || outLines[idx + 1] === '';
 
-            if (Math.abs(spacing) > 0.05) {
+            if (rep.align === 'justify' && !isLastLine && line.includes(' ') && boxW > tw + 6) {
+              const words = line.trim().split(/\s+/);
+              if (words.length > 1) {
+                const wordsW = words.reduce((s, w) => s + font.widthOfTextAtSize(w, rep.fontSize) + Math.max(0, w.length - 1) * spacing, 0);
+                const gapW = Math.max(2, Math.min((boxW - wordsW) / (words.length - 1), rep.fontSize * 1.8));
+                let cx = rep.x;
+                for (const w of words) {
+                  const pt = vm.mapBaselineText(cx, baselineTop, 0);
+                  page.drawText(w, {
+                    x: pt.x,
+                    y: pt.y,
+                    size: rep.fontSize,
+                    font,
+                    color: col,
+                    ...(pt.angleDeg !== 0 ? { rotate: degrees(pt.angleDeg) } : {}),
+                  });
+                  cx += font.widthOfTextAtSize(w, rep.fontSize) + Math.max(0, w.length - 1) * spacing + gapW;
+                }
+              }
+            } else if (Math.abs(spacing) > 0.05) {
               let cursorX = drawX;
               for (const ch of line) {
                 const chPt = vm.mapBaselineText(cursorX, baselineTop, 0);
@@ -1648,12 +1879,23 @@ export async function applyPdfEditsToBytes(
               });
             }
 
-            if (rep.underline && tw > 0) {
+            const lineDrawW = rep.align === 'justify' && !isLastLine ? boxW : tw;
+            if (rep.underline && lineDrawW > 0) {
               const u1 = vm.mapPoint(drawX, baselineTop + 2);
-              const u2 = vm.mapPoint(drawX + tw, baselineTop + 2);
+              const u2 = vm.mapPoint(drawX + lineDrawW, baselineTop + 2);
               page.drawLine({
                 start: { x: u1.x, y: u1.y },
                 end: { x: u2.x, y: u2.y },
+                thickness: Math.max(0.8, rep.fontSize * 0.07),
+                color: col,
+              });
+            }
+            if (rep.strikethrough && lineDrawW > 0) {
+              const s1 = vm.mapPoint(drawX, baselineTop - rep.fontSize * 0.32);
+              const s2 = vm.mapPoint(drawX + lineDrawW, baselineTop - rep.fontSize * 0.32);
+              page.drawLine({
+                start: { x: s1.x, y: s1.y },
+                end: { x: s2.x, y: s2.y },
                 thickness: Math.max(0.8, rep.fontSize * 0.07),
                 color: col,
               });
@@ -1778,6 +2020,7 @@ export async function applyPdfEditsToBytes(
         bold: tb.bold,
         italic: tb.italic,
         underline: tb.underline,
+        strikethrough: tb.strikethrough,
         align: tb.align,
         letterSpacing: tb.letterSpacing,
         maxWidth: boxW,
@@ -1893,6 +2136,18 @@ export async function applyPdfEditsToBytes(
         if (tb.underline && tw > 0) {
           const s1 = rotScreenPt(drawX, baselineTop + 2);
           const s2 = rotScreenPt(drawX + tw, baselineTop + 2);
+          const u1 = vm.mapPoint(s1.x, s1.y);
+          const u2 = vm.mapPoint(s2.x, s2.y);
+          page.drawLine({
+            start: { x: u1.x, y: u1.y },
+            end: { x: u2.x, y: u2.y },
+            thickness: Math.max(0.8, tb.fontSize * 0.07),
+            color: col,
+          });
+        }
+        if (tb.strikethrough && tw > 0) {
+          const s1 = rotScreenPt(drawX, baselineTop - tb.fontSize * 0.32);
+          const s2 = rotScreenPt(drawX + tw, baselineTop - tb.fontSize * 0.32);
           const u1 = vm.mapPoint(s1.x, s1.y);
           const u2 = vm.mapPoint(s2.x, s2.y);
           page.drawLine({

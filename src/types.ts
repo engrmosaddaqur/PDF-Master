@@ -3,6 +3,17 @@ export type ThemeMode = 'light' | 'dark' | 'auto';
 export type UiLayoutMode = 'auto' | 'desktop' | 'tablet' | 'mobile';
 export type ResolvedUiMode = 'desktop' | 'tablet' | 'mobile';
 export type NavTab = 'home' | 'files' | 'tools' | 'create' | 'settings';
+export type RibbonTabId =
+  | 'file'
+  | 'home'
+  | 'view'
+  | 'comment'
+  | 'edit'
+  | 'page'
+  | 'form'
+  | 'project'
+  | 'setting'
+  | 'help';
 
 export type DocumentCategory =
   | 'recent'
@@ -53,6 +64,32 @@ export interface WordPageSettings {
   pageNumbering: boolean;
 }
 
+export type MeasurementUnit = 'mm' | 'cm' | 'm' | 'in' | 'ft';
+
+export interface PdfMeasurementItem {
+  id: string;
+  pageNumber: number;
+  kind: 'distance' | 'perimeter' | 'area';
+  points: Array<{ x: number; y: number }>;
+  unit: MeasurementUnit;
+  unitsPerPdfPoint: number;
+  label?: string;
+  color?: string;
+  createdAt: number;
+}
+
+export interface DigitalSignatureRecord {
+  signerName: string;
+  signerOrg?: string;
+  reason?: string;
+  signedAt: number;
+  algorithm: 'ECDSA-P256';
+  keyFingerprint: string;
+  publicKeyJwk: JsonWebKey;
+  signatureHex: string;
+  contentSha256Hex: string;
+}
+
 export interface DocumentVersion {
   id: string;
   timestamp: number;
@@ -85,6 +122,9 @@ export interface DocumentRecord {
   wordSettings?: WordPageSettings;
   bookmarks?: number[];
   lastReadPage?: number;
+  measurements?: PdfMeasurementItem[];
+  measurementCalibration?: { unit: MeasurementUnit; unitsPerPdfPoint: number };
+  digitalSignature?: DigitalSignatureRecord;
   versions: DocumentVersion[];
   sha256Seal?: string;
   isVaultLocked?: boolean;
@@ -127,6 +167,15 @@ export interface AppSettings {
   localOnlyMode: boolean;
   autoBackupIntervalDays?: 0 | 1 | 7;
   lastBackupAt?: number;
+  panelDockSide?: 'left' | 'right';
+  stylusPalmRejection?: boolean;
+  restoreLastSession?: boolean;
+  toolbarDensity?: 'compact' | 'touch';
+  viewerPreset?: 'reader' | 'reviewer' | 'cad' | 'forms';
+  pinnedViewerTools?: string[];
+  showRulers?: boolean;
+  showGrid?: boolean;
+  orthoSnap?: boolean;
 }
 
 export interface ExtractedTextRun {
@@ -140,6 +189,8 @@ export interface ExtractedTextRun {
   height: number;
   fontSize: number;
   fontName: string;
+  lineHeightRatio?: number;
+  lineCount?: number;
 }
 
 export type PdfFontFamily =
@@ -180,9 +231,12 @@ export interface TextReplacementEdit {
   bold: boolean;
   italic: boolean;
   underline: boolean;
-  align: 'left' | 'center' | 'right';
+  strikethrough?: boolean;
+  align: 'left' | 'center' | 'right' | 'justify';
   letterSpacing: number;
   backgroundColor?: string;
+  fillOpacity?: number;
+  lineHeightRatio?: number;
 }
 
 export interface PdfFormFieldDescriptor {
@@ -215,8 +269,10 @@ export interface AddedTextBox {
   bold: boolean;
   italic: boolean;
   underline: boolean;
-  align: 'left' | 'center' | 'right';
+  strikethrough?: boolean;
+  align: 'left' | 'center' | 'right' | 'justify';
   letterSpacing: number;
+  fillOpacity?: number;
   zIndex?: number;
   layerPlacement?: 'front' | 'behind';
   visible?: boolean;
@@ -309,6 +365,13 @@ export interface AnnotationOverlay {
   locked?: boolean;
   groupId?: string;
   layerName?: string;
+  status?: 'open' | 'accepted' | 'rejected' | 'resolved';
+  replies?: Array<{
+    id: string;
+    author: string;
+    text: string;
+    createdAt: number;
+  }>;
 }
 
 export type ActiveWorkspace =

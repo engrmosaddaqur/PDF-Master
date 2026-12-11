@@ -24,6 +24,7 @@ import type {
   FolderRecord,
   NavTab,
   PaperSizeKey,
+  RibbonTabId,
 } from './types';
 import {
   cloneBuffer,
@@ -58,9 +59,14 @@ import {
   emitAppToast,
   shareBufferNativeOrWeb,
 } from './services/deviceFileActions';
+import {
+  loadSessionSnapshot,
+  publishContinuityEvent,
+  saveSessionSnapshot,
+  subscribeContinuityEvents,
+} from './services/continuityService';
 import { OfflineIndicator } from './components/PWAComponents';
 import { DesktopAcrobatChrome } from './components/DesktopAcrobatChrome';
-import { DesktopAcrobatToolbar } from './components/DesktopAcrobatToolbar';
 import { DesktopAcrobatStatusBar } from './components/DesktopAcrobatStatusBar';
 import {
   DesktopAboutModal,
@@ -71,6 +77,8 @@ import {
 import {
   type ActiveWorkspaceTelemetry,
   type DesktopTabItem,
+  type WorkspaceCommandPayload,
+  type WorkspaceCommandType,
   dispatchWorkspaceCommand,
   getDesktopBridge,
   isElectronDesktop,
@@ -83,9 +91,8 @@ import { CreateTab } from './components/CreateTab';
 import { SettingsTab } from './components/SettingsTab';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import {
-  MobileTopHeader,
+  AndroidRibbonChrome,
   TabletSideRail,
-  TabletTopHeader,
   UniversalBottomNavBar,
 } from './components/UniversalShellChrome';
 import {
@@ -152,6 +159,9 @@ const CompareView = lazyWithRetry(() =>
 const ToolRunnerModal = lazyWithRetry(() =>
   import('./components/ToolRunnerModal').then((m) => ({ default: m.ToolRunnerModal }))
 );
+const BatchPipelineModal = lazyWithRetry(() =>
+  import('./components/BatchPipelineModal').then((m) => ({ default: m.BatchPipelineModal }))
+);
 
 export default function App() {
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
@@ -178,12 +188,20 @@ export default function App() {
   const [showPropertiesModal, setShowPropertiesModal] = useState(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [isDragOverDropzone, setIsDragOverDropzone] = useState(false);
-  const [isDarkResolved, setIsDarkResolved] = useState(false);
+  const [isDarkResolved, setIsDarkResolved] = useState(true);
   const [pendingCloseTabId, setPendingCloseTabId] = useState<string | null>(null);
+  const [activeRibbonTab, setActiveRibbonTab] = useState<RibbonTabId>('home');
+  const [ribbonCollapsed, setRibbonCollapsed] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const pendingImportTargetRef = useRef<'viewer' | 'editor' | 'organizer'>('viewer');
   const dragCounterRef = useRef(0);
   const keydownHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  const sessionRestoredRef = useRef(false);
+  const pendingWorkspaceCmdRef = useRef<{
+    target: 'viewer' | 'editor';
+    command: WorkspaceCommandType;
+    payload?: WorkspaceCommandPayload;
+  } | null>(null);
 
   const isDesktopApp = isElectronDesktop();
   const desktopBridge = getDesktopBridge();
@@ -206,6 +224,7 @@ export default function App() {
       root.classList.toggle('pm-mode-desktop', resolvedUiMode === 'desktop');
       root.classList.toggle('pm-mode-tablet', resolvedUiMode === 'tablet');
       root.classList.toggle('pm-mode-mobile', resolvedUiMode === 'mobile');
+      root.classList.toggle('pm-ribbon-collapsed', ribbonCollapsed);
       root.dataset.uiMode = resolvedUiMode;
       root.lang = settings.language;
       void desktopBridge?.setThemeBackground?.(isDark);
@@ -219,9 +238,16 @@ export default function App() {
       mq.addEventListener('change', applyTheme);
       return () => mq.removeEventListener('change', applyTheme);
     }
-  }, [settings.theme, settings.language, resolvedUiMode, isDesktopApp, desktopBridge]);
+  }, [
+    settings.theme,
+    settings.language,
+    resolvedUiMode,
+    ribbonCollapsed,
+    isDesktopApp,
+    desktopBridge,
+  ]);
 
-  // Load Vault documents & folders
+  // Load Vault documents & folders (+ optional session continuity restore)
   useEffect(() => {
     const init = async () => {
       await seedInitialDocumentsIfNeeded();
@@ -231,6 +257,48 @@ export default function App() {
       ]);
       setDocs(loadedDocs);
       setFolders(loadedFolders);
+
+      if (!sessionRestoredRef.current) {
+        sessionRestoredRef.current = true;
+        if (settings.restoreLastSession !== false) {
+          const snap = loadSessionSnapshot();
+          if (snap) {
+            const validDocIds = new Set(
+              loadedDocs.filter((d) => !d.isTrashed).map((d) => d.id)
+            );
+            const restoredTabs: DesktopTabItem[] = (snap.openTabs || [])
+              .filter((t) => !t.docId || validDocIds.has(t.docId))
+              .map((t) => ({
+                id: t.id,
+                title: t.title,
+                docId: t.docId,
+                workspaceType: t.workspaceType,
+                toolId: t.toolId,
+                dirty: false,
+              }));
+            if (restoredTabs.length > 0) {
+              setOpenTabs(restoredTabs);
+            }
+            if (snap.activeTab) {
+              setActiveTab(snap.activeTab);
+            }
+            const wsDocId = 'docId' in snap.workspace ? snap.workspace.docId : undefined;
+            const canRestoreWs =
+              snap.workspace.type !== 'none' &&
+              (!wsDocId || validDocIds.has(wsDocId));
+            if (canRestoreWs) {
+              setWorkspace(snap.workspace);
+              if (
+                snap.activeTabId &&
+                restoredTabs.some((t) => t.id === snap.activeTabId)
+              ) {
+                setActiveTabId(snap.activeTabId);
+              }
+            }
+          }
+        }
+      }
+
       setLoadingVault(false);
     };
     init().catch((err) => {
@@ -243,7 +311,43 @@ export default function App() {
         variant: 'error',
       });
     });
+
+    // Cross-tab BroadcastChannel sync for local multi-window/tab consistency
+    const unsubscribe = subscribeContinuityEvents((ev) => {
+      if (ev.type === 'vault-updated') {
+        void getAllDocuments().then(setDocs).catch(() => {});
+      } else if (ev.type === 'folders-updated') {
+        void getAllFolders().then(setFolders).catch(() => {});
+      } else if (ev.type === 'settings-updated') {
+        setSettings((prev) => ({ ...prev, ...ev.settings }));
+      }
+    });
+    return () => {
+      unsubscribe();
+    };
   }, []);
+
+  // Persist local session snapshot whenever tabs or workspace change
+  useEffect(() => {
+    if (loadingVault || !sessionRestoredRef.current) return;
+    if (settings.restoreLastSession === false) return;
+    const timer = setTimeout(() => {
+      saveSessionSnapshot({
+        activeTab,
+        workspace,
+        openTabs: openTabs.map((t) => ({
+          id: t.id,
+          title: t.title,
+          docId: t.docId,
+          workspaceType: t.workspaceType,
+          toolId: t.toolId,
+        })),
+        activeTabId,
+        savedAt: Date.now(),
+      });
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [loadingVault, activeTab, workspace, openTabs, activeTabId, settings.restoreLastSession]);
 
   // Global toast notifications for Download, Save, Share, Print feedback
   useEffect(() => {
@@ -298,6 +402,7 @@ export default function App() {
       saveSettings(next);
       return next;
     });
+    publishContinuityEvent({ type: 'settings-updated', settings: patch });
   };
 
   const getTabIdForWorkspace = (ws: ActiveWorkspace): string => {
@@ -482,6 +587,7 @@ export default function App() {
         tab.docId === doc.id ? { ...tab, title: doc.name, dirty: false } : tab
       )
     );
+    publishContinuityEvent({ type: 'vault-updated', docId: doc.id });
   };
 
   const openExternalPdfBuffer = async (name: string, buf: ArrayBuffer, diskPath?: string) => {
@@ -642,14 +748,16 @@ export default function App() {
       };
     };
     winAny.launchQueue?.setConsumer(async (launchParams) => {
-      const firstHandle = launchParams.files?.[0];
-      if (!firstHandle) return;
-      try {
-        const file = await firstHandle.getFile();
-        const buf = await file.arrayBuffer();
-        await openExternalPdfBuffer(file.name || 'document.pdf', buf);
-      } catch (err) {
-        console.error('PWA launchQueue PDF open error:', err);
+      const handles = launchParams.files || [];
+      if (handles.length === 0) return;
+      for (const handle of handles) {
+        try {
+          const file = await handle.getFile();
+          const buf = await file.arrayBuffer();
+          await openExternalPdfBuffer(file.name || 'document.pdf', buf);
+        } catch (err) {
+          console.error('PWA launchQueue PDF open error:', err);
+        }
       }
     });
 
@@ -846,6 +954,7 @@ export default function App() {
     try {
       await deleteDocumentForever(id);
       setDocs((prev) => prev.filter((d) => d.id !== id));
+      publishContinuityEvent({ type: 'vault-updated', docId: id });
     } catch (err) {
       emitAppToast({
         message: err instanceof Error ? err.message : 'Failed to delete document.',
@@ -861,6 +970,7 @@ export default function App() {
         await deleteDocumentForever(d.id);
       }
       setDocs((prev) => prev.filter((d) => !d.isTrashed));
+      publishContinuityEvent({ type: 'vault-updated' });
     } catch (err) {
       emitAppToast({
         message: err instanceof Error ? err.message : 'Failed to empty Trash.',
@@ -873,6 +983,7 @@ export default function App() {
     try {
       await deleteAllDocuments();
       setDocs([]);
+      publishContinuityEvent({ type: 'vault-updated' });
     } catch (err) {
       emitAppToast({
         message: err instanceof Error ? err.message : 'Failed to clear Vault files.',
@@ -891,6 +1002,7 @@ export default function App() {
       };
       await saveFolder(folder);
       setFolders((prev) => [...prev, folder]);
+      publishContinuityEvent({ type: 'folders-updated' });
     } catch (err) {
       emitAppToast({
         message: err instanceof Error ? err.message : 'Failed to create folder.',
@@ -903,6 +1015,7 @@ export default function App() {
     try {
       await saveFolder(folder);
       setFolders((prev) => prev.map((f) => (f.id === folder.id ? folder : f)));
+      publishContinuityEvent({ type: 'folders-updated' });
     } catch (err) {
       emitAppToast({
         message: err instanceof Error ? err.message : 'Failed to update folder.',
@@ -919,6 +1032,7 @@ export default function App() {
       for (const d of affected) {
         await upsertDoc({ ...d, folderId: null, updatedAt: Date.now() });
       }
+      publishContinuityEvent({ type: 'folders-updated' });
     } catch (err) {
       emitAppToast({
         message: err instanceof Error ? err.message : 'Failed to delete folder.',
@@ -930,6 +1044,7 @@ export default function App() {
   const handlePruneOldVersions = async () => {
     const res = await pruneDocumentVersions(docs, 1);
     setDocs(res.updatedDocs);
+    publishContinuityEvent({ type: 'vault-updated' });
     return { prunedCount: res.prunedCount, freedBytes: res.freedBytes };
   };
 
@@ -946,6 +1061,8 @@ export default function App() {
     const [allDocs, allFolders] = await Promise.all([getAllDocuments(), getAllFolders()]);
     setDocs(allDocs);
     setFolders(allFolders);
+    publishContinuityEvent({ type: 'vault-updated' });
+    publishContinuityEvent({ type: 'folders-updated' });
   };
 
   const openDocumentInViewer = async (doc: DocumentRecord) => {
@@ -1108,6 +1225,542 @@ export default function App() {
       externalDocsById[activeDocForWorkspace.id]
   );
 
+  // Auto-sync active ribbon tab on workspace transitions & flush queued cross-workspace tool command
+  useEffect(() => {
+    if (workspace.type === 'editor') {
+      setActiveRibbonTab((prev) => (prev === 'home' ? 'edit' : prev));
+    } else if (workspace.type === 'organizer') {
+      setActiveRibbonTab((prev) => (prev === 'home' || prev === 'edit' ? 'page' : prev));
+    } else if (workspace.type === 'viewer') {
+      setActiveRibbonTab((prev) => (prev === 'edit' ? 'home' : prev));
+    }
+
+    const queued = pendingWorkspaceCmdRef.current;
+    if (queued && workspace.type === queued.target) {
+      const timer = setTimeout(() => {
+        dispatchWorkspaceCommand(queued.command, queued.payload);
+        pendingWorkspaceCmdRef.current = null;
+      }, 120);
+      return () => clearTimeout(timer);
+    }
+  }, [workspace.type, activeDocForWorkspace?.id]);
+
+  const ensureViewerAndDispatch = (
+    command: WorkspaceCommandType,
+    payload?: WorkspaceCommandPayload
+  ) => {
+    if (workspace.type === 'viewer') {
+      dispatchWorkspaceCommand(command, payload);
+      return;
+    }
+    if (activeDocForWorkspace) {
+      pendingWorkspaceCmdRef.current = { target: 'viewer', command, payload };
+      openWorkspaceInTab({ type: 'viewer', docId: activeDocForWorkspace.id }, activeDocForWorkspace.name);
+      return;
+    }
+    emitAppToast({
+      message:
+        settings.language === 'bn'
+          ? 'এই টুল ব্যবহার করতে প্রথমে একটি PDF খুলুন'
+          : 'Open a PDF document first to use this tool.',
+      variant: 'info',
+    });
+    void handleOpenPdfFromDesktopOrPicker('viewer');
+  };
+
+  const ensureEditorAndDispatch = async (
+    command: WorkspaceCommandType,
+    payload?: WorkspaceCommandPayload
+  ) => {
+    if (workspace.type === 'editor') {
+      dispatchWorkspaceCommand(command, payload);
+      return;
+    }
+    if (activeDocForWorkspace) {
+      const target = isExternalViewerActive
+        ? await promoteExternalDocToVault(activeDocForWorkspace)
+        : activeDocForWorkspace;
+      pendingWorkspaceCmdRef.current = { target: 'editor', command, payload };
+      openWorkspaceInTab({ type: 'editor', docId: target.id }, target.name);
+      return;
+    }
+    setPickSearch('');
+    setPendingPickMode('editor');
+  };
+
+  const handleExecuteRibbonAction = async (actionId: string) => {
+    const isBn = settings.language === 'bn';
+    const warnNoPdf = () => {
+      emitAppToast({
+        message: isBn ? 'প্রথমে একটি PDF খুলুন।' : 'Open a PDF document first.',
+        variant: 'info',
+      });
+    };
+
+    switch (actionId) {
+      // Navigation & Files
+      case 'nav_home':
+        handleCloseAllTabsToHome();
+        setActiveTab('home');
+        return;
+      case 'nav_files':
+        handleCloseAllTabsToHome();
+        setActiveTab('files');
+        return;
+      case 'nav_tools':
+        handleCloseAllTabsToHome();
+        setActiveTab('tools');
+        return;
+      case 'nav_settings':
+        handleCloseAllTabsToHome();
+        setActiveTab('settings');
+        return;
+      case 'open_pdf':
+        void handleOpenPdfFromDesktopOrPicker('viewer');
+        return;
+      case 'open_word_creator':
+        setCreatorTemplateHtml(undefined);
+        openWorkspaceInTab({ type: 'wordCreator' });
+        return;
+      case 'create_blank_pdf':
+        void handleCreateBlankPdf({
+          paperSize: settings.defaultPageSize,
+          orientation: 'portrait',
+          pageCount: 1,
+          fileName: isBn ? 'নতুন_ডকুমেন্ট.pdf' : 'Untitled.pdf',
+        });
+        return;
+      case 'save_active':
+        if (workspace.type === 'editor') dispatchWorkspaceCommand('saveVersion');
+        else if (workspace.type === 'viewer') dispatchWorkspaceCommand('saveCopy');
+        else void handleExportVaultBackup();
+        return;
+      case 'print_active':
+        if (workspace.type === 'viewer') dispatchWorkspaceCommand('print');
+        else if (workspace.type === 'editor') dispatchWorkspaceCommand('saveCopy');
+        else window.print();
+        return;
+      case 'export_backup_zip':
+        void handleExportVaultBackup();
+        return;
+
+      // Viewer / Navigation / Zoom / Panels
+      case 'viewer_hand':
+        if (workspace.type === 'editor') dispatchWorkspaceCommand('setEditorTool', { tool: 'pan' });
+        else ensureViewerAndDispatch('setViewerTool', { tool: 'hand' });
+        return;
+      case 'viewer_select_text':
+        if (workspace.type === 'editor') {
+          dispatchWorkspaceCommand('setEditorTool', { tool: 'editText' });
+        } else {
+          ensureViewerAndDispatch('setViewerTool', { tool: 'selectText' });
+        }
+        return;
+      case 'copy_page_text':
+        ensureViewerAndDispatch('copyPageText');
+        return;
+      case 'viewer_loupe':
+        ensureViewerAndDispatch('setViewerTool', { tool: 'loupe' });
+        return;
+      case 'find_text':
+        if (workspace.type === 'editor' || workspace.type === 'viewer') {
+          dispatchWorkspaceCommand('search');
+        } else {
+          setShowCommandPalette(true);
+        }
+        return;
+      case 'command_palette':
+        setShowCommandPalette(true);
+        return;
+      case 'toggle_pages_panel':
+        if (workspace.type === 'editor' || workspace.type === 'viewer') {
+          dispatchWorkspaceCommand('toggleLeftRail');
+        } else {
+          warnNoPdf();
+        }
+        return;
+      case 'open_info_panel':
+        if (workspace.type === 'editor' || workspace.type === 'viewer') {
+          dispatchWorkspaceCommand('openInfoTab');
+        } else {
+          warnNoPdf();
+        }
+        return;
+      case 'open_outline_panel':
+        ensureViewerAndDispatch('openOutlineTab');
+        return;
+      case 'open_layers_panel':
+        if (workspace.type === 'editor' || workspace.type === 'viewer') {
+          dispatchWorkspaceCommand('openLayersTab');
+        } else {
+          warnNoPdf();
+        }
+        return;
+      case 'open_marks_panel':
+        ensureViewerAndDispatch('openMarksTab');
+        return;
+      case 'open_review_panel':
+        ensureViewerAndDispatch('openReviewTab');
+        return;
+      case 'view_continuous':
+        ensureViewerAndDispatch('viewContinuous');
+        return;
+      case 'view_single':
+        ensureViewerAndDispatch('viewSingle');
+        return;
+      case 'view_double':
+        ensureViewerAndDispatch('viewDouble');
+        return;
+      case 'toggle_split_view':
+        ensureViewerAndDispatch('toggleSplitView');
+        return;
+      case 'cycle_reading_mode':
+        ensureViewerAndDispatch('cycleReadingMode');
+        return;
+      case 'open_reflow':
+        ensureViewerAndDispatch('openReflow');
+        return;
+      case 'zoom_out':
+        if (workspace.type === 'editor' || workspace.type === 'viewer') {
+          dispatchWorkspaceCommand('zoomOut');
+        }
+        return;
+      case 'zoom_in':
+        if (workspace.type === 'editor' || workspace.type === 'viewer') {
+          dispatchWorkspaceCommand('zoomIn');
+        }
+        return;
+      case 'fit_page':
+        if (workspace.type === 'editor' || workspace.type === 'viewer') {
+          dispatchWorkspaceCommand('fitPage');
+        }
+        return;
+      case 'fit_width':
+        if (workspace.type === 'editor' || workspace.type === 'viewer') {
+          dispatchWorkspaceCommand('fitWidth');
+        }
+        return;
+      case 'toggle_fullscreen':
+        if (workspace.type === 'viewer') dispatchWorkspaceCommand('toggleFullscreen');
+        else if (document.fullscreenElement) void document.exitFullscreen?.();
+        else void document.documentElement.requestFullscreen?.().catch(() => {});
+        return;
+      case 'toggle_rulers':
+        if (workspace.type === 'editor' || workspace.type === 'viewer') {
+          dispatchWorkspaceCommand('toggleRulers');
+        } else {
+          updateSettings({ showRulers: !settings.showRulers });
+        }
+        return;
+      case 'toggle_grid':
+        if (workspace.type === 'editor' || workspace.type === 'viewer') {
+          dispatchWorkspaceCommand('toggleGrid');
+        } else {
+          updateSettings({ showGrid: !settings.showGrid });
+        }
+        return;
+      case 'toggle_ortho':
+        if (workspace.type === 'editor' || workspace.type === 'viewer') {
+          dispatchWorkspaceCommand('toggleOrthoSnap');
+        } else {
+          updateSettings({ orthoSnap: !settings.orthoSnap });
+        }
+        return;
+      case 'customize_ribbon':
+        ensureViewerAndDispatch('openCustomizeRibbon');
+        return;
+
+      // Comment Tab Actions (Viewer markup or Editor annotation overlays)
+      case 'comment_highlight':
+        if (workspace.type === 'viewer') {
+          dispatchWorkspaceCommand('setViewerTool', { tool: 'highlight' });
+        } else {
+          await ensureEditorAndDispatch('setEditorTool', { tool: 'highlight' });
+        }
+        return;
+      case 'comment_underline':
+        if (workspace.type === 'viewer') {
+          dispatchWorkspaceCommand('setViewerTool', { tool: 'underline' });
+        } else {
+          await ensureEditorAndDispatch('setEditorTool', { tool: 'underline' });
+        }
+        return;
+      case 'comment_strikeout':
+        await ensureEditorAndDispatch('setEditorTool', { tool: 'strike' });
+        return;
+      case 'comment_note':
+        if (workspace.type === 'viewer') {
+          dispatchWorkspaceCommand('setViewerTool', { tool: 'note' });
+        } else {
+          await ensureEditorAndDispatch('setEditorTool', { tool: 'sticky' });
+        }
+        return;
+      case 'comment_pen':
+        if (workspace.type === 'viewer') {
+          dispatchWorkspaceCommand('setViewerTool', { tool: 'ink' });
+        } else {
+          await ensureEditorAndDispatch('setEditorTool', { tool: 'draw' });
+        }
+        return;
+      case 'comment_eraser':
+        await ensureEditorAndDispatch('setEditorTool', { tool: 'eraser' });
+        return;
+      case 'comment_whiteout':
+        await ensureEditorAndDispatch('setEditorTool', { tool: 'whiteout' });
+        return;
+      case 'comment_text':
+        await ensureEditorAndDispatch('setEditorTool', { tool: 'addText' });
+        return;
+      case 'comment_rect':
+      case 'edit_shape_rect':
+        await ensureEditorAndDispatch('setEditorTool', { tool: 'rect' });
+        return;
+      case 'comment_circle':
+      case 'edit_shape_circle':
+        await ensureEditorAndDispatch('setEditorTool', { tool: 'circle' });
+        return;
+      case 'edit_shape_line':
+        await ensureEditorAndDispatch('setEditorTool', { tool: 'line' });
+        return;
+      case 'comment_arrow':
+      case 'edit_shape_arrow':
+        await ensureEditorAndDispatch('setEditorTool', { tool: 'arrow' });
+        return;
+      case 'comment_stamp':
+        await ensureEditorAndDispatch('setEditorTool', { tool: 'stamp' });
+        return;
+
+      // Edit Tab Actions
+      case 'edit_select':
+      case 'enter_edit_objects':
+      case 'edit_objects_mode':
+        await ensureEditorAndDispatch('setEditorTool', { tool: 'select' });
+        return;
+      case 'edit_multi_select':
+        await ensureEditorAndDispatch('toggleMultiSelect');
+        return;
+      case 'enter_edit_text':
+      case 'edit_text_mode':
+        await ensureEditorAndDispatch('setEditorTool', { tool: 'editText' });
+        return;
+      case 'edit_add_text':
+        await ensureEditorAndDispatch('setEditorTool', { tool: 'addText' });
+        return;
+      case 'enter_insert_image':
+      case 'edit_insert_image':
+        await ensureEditorAndDispatch('openImagePicker');
+        return;
+      case 'align_left':
+        await ensureEditorAndDispatch('alignSelected', { align: 'left' });
+        return;
+      case 'align_center':
+        await ensureEditorAndDispatch('alignSelected', { align: 'center' });
+        return;
+      case 'align_right':
+        await ensureEditorAndDispatch('alignSelected', { align: 'right' });
+        return;
+      case 'align_top':
+        await ensureEditorAndDispatch('alignSelected', { align: 'top' });
+        return;
+      case 'align_middle':
+        await ensureEditorAndDispatch('alignSelected', { align: 'middle' });
+        return;
+      case 'align_bottom':
+        await ensureEditorAndDispatch('alignSelected', { align: 'bottom' });
+        return;
+      case 'arrange_front':
+        await ensureEditorAndDispatch('arrangeSelected', { arrange: 'front' });
+        return;
+      case 'arrange_back':
+        await ensureEditorAndDispatch('arrangeSelected', { arrange: 'back' });
+        return;
+      case 'arrange_group':
+        await ensureEditorAndDispatch('groupSelected');
+        return;
+      case 'arrange_ungroup':
+        await ensureEditorAndDispatch('ungroupSelected');
+        return;
+      case 'edit_find_replace':
+        await ensureEditorAndDispatch('findReplace');
+        return;
+      case 'edit_ocr_page':
+        await ensureEditorAndDispatch('ocrCurrentPage');
+        return;
+
+      // Page Tab Actions
+      case 'open_organizer': {
+        if (activeDocForWorkspace) {
+          const target = isExternalViewerActive
+            ? await promoteExternalDocToVault(activeDocForWorkspace)
+            : activeDocForWorkspace;
+          openWorkspaceInTab({ type: 'organizer', docId: target.id }, target.name);
+        } else {
+          setPickSearch('');
+          setPendingPickMode('organizer');
+        }
+        return;
+      }
+      case 'page_insert_blank':
+        ensureViewerAndDispatch('insertBlankPage');
+        return;
+      case 'page_insert_pdf':
+        ensureViewerAndDispatch('insertPdfPage');
+        return;
+      case 'page_insert_image':
+        ensureViewerAndDispatch('insertImagePage');
+        return;
+      case 'page_delete':
+        ensureViewerAndDispatch('deleteCurrentPage');
+        return;
+      case 'page_rotate_left':
+        ensureViewerAndDispatch('rotateLeft');
+        return;
+      case 'page_rotate_right':
+        ensureViewerAndDispatch('rotateRight');
+        return;
+
+      // Form Tab Actions
+      case 'form_toggle_fill':
+        ensureViewerAndDispatch('toggleFormFill');
+        return;
+      case 'form_open_list':
+        ensureViewerAndDispatch('openFormList');
+        return;
+      case 'form_save_filled':
+        ensureViewerAndDispatch('saveFilledForm');
+        return;
+      case 'form_add_text':
+        await ensureEditorAndDispatch('setEditorTool', {
+          tool: 'formField',
+          formFieldType: 'text',
+        });
+        return;
+      case 'form_add_check':
+        await ensureEditorAndDispatch('setEditorTool', {
+          tool: 'formField',
+          formFieldType: 'checkbox',
+        });
+        return;
+      case 'form_add_dropdown':
+        await ensureEditorAndDispatch('setEditorTool', {
+          tool: 'formField',
+          formFieldType: 'dropdown',
+        });
+        return;
+      case 'add_signature':
+        await ensureEditorAndDispatch('openSignatureModal');
+        return;
+
+      // Project & Standalone Studios
+      case 'open_ocr':
+        openWorkspaceInTab({ type: 'ocr', docId: activeDocForWorkspace?.id });
+        return;
+      case 'open_compare':
+        openWorkspaceInTab({ type: 'compare', docIdA: activeDocForWorkspace?.id });
+        return;
+      case 'open_scanner':
+        openWorkspaceInTab({ type: 'scanner' });
+        return;
+      case 'open_batch':
+        openWorkspaceInTab({
+          type: 'toolRunner',
+          toolId: 'batchPipeline',
+          preselectedDocId: activeDocForWorkspace?.id,
+        });
+        return;
+      case 'viewer_redact_area':
+        ensureViewerAndDispatch('setViewerTool', { tool: 'redact' });
+        return;
+
+      // Settings Tab Actions
+      case 'theme_dark':
+        updateSettings({ theme: 'dark' });
+        return;
+      case 'theme_light':
+        updateSettings({ theme: 'light' });
+        return;
+      case 'theme_auto':
+        updateSettings({ theme: 'auto' });
+        return;
+      case 'toggle_language':
+        updateSettings({ language: settings.language === 'bn' ? 'en' : 'bn' });
+        return;
+      case 'ui_auto':
+        updateSettings({ uiMode: 'auto' });
+        return;
+      case 'ui_desktop':
+        updateSettings({ uiMode: 'desktop' });
+        return;
+      case 'ui_tablet':
+        updateSettings({ uiMode: 'tablet' });
+        return;
+      case 'ui_mobile':
+        updateSettings({ uiMode: 'mobile' });
+        return;
+      case 'dock_left':
+        updateSettings({ panelDockSide: 'left' });
+        return;
+      case 'dock_right':
+        updateSettings({ panelDockSide: 'right' });
+        return;
+      case 'toggle_density':
+        updateSettings({
+          toolbarDensity: settings.toolbarDensity === 'compact' ? 'touch' : 'compact',
+        });
+        return;
+      case 'toggle_palm':
+        updateSettings({ stylusPalmRejection: !settings.stylusPalmRejection });
+        return;
+
+      // Help / Presets / CAD Measure
+      case 'preset_reader':
+        updateSettings({ viewerPreset: 'reader' });
+        if (workspace.type === 'viewer') dispatchWorkspaceCommand('applyPreset', { preset: 'reader' });
+        return;
+      case 'preset_reviewer':
+        updateSettings({ viewerPreset: 'reviewer' });
+        if (workspace.type === 'viewer') dispatchWorkspaceCommand('applyPreset', { preset: 'reviewer' });
+        return;
+      case 'preset_engineer':
+        updateSettings({ viewerPreset: 'cad' });
+        if (workspace.type === 'viewer') dispatchWorkspaceCommand('applyPreset', { preset: 'cad' });
+        return;
+      case 'preset_forms':
+        updateSettings({ viewerPreset: 'forms' });
+        if (workspace.type === 'viewer') dispatchWorkspaceCommand('applyPreset', { preset: 'forms' });
+        return;
+      case 'measure_distance':
+        ensureViewerAndDispatch('setViewerTool', { tool: 'measure_distance' });
+        return;
+      case 'measure_area':
+        ensureViewerAndDispatch('setViewerTool', { tool: 'measure_area' });
+        return;
+      case 'measure_calibrate':
+        ensureViewerAndDispatch('openMeasureCalibrate');
+        return;
+      case 'open_shortcuts':
+        setShowShortcutsModal(true);
+        return;
+      case 'open_properties':
+        setShowPropertiesModal(true);
+        return;
+      case 'open_about':
+        setShowAboutModal(true);
+        return;
+
+      default:
+        if (actionId.startsWith('tool_')) {
+          const toolId = actionId.slice(5);
+          openWorkspaceInTab({
+            type: 'toolRunner',
+            toolId,
+            preselectedDocId: activeDocForWorkspace?.id,
+          });
+        }
+        return;
+    }
+  };
+
   const recentEditableDocs = docs
     .filter((d) => !d.isTrashed && !d.isVaultLocked)
     .sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)
@@ -1151,15 +1804,15 @@ export default function App() {
           void importFileList(dropped, 'viewer');
         }
       }}
-      className="min-h-screen flex flex-col bg-[#F4F7FB] dark:bg-[#0A0F1A] text-slate-900 dark:text-slate-100 relative"
+      className="min-h-screen flex flex-col bg-[#F1F4F9] dark:bg-[#0D1118] text-slate-900 dark:text-slate-100 relative"
     >
       <OfflineIndicator />
 
       {/* Global Drag-and-Drop Overlay */}
       {isDragOverDropzone && (
-        <div className="fixed inset-0 z-[95] bg-[#2563EB]/20 backdrop-blur-xs border-4 border-dashed border-[#2563EB] flex items-center justify-center pointer-events-none">
-          <div className="px-6 py-4 rounded-2xl bg-white dark:bg-[#191E28] border border-slate-200 dark:border-[#2B3342] shadow-2xl text-center space-y-1.5">
-            <FileUp className="w-8 h-8 text-[#2563EB] mx-auto" />
+        <div className="fixed inset-0 z-[95] bg-[#4F46E5]/20 backdrop-blur-xs border-4 border-dashed border-[#4F46E5] flex items-center justify-center pointer-events-none">
+          <div className="px-6 py-4 rounded-2xl bg-white dark:bg-[#141A24] border border-slate-200 dark:border-[#242C3D] shadow-2xl text-center space-y-1.5">
+            <FileUp className="w-8 h-8 text-[#4F46E5] mx-auto" />
             <p className="font-display text-sm font-bold text-slate-900 dark:text-white">
               {settings.language === 'bn'
                 ? 'পিডিএফ খুলতে এখানে ছেড়ে দিন'
@@ -1174,18 +1827,24 @@ export default function App() {
         </div>
       )}
 
-      {/* Adobe Acrobat-Style Fixed Windows Title Bar + Multi-Document Tab Strip + Menu Bar */}
+      {/* Windows Desktop 10-Tab Ribbon Shell (File, Home, View, Comment, Edit, Page, Form, Project, Setting, Help) */}
       <DesktopAcrobatChrome
         language={settings.language}
         theme={settings.theme}
         isDarkResolved={isDarkResolved}
         activeTab={activeTab}
+        activeRibbonTab={activeRibbonTab}
+        ribbonCollapsed={ribbonCollapsed}
         workspace={workspace}
         openTabs={openTabs}
         activeTabId={activeTabId}
         recentVaultDocs={recentVaultDocs}
+        telemetry={workspaceTelemetry}
+        settings={settings}
         isDesktopApp={isDesktopApp}
         onSelectTab={(tab) => setActiveTab(tab)}
+        onSelectRibbonTab={setActiveRibbonTab}
+        onToggleRibbonCollapsed={() => setRibbonCollapsed((v) => !v)}
         onSelectDocumentTab={handleSelectDocumentTab}
         onCloseDocumentTab={handleCloseDocumentTab}
         onCloseAllTabsToHome={handleCloseAllTabsToHome}
@@ -1212,50 +1871,58 @@ export default function App() {
           updateSettings({ language: settings.language === 'bn' ? 'en' : 'bn' })
         }
         onSetTheme={(nextTheme) => updateSettings({ theme: nextTheme })}
+        onUpdateSettings={updateSettings}
+        onExecuteAction={(actionId) => void handleExecuteRibbonAction(actionId)}
         onOpenShortcuts={() => setShowShortcutsModal(true)}
         onOpenAbout={() => setShowAboutModal(true)}
         onOpenProperties={() => setShowPropertiesModal(true)}
         onOpenCommandPalette={() => setShowCommandPalette(true)}
       />
 
-      {/* Top Spacer reserving 64px strictly in Desktop Mode */}
-      {resolvedUiMode === 'desktop' && <div className="h-[64px] shrink-0" />}
-
-      {/* Desktop Main Workspace Toolbar */}
-      <DesktopAcrobatToolbar
+      {/* Android & Tablet Touch 10-Tab Ribbon Chrome */}
+      <AndroidRibbonChrome
         language={settings.language}
-        activeTab={activeTab}
-        onSelectTab={(tab) => setActiveTab(tab)}
-      />
-
-      {/* Tablet Mode Top Studio Header */}
-      <TabletTopHeader
-        language={settings.language}
+        theme={settings.theme}
         isDarkResolved={isDarkResolved}
         activeTab={activeTab}
+        activeRibbonTab={activeRibbonTab}
+        ribbonCollapsed={ribbonCollapsed}
+        workspace={workspace}
+        openTabs={openTabs}
+        activeTabId={activeTabId}
+        recentVaultDocs={recentVaultDocs}
+        telemetry={workspaceTelemetry}
+        settings={settings}
         onSelectTab={(tab) => setActiveTab(tab)}
-        onImportPdf={() => void handleOpenPdfFromDesktopOrPicker('viewer')}
+        onSelectRibbonTab={setActiveRibbonTab}
+        onToggleRibbonCollapsed={() => setRibbonCollapsed((v) => !v)}
+        onSelectDocumentTab={handleSelectDocumentTab}
+        onCloseAllTabsToHome={handleCloseAllTabsToHome}
+        onOpenPdfFile={() => void handleOpenPdfFromDesktopOrPicker('viewer')}
+        onCreateBlankPdf={() =>
+          void handleCreateBlankPdf({
+            paperSize: settings.defaultPageSize,
+            orientation: 'portrait',
+            pageCount: 1,
+            fileName: settings.language === 'bn' ? 'নতুন_ডকুমেন্ট.pdf' : 'Untitled.pdf',
+          })
+        }
         onOpenWorkspace={(ws) => {
           setCreatorTemplateHtml(undefined);
           openWorkspaceInTab(ws);
         }}
+        onExportBackupZip={() => void handleExportVaultBackup()}
         onToggleLanguage={() =>
           updateSettings({ language: settings.language === 'bn' ? 'en' : 'bn' })
         }
         onSetTheme={(nextTheme) => updateSettings({ theme: nextTheme })}
+        onExecuteAction={(actionId) => void handleExecuteRibbonAction(actionId)}
+        onOpenProperties={() => setShowPropertiesModal(true)}
+        onOpenCommandPalette={() => setShowCommandPalette(true)}
       />
 
-      {/* Mobile Mode Compact Top Header */}
-      <MobileTopHeader
-        language={settings.language}
-        isDarkResolved={isDarkResolved}
-        onSelectTab={(tab) => setActiveTab(tab)}
-        onImportPdf={() => void handleOpenPdfFromDesktopOrPicker('viewer')}
-        onToggleLanguage={() =>
-          updateSettings({ language: settings.language === 'bn' ? 'en' : 'bn' })
-        }
-        onSetTheme={(nextTheme) => updateSettings({ theme: nextTheme })}
-      />
+      {/* Dynamic Top Spacer matching active Windows / Android Ribbon height */}
+      <div className="h-[var(--pm-desktop-top,0px)] shrink-0" />
 
       {/* Adaptive Shell Container (Left Touch Rail in Tablet Mode + Main Scrollable Viewport) */}
       <div className="flex-1 flex min-w-0">
@@ -1505,6 +2172,15 @@ export default function App() {
               allDocs={docs}
               language={settings.language}
               defaultViewMode={settings.defaultViewMode}
+              panelDockSide={settings.panelDockSide}
+              stylusPalmRejection={settings.stylusPalmRejection}
+              toolbarDensity={settings.toolbarDensity}
+              viewerPreset={settings.viewerPreset}
+              pinnedViewerTools={settings.pinnedViewerTools}
+              showRulersDefault={settings.showRulers}
+              showGridDefault={settings.showGrid}
+              orthoSnapDefault={settings.orthoSnap}
+              onUpdateSettings={updateSettings}
               isExternalSession={isExternalViewerActive}
               onClose={() => {
                 if (activeTabId) {
@@ -1573,6 +2249,12 @@ export default function App() {
               key={activeDocForWorkspace.id}
               doc={activeDocForWorkspace}
               language={settings.language}
+              stylusPalmRejectionDefault={settings.stylusPalmRejection}
+              panelDockSide={settings.panelDockSide}
+              showRulersDefault={settings.showRulers}
+              showGridDefault={settings.showGrid}
+              orthoSnapDefault={settings.orthoSnap}
+              onUpdateSettings={updateSettings}
               onClose={() => {
                 if (activeTabId) {
                   handleCloseDocumentTab(activeTabId);
@@ -1692,7 +2374,24 @@ export default function App() {
             />
           )}
 
-          {workspace.type === 'toolRunner' && (
+          {workspace.type === 'toolRunner' && workspace.toolId === 'batchPipeline' && (
+            <BatchPipelineModal
+              key={`batch_${workspace.preselectedDocId || ''}`}
+              language={settings.language}
+              docs={docs}
+              preselectedDocId={workspace.preselectedDocId}
+              onClose={() => {
+                if (activeTabId) {
+                  handleCloseDocumentTab(activeTabId, true);
+                } else {
+                  handleCloseAllTabsToHome();
+                }
+              }}
+              onSaveResultDoc={upsertDoc}
+            />
+          )}
+
+          {workspace.type === 'toolRunner' && workspace.toolId !== 'batchPipeline' && (
             <ToolRunnerModal
               key={`${workspace.toolId}_${workspace.preselectedDocId || ''}`}
               toolId={workspace.toolId}
